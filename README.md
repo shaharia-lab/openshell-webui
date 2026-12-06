@@ -373,7 +373,7 @@ examples/               runnable examples
 3. Run `make lint test`.
 
 Never allowlist sandbox-token, supervisor, peer or credential-export RPCs. More rules for
-contributors and AI agents are in [CLAUDE.md](CLAUDE.md).
+contributors and AI agents are in [AGENTS.md](AGENTS.md).
 
 </details>
 

@@ -26,7 +26,7 @@ This guide is for contributors who want to run OpenShell WebUI locally, understa
 
 ## Ground rules
 
-- Read `CLAUDE.md` at the repo root. It is the short version of this guide and applies to humans and AI agents alike.
+- Read `AGENTS.md` at the repo root. It is the short version of this guide and applies to humans and AI agents alike.
 - Never edit `backend/proto/`. Refresh it with `make proto`.
 - Run `make lint test` before you finish any change.
 
