@@ -1,0 +1,81 @@
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+minimum_pre_commit_version: "3.2.0"
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+      - id: detect-private-key
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: no-commit-to-branch
+        args: [--branch, main]
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+    hooks:
+      - id: actionlint
+
+  - repo: local
+    hooks:
+      - id: forbid-env-files
+        name: forbid committing .env files
+        entry: "Do not commit .env files (use .env.example instead)."
+        language: fail
+        files: '(^|/)\.env(\.(?!example$)[^/]+)?$'
+
+      - id: cargo-fmt-check
+        name: cargo fmt --check (backend)
+        entry: bash -c 'cd backend && cargo fmt --check'
+        language: system
+        files: '^backend/.*\.rs$'
+        pass_filenames: false
+
+      - id: frontend-prettier-check
+        name: prettier --check (frontend)
+        entry: bash -c 'cd frontend && bunx prettier --check .'
+        language: system
+        files: '^frontend/'
+        pass_filenames: false
+
+      - id: backend-ci-checks
+        name: cargo clippy and cargo test (backend)
+        entry: bash -c 'cd backend && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked'
+        language: system
+        stages: [pre-push]
+        files: '^backend/'
+        pass_filenames: false
+
+      - id: frontend-ci-checks
+        name: frontend lint, typecheck, test, build
+        entry: bash -c 'cd frontend && bun run lint && bun run typecheck && bun run test && bun run build'
+        language: system
+        stages: [pre-push]
+        files: '^frontend/'
+        pass_filenames: false
+
+      - id: make-build
+        name: make build (embedded release binary)
+        entry: make build
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+
+      - id: docker-build-app
+        name: docker build (app image)
+        entry: docker build -t openshell-webui:local .
+        language: system
+        stages: [manual]
+        pass_filenames: false
+
+      - id: docker-build-claude-sandbox
+        name: docker build (examples/claude-sandbox)
+        entry: docker build -t claude-sandbox:local examples/claude-sandbox
+        language: system
+        stages: [manual]
+        pass_filenames: false

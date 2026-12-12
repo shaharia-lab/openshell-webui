@@ -21,7 +21,7 @@ OPENSHELL_SRC ?= $(HOME)/Projects/OpenShell
 PROTOS := openshell datamodel sandbox options
 
 .DEFAULT_GOAL := help
-.PHONY: help dev backend-dev frontend-dev build run test lint fmt proto clean deps gateway-up frontend-deps
+.PHONY: help dev backend-dev frontend-dev build run test lint fmt proto clean deps gateway-up frontend-deps hooks-install
 
 help: ## show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -79,6 +79,9 @@ deps: ## check the required tools
 
 frontend-deps:
 	@test -d $(FRONTEND_DIR)/node_modules || (cd $(FRONTEND_DIR) && bun install --frozen-lockfile)
+
+hooks-install: ## install pre-commit and pre-push git hooks
+	@pre-commit install --install-hooks
 
 gateway-up: ## start the local gateway (systemd user unit or Homebrew service) if needed
 	@if openshell status >/dev/null 2>&1; then echo "Gateway is connected"; else \
