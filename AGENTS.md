@@ -25,9 +25,22 @@ See README.md, backend/README.md and frontend/README.md. Full docs live in `docs
     make lint           # cargo fmt --check, clippy -D warnings, eslint, prettier, tsc
     make build          # bin/openshell-webui with the frontend embedded
     make proto          # refresh protos from $OPENSHELL_SRC and regenerate TS types
+    make hooks-install  # install pre-commit and pre-push git hooks
 
 Run `make lint test` before finishing any change. When a change alters what users see or do,
 or how the code is organized, update the matching page in `docs/` in the same change.
+
+## Git hooks
+
+Install the repository's hooks once after cloning:
+
+    make hooks-install   # or: pre-commit install --install-hooks
+
+- **Commit stage (`pre-commit`)**: hygiene checks, `.env` guard, `actionlint`, `cargo fmt --check`, and `prettier --check`.
+- **Push stage (`pre-push`)**: mirrors CI — backend `cargo clippy --all-targets --locked -- -D warnings` + `cargo test --locked`, frontend `bun run lint && bun run typecheck && bun run test && bun run build`, and `make build`.
+- **Manual stage (`pre-commit run --hook-stage manual <id>`)**: Docker image builds (`docker-build-app`, `docker-build-claude-sandbox`).
+
+Keep `.pre-commit-config.yaml` in sync whenever CI checks in `.github/workflows/ci.yml` change.
 
 Releases: a `v*` tag matching `backend/Cargo.toml`'s version runs `.github/workflows/release.yml`
 (static musl binaries for Linux amd64/arm64, macOS amd64/arm64, on a GitHub release) and

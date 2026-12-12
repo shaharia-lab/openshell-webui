@@ -1,0 +1,126 @@
+# Dependabot: patch-only version updates with cooldown, one grouped PR per ecosystem,
+# on the 1st and 15th of each month. Security updates ignore the schedule and patch-only
+# rule and are grouped separately.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/backend"
+    schedule:
+      interval: "cron"
+      cronjob: "0 6 1,15 * *"
+      timezone: "Europe/Berlin"
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      cargo-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: "bun"
+    directory: "/frontend"
+    schedule:
+      interval: "cron"
+      cronjob: "0 6 1,15 * *"
+      timezone: "Europe/Berlin"
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      bun-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+      bun-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/"
+      - "/examples/claude-sandbox"
+    schedule:
+      interval: "cron"
+      cronjob: "0 6 1,15 * *"
+      timezone: "Europe/Berlin"
+    cooldown:
+      default-days: 21
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      docker-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+      docker-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "cron"
+      cronjob: "0 6 1,15 * *"
+      timezone: "Europe/Berlin"
+    cooldown:
+      default-days: 21
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      github-actions-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+      github-actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: "pre-commit"
+    directory: "/"
+    schedule:
+      interval: "cron"
+      cronjob: "0 6 1,15 * *"
+      timezone: "Europe/Berlin"
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      pre-commit-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+      pre-commit-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "cron"
+      cronjob: "0 6 1,15 * *"
+      timezone: "Europe/Berlin"
+    cooldown:
+      default-days: 14
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      rust-toolchain-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+      rust-toolchain-security:
+        applies-to: security-updates
+        patterns: ["*"]
