@@ -10,7 +10,7 @@ COPY frontend/ ./
 # The TS types in src/gen are committed; the build does not need the protos.
 RUN bun run build
 
-FROM rust:1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8 AS backend
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS backend
 WORKDIR /src
 COPY backend/ backend/
 COPY --from=frontend /src/frontend/dist frontend/dist
