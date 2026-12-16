@@ -55,6 +55,13 @@ The CSRF token is new each time the server starts. The browser fetches it again 
 To serve the WebUI through a proxy, see
 [Configuration](configuration.md#behind-a-reverse-proxy).
 
+### Port forwards
+
+[Port forwards](services.md#port-forwards) listen on `127.0.0.1` only, whatever address the WebUI
+itself listens on. They have no authentication of their own: any process on the machine running
+the WebUI can connect to a forwarded port, as with the CLI's `openshell forward service`. Gateway
+errors about a forward are shown as fixed texts, never the gateway's own message.
+
 ## Read-only mode
 
 Start with `--read-only` (or `OPENSHELL_UI_READ_ONLY=true`) and the server refuses every
@@ -63,6 +70,7 @@ action that changes state, before it reaches the gateway:
 - creating, changing or deleting anything
 - the terminal
 - uploads, edits and deletes in the file browser
+- starting and stopping port forwards
 
 The top bar shows **Read-only**, and write buttons are disabled with **The WebUI runs in
 read-only mode.** Refused requests return "the WebUI runs in read-only mode".

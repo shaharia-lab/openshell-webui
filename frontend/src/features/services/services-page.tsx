@@ -5,6 +5,7 @@ import { Link } from 'react-router'
 import { ExposeServiceDialog } from './expose-service-dialog'
 import { ServiceUrls } from './service-url'
 import { useDeleteService } from './use-delete-service'
+import { PortForwardsSection } from '@/features/forwards/port-forwards-section'
 import { useSandboxes, useServices } from '@/api/queries'
 import { columnsFor } from '@/components/common/columns'
 import { DataTable } from '@/components/common/data-table'
@@ -142,6 +143,7 @@ export default function ServicesPage() {
           )
         }
       </QueryView>
+      <PortForwardsSection />
       <ExposeServiceDialog
         gw={gw}
         open={exposing}

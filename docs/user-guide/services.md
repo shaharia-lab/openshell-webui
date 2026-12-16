@@ -114,6 +114,55 @@ its services.
 
 CLI equivalent: `openshell service delete my-sandbox web` (omit the name for the unnamed service).
 
+## Port forwards
+
+A port forward opens a port on `127.0.0.1` of the machine running the WebUI that reaches a
+loopback TCP port inside a sandbox, like the CLI's `openshell forward service`. Use it for a
+port you do not want to publish through the gateway, such as a database or a debugger.
+
+> [!WARNING]
+> Any local process can connect to a forwarded port, as with the CLI. The port has no
+> authentication of its own.
+
+To start one:
+
+1. Open the sandbox, **Overview** tab, **Port forwards** card.
+2. Click **Forward port**.
+3. Enter the **Port in the sandbox**. Pick the **Host in the sandbox** (`127.0.0.1`, `::1` or
+   `localhost`; loopback only, as the gateway requires).
+4. Leave **Local port** empty to get any free port, or enter one. A port that is already in use
+   is refused with "the local port is already in use".
+5. Click **Start**.
+
+The card shows the local address as a link (`http://127.0.0.1:<port>`) with a copy button, and
+the number of open connections. `127.0.0.1` is the machine running the WebUI, which may not be the
+machine running your browser. The **Services** page lists the forwards of every sandbox, on all
+gateways.
+
+A forward ends when:
+
+- you click **Stop**;
+- its sandbox is deleted ("the sandbox no longer exists") or stops being ready ("the sandbox is
+  no longer ready"); the WebUI checks every 2 seconds;
+- the gateway refuses the forward in the sandbox's current state;
+- the WebUI stops. Forwards are not restored when it starts again.
+
+A forward that ends on its own stays in the list with an **Ended** badge, its reason and its
+address as plain text, until you click **Remove**. Other connection errors are shown under the
+forward, which keeps listening.
+
+An older gateway that needs an SSH session for every forwarded connection ends the forward with
+"this gateway needs an SSH session per forwarded connection, which the WebUI does not create;
+use `openshell forward service` from the CLI". Use the CLI for that gateway.
+
+Limits: 32 forwards at once, 64 connections per forward and 256 in total. Extra connections are
+closed at once and the forward shows "too many connections; extra ones were closed".
+
+When the WebUI runs in Docker, forwarded ports listen on `127.0.0.1` inside the container, so
+the host cannot reach them unless the container uses the host network.
+
+CLI equivalent: `openshell forward service my-sandbox --target-port 8080 --local 8080`.
+
 ## Related
 
 - [Sandboxes](sandboxes.md)
