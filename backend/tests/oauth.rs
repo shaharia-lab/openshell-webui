@@ -10,14 +10,29 @@ use std::{
     time::Duration,
 };
 
-use axum::http::StatusCode;
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode, header},
+};
 use common::fake_issuer::{FAKE_ACCESS, FAKE_ID, FAKE_REFRESH, FakeIssuer, TokenMode};
+use http_body_util::BodyExt;
 use openshell_webui::oauth::{
     self, CallbackOutcome, Discovery, FlowError, FlowSpec, FlowState, FlowTimeouts, Flows, OAuthError, OnTokens,
     StartedFlow, Tokens,
 };
-use serde_json::json;
+use openshell_webui::{
+    about::Updates,
+    audit::AuditLog,
+    gateway::{Gateways, Registry, registry_write::RegistryWriter},
+    http::router,
+    local::gateway_log::LogSource,
+    state::{self, AppState, Inner},
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::sync::watch;
+use tower::ServiceExt;
 
 fn http() -> reqwest::Client {
     oauth::__test_http_client(oauth::__TEST_HTTP_TIMEOUT)
@@ -473,4 +488,319 @@ async fn a_dropped_callback_request_still_finishes_the_flow() {
     cb.abort();
     wait_for_status(&f, &started.flow_id, FlowState::Succeeded).await;
     assert_eq!(calls.tokens(), [FAKE_ACCESS]);
+}
+
+// --- HTTP routes -----------------------------------------------------------
+
+const HOST: &str = "127.0.0.1:8787";
+const OK_PAGE: &str = "Authorization complete. You can close this tab.";
+const UNKNOWN_PAGE: &str =
+    "This sign-in is unknown, already used, cancelled or expired. Start again from the OpenShell WebUI.";
+const FAILED_PAGE: &str = "Authorization failed. Return to the OpenShell WebUI for details.";
+const CANCELLED_PAGE: &str = "This sign-in was cancelled in the OpenShell WebUI.";
+
+struct Web {
+    app: Router,
+    state: AppState,
+    dir: TempDir,
+}
+
+fn web(t: FlowTimeouts) -> Web {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(Inner {
+        gateways: Gateways::new(Registry::new(dir.path()), Duration::from_secs(5)),
+        audit: AuditLog::new(dir.path().join("audit.jsonl")),
+        docker: None,
+        gateway_logs: LogSource::Files(dir.path().join("logs")),
+        read_only: false,
+        csrf_token: "test-csrf-token".into(),
+        allowed_hosts: state::allowed_hosts(HOST.parse().unwrap(), &[]),
+        write_timeout: Duration::from_secs(5),
+        updates: Updates::new(None),
+        oauth: flows(t),
+        registry_writer: RegistryWriter::new(dir.path().to_path_buf()),
+    });
+    Web { app: router(state.clone()), state, dir }
+}
+
+struct Page {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: String,
+}
+
+async fn fetch(app: &Router, req: Request<Body>) -> Page {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    Page { status, headers, body }
+}
+
+fn get_req(path: &str) -> Request<Body> {
+    Request::get(path).header("host", HOST).body(Body::empty()).unwrap()
+}
+
+/// A top-level navigation from the identity provider's site.
+fn cross_site(path: &str) -> Request<Body> {
+    Request::get(path).header("host", HOST).header("sec-fetch-site", "cross-site").body(Body::empty()).unwrap()
+}
+
+fn callback_path(state: &str, code: &str) -> String {
+    format!("/callback?state={state}&code={code}")
+}
+
+async fn flow_json(w: &Web, id: &str) -> (StatusCode, Value) {
+    let page = fetch(&w.app, get_req(&format!("/api/oauth/flows/{id}"))).await;
+    (page.status, serde_json::from_str(&page.body).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_successful_callback_renders_the_static_page() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(quick());
+    let calls = Calls::default();
+    let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+    let page = fetch(&w.app, cross_site(&callback_path(&state_of(&started), "fake-code-1"))).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains(OK_PAGE), "{}", page.body);
+    assert!(!page.body.to_lowercase().contains("<script"));
+    assert_eq!(page.headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+    assert!(page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("script-src 'self'"));
+    assert_eq!(page.headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(flow_json(&w, &started.flow_id).await, (StatusCode::OK, json!({"status": "succeeded"})));
+    assert_eq!(calls.tokens(), [FAKE_ACCESS]);
+}
+
+#[tokio::test]
+async fn a_replayed_callback_is_refused_and_exchanges_once() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(quick());
+    let calls = Calls::default();
+    let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+    let path = callback_path(&state_of(&started), "fake-code-1");
+    assert_eq!(fetch(&w.app, cross_site(&path)).await.status, StatusCode::OK);
+    let again = fetch(&w.app, cross_site(&path)).await;
+    assert_eq!(again.status, StatusCode::FORBIDDEN);
+    assert!(again.body.contains(UNKNOWN_PAGE));
+    assert_eq!(fake.token_requests().len(), 1);
+    assert_eq!(calls.tokens().len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_and_expired_states_get_the_403_page() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(FlowTimeouts { authorization: Duration::from_millis(100), ..quick() });
+    for path in ["/callback", "/callback?code=fake-code-1", "/callback?state=fake-unknown-state&code=fake-code-1"] {
+        let page = fetch(&w.app, cross_site(path)).await;
+        assert_eq!(page.status, StatusCode::FORBIDDEN, "{path}");
+        assert!(page.body.contains(UNKNOWN_PAGE));
+    }
+    let calls = Calls::default();
+    let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let page = fetch(&w.app, cross_site(&callback_path(&state_of(&started), "fake-code-1"))).await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    assert_eq!(flow_json(&w, &started.flow_id).await.1, json!({"status": "expired"}));
+    assert!(fake.token_requests().is_empty());
+    assert_eq!(calls.failures(), [oauth::EXPIRED_TEXT]);
+}
+
+#[tokio::test]
+async fn a_cancelled_flow_gets_the_cancelled_page_or_403() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(quick());
+    let calls = Calls::default();
+    // Cancelled while pending: the state is gone.
+    let pending =
+        w.state.oauth.start(spec(&d, Some("gateway-login:gw-1"), &calls, gated(&calls, &watch::channel(true).1)));
+    let pending = pending.unwrap();
+    w.state.oauth.cancel_key("gateway-login:gw-1");
+    let page = fetch(&w.app, cross_site(&callback_path(&state_of(&pending), "fake-code-1"))).await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    assert_eq!(flow_json(&w, &pending.flow_id).await.1, json!({"status": "cancelled"}));
+
+    // Cancelled while completing: the callback reports it.
+    let (open, gate) = watch::channel(false);
+    let started = w.state.oauth.start(spec(&d, Some("gateway-login:gw-1"), &calls, gated(&calls, &gate))).unwrap();
+    let app = w.app.clone();
+    let path = callback_path(&state_of(&started), "fake-code-1");
+    let cb = tokio::spawn(async move { fetch(&app, cross_site(&path)).await });
+    wait_for_status(&w.state.oauth, &started.flow_id, FlowState::Completing).await;
+    w.state.oauth.cancel_key("gateway-login:gw-1");
+    open.send(true).unwrap();
+    let page = cb.await.unwrap();
+    assert_eq!(page.status, StatusCode::CONFLICT);
+    assert!(page.body.contains(CANCELLED_PAGE));
+    assert_eq!(flow_json(&w, &started.flow_id).await.1, json!({"status": "cancelled"}));
+}
+
+#[tokio::test]
+async fn idp_errors_fail_the_flow_without_echoing_input() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(quick());
+    let calls = Calls::default();
+    let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+    let path =
+        format!("/callback?state={}&error=%3Cscript%3E&error_description=fake-private-detail", state_of(&started));
+    let page = fetch(&w.app, cross_site(&path)).await;
+    assert_eq!(page.status, StatusCode::BAD_REQUEST);
+    assert!(page.body.contains(FAILED_PAGE));
+    for leak in ["<script>", "%3Cscript", "fake-private-detail"] {
+        assert!(!page.body.contains(leak), "{leak}");
+    }
+    let (_, flow) = flow_json(&w, &started.flow_id).await;
+    assert_eq!(flow, json!({"status": "failed", "error": oauth::IDP_REJECTED}));
+    assert!(fake.token_requests().is_empty());
+
+    let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+    let path = format!("/callback?state={}&error=access_denied", state_of(&started));
+    assert_eq!(fetch(&w.app, cross_site(&path)).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(flow_json(&w, &started.flow_id).await.1["error"], format!("{}: access_denied", oauth::IDP_REJECTED));
+}
+
+#[tokio::test]
+async fn token_endpoint_failures_never_leak_the_code() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(FlowTimeouts { http: Duration::from_millis(200), ..quick() });
+    let calls = Calls::default();
+    for mode in
+        [TokenMode::EchoCodeError, TokenMode::Status500, TokenMode::NotJson, TokenMode::Slow(Duration::from_secs(1))]
+    {
+        fake.set_mode(mode);
+        let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+        let state = state_of(&started);
+        let code = format!("fake-code-leak-{}", fake.token_requests().len());
+        let page = fetch(&w.app, cross_site(&callback_path(&state, &code))).await;
+        assert_eq!(page.status, StatusCode::BAD_REQUEST, "{mode:?}");
+        let (_, flow) = flow_json(&w, &started.flow_id).await;
+        let flow = flow.to_string();
+        let verifier = fake.token_requests().last().unwrap()["code_verifier"].clone();
+        for secret in [code.as_str(), state.as_str(), verifier.as_str(), FAKE_ACCESS, FAKE_REFRESH, FAKE_ID] {
+            assert!(!page.body.contains(secret), "{mode:?} page leaks");
+            assert!(!flow.contains(secret), "{mode:?} flow JSON leaks");
+        }
+    }
+    assert!(calls.tokens().is_empty());
+}
+
+#[tokio::test]
+async fn a_foreign_host_callback_is_refused_and_keeps_the_flow() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(quick());
+    let calls = Calls::default();
+    let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+    let path = callback_path(&state_of(&started), "fake-code-1");
+    let foreign = Request::get(&path).header("host", "evil.example.com").body(Body::empty()).unwrap();
+    assert_eq!(fetch(&w.app, foreign).await.status, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(flow_json(&w, &started.flow_id).await.1, json!({"status": "pending"}));
+    assert!(fake.token_requests().is_empty());
+    assert_eq!(fetch(&w.app, cross_site(&path)).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn head_callback_does_not_consume_the_state() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(quick());
+    let calls = Calls::default();
+    let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+    let path = callback_path(&state_of(&started), "fake-code-1");
+    let head = Request::head(&path).header("host", HOST).body(Body::empty()).unwrap();
+    assert_eq!(fetch(&w.app, head).await.status, StatusCode::OK);
+    assert_eq!(flow_json(&w, &started.flow_id).await.1, json!({"status": "pending"}));
+    assert!(fake.token_requests().is_empty());
+    assert_eq!(fetch(&w.app, cross_site(&path)).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn flow_status_reports_completing_and_404s_unknown_ids() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(quick());
+    let calls = Calls::default();
+    let (open, gate) = watch::channel(false);
+    let started = w.state.oauth.start(spec(&d, None, &calls, gated(&calls, &gate))).unwrap();
+    assert_eq!(flow_json(&w, &started.flow_id).await, (StatusCode::OK, json!({"status": "pending"})));
+    let app = w.app.clone();
+    let path = callback_path(&state_of(&started), "fake-code-1");
+    let cb = tokio::spawn(async move { fetch(&app, cross_site(&path)).await });
+    wait_for_status(&w.state.oauth, &started.flow_id, FlowState::Completing).await;
+    assert_eq!(flow_json(&w, &started.flow_id).await, (StatusCode::OK, json!({"status": "completing"})));
+    let cross = fetch(&w.app, cross_site(&format!("/api/oauth/flows/{}", started.flow_id))).await;
+    assert_eq!(cross.status, StatusCode::FORBIDDEN);
+    for id in ["x".to_owned(), "0".repeat(64), started.flow_id.to_uppercase(), state_of(&started)] {
+        assert_eq!(flow_json(&w, &id).await, (StatusCode::NOT_FOUND, json!({"error": "unknown sign-in"})), "{id}");
+    }
+    open.send(true).unwrap();
+    assert_eq!(cb.await.unwrap().status, StatusCode::OK);
+    let _ = &w.dir;
+}
+
+/// Collects everything the fmt subscriber writes.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_secret_reaches_logs_or_audit() {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("openshell_webui=trace,tower_http=trace"))
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    // Global, not thread-scoped: with other tests running on other threads, a
+    // scoped subscriber can miss callsites whose interest was cached without it.
+    // Other tests' lines land in the buffer too, which only widens the check.
+    tracing::subscriber::set_global_default(subscriber).expect("the only test that installs a subscriber");
+
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let w = web(quick());
+    let calls = Calls::default();
+    let mut secrets = Vec::new();
+    for (mode, code) in [(TokenMode::Ok, "fake-code-log-ok"), (TokenMode::EchoCodeError, "fake-code-log-echo")] {
+        fake.set_mode(mode);
+        let started = w.state.oauth.start(ok_spec(&d, &calls)).unwrap();
+        let state = state_of(&started);
+        fetch(&w.app, cross_site(&callback_path(&state, code))).await;
+        flow_json(&w, &started.flow_id).await;
+        secrets.push(code.to_owned());
+        secrets.push(state);
+        secrets.push(fake.token_requests().last().unwrap()["code_verifier"].clone());
+    }
+    secrets.push(FAKE_ACCESS.to_owned());
+    secrets.push(FAKE_REFRESH.to_owned());
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("/callback"), "request logs are on: {logs}");
+    let audit = std::fs::read_to_string(w.dir.path().join("audit.jsonl")).unwrap_or_default();
+    for s in &secrets {
+        assert!(!logs.contains(s.as_str()), "log leaks {s}");
+        assert!(!audit.contains(s.as_str()), "audit leaks {s}");
+    }
 }

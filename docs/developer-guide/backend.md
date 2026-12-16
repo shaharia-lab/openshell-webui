@@ -27,10 +27,13 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/sandbox_fs.rs` | Sandbox file operations on top of `exec` |
 | `src/files.rs` | `tail` of a local file |
 | `src/about.rs` | WebUI and CLI versions, cached latest-release check |
-| `src/gateway/registry.rs` | Reads the CLI gateway registry |
+| `src/gateway/registry.rs` | Reads the CLI gateway registry; `is_gateway_name` |
+| `src/gateway/registry_write.rs` | The only writer of the CLI registry: `RegistryWriter` (`is_writable`, `exists`, `fingerprint`) and `RegistryTxn` guards (`transaction` shared, `transaction_exclusive` for create, remove and `active_gateway`); atomic writes with CLI modes, symlinks refused |
+| `src/gateway/oidc_token.rs` | `TokenState` and `token_state`: the OIDC token file's state, bounded read, symlink refused; the client's bearer token comes from the same parser |
 | `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls |
 | `src/gateway/codec.rs` | `DynamicCodec` for `DynamicMessage` |
 | `src/gateway/mod.rs` | `Gateways`: connection pool, `call`, `call_json`, `list_all` |
+| `src/oauth/` | Browser sign-in: `discover` (OIDC discovery), PKCE S256, the code exchange, and `Flows`, the in-memory flow store with keys, deadlines and single completion |
 | `src/local/` | `docker.rs` container stats, `gateway_log.rs` local gateway log, `command.rs` CLI runner |
 | `src/http/mod.rs` | Router, layers, security headers, CSP |
 | `src/http/guard.rs` | Host, `Sec-Fetch-Site`, Origin and CSRF checks |
@@ -40,10 +43,20 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/http/terminal.rs` | WebSocket terminal |
 | `src/http/files.rs` | File browser routes |
 | `src/http/local.rs` | Local containers and gateway log routes |
+| `src/http/oauth.rs` | `GET /callback` (static pages) and the flow status route |
 | `src/http/proto_json.rs` | `ProtoJson`, the redacting response type |
 | `src/http/assets.rs` | Embedded frontend and SPA fallback |
 
 Keep domain logic outside `http/` so you can test it without HTTP. Handlers stay thin.
+
+### OAuth flows and registry writes
+
+PR 6 adds no route that starts a flow or writes the registry; features do that from their own write routes (which check `--read-only`, pass the guard and audit). A feature builds a `FlowSpec` (discovery, client id, scopes, extras, optional `key`, `on_tokens`, optional `on_failure`) and calls `s.oauth.start`, which returns `{flow_id, authorize_url}` for the browser.
+
+- Lifecycle: `Pending → Exchanging → Completing → Succeeded | Failed`, or `Pending → Expired | Cancelled`. Only `Pending` has the 120 s deadline; the exchange has 10 s and `on_tokens` 60 s. Finished flows stay visible for 60 s. A 5 s sweep expires flows nobody polls.
+- At most 8 non-terminal flows and one non-terminal flow per key (`provider-oauth:{gw}:{workspace}:{provider}:{credential_key}`, `gateway-login:{name}`). A new start cancels an older pending flow with the same key and is refused (409) while that key is completing. `cancel_key` cancels a pending flow or marks a completing one so it ends `cancelled`.
+- `on_failure` fires once, with a fixed text, whenever a flow ends without `on_tokens` running to completion. Hooks never run under the store lock.
+- Registry changes go through `s.registry_writer.transaction(name)` (or `transaction_exclusive` for create, remove and `active_gateway`); the guard holds the locks until it drops.
 
 ## API routes
 
@@ -51,7 +64,9 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 
 | Method and path | Handler | Purpose |
 |---|---|---|
-| `GET /api/session` | `calls.rs` | CSRF token and read-only flag |
+| `GET /api/session` | `calls.rs` | CSRF token, read-only flag, `registry_writable` (writable probe on every call), `oauth_redirect_uri` (`null` unless the WebUI listens on `127.0.0.1`) |
+| `GET /callback` | `oauth.rs` | OAuth redirect target, outside `/api`. Static HTML without script: 200 complete, 403 unknown/used/expired/cancelled `state`, 400 failed, 409 cancelled during completion. `HEAD` answers 200 and touches no flow |
+| `GET /api/oauth/flows/{id}` | `oauth.rs` | `{status: pending\|completing\|succeeded\|failed\|expired\|cancelled, error?}`; 404 `unknown sign-in` for unknown or malformed ids |
 | `GET /api/about` | `calls.rs` | WebUI version, CLI version, update check |
 | `GET /api/gateways` | `reads.rs` | Registered gateways |
 | `GET /api/gw/{gw}/health` | `reads.rs` | `Health` |
@@ -125,6 +140,7 @@ The workspace secret writes (`CreateSecret`, `UpdateSecret`, `DeleteSecret`) are
 |---|---|---|
 | Unit | `#[cfg(test)] mod tests` next to the code | Pure functions: parsing, redaction, audit targets, path checks |
 | HTTP integration | `backend/tests/api.rs` | The full router against an in-process fake gateway |
+| OAuth | `backend/tests/oauth.rs` | Discovery, code exchange, the flow lifecycle and `/callback`, against the shared fake issuer in `backend/tests/common/fake_issuer.rs` (`TokenMode` picks the token endpoint's answer) |
 
 The fake gateway in `backend/tests/api.rs` implements the generated `OpenShell` trait. `build.rs` generates the server with default stubs, so unimplemented methods return `Unimplemented`. `harness(read_only)` starts the fake on a random port, writes a temporary registry entry named `fake`, and builds the router with a fixed CSRF token. See [Testing](testing.md#backend-integration-tests).
 

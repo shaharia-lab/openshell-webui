@@ -1,5 +1,7 @@
 //! End-to-end tests of the HTTP API against an in-process fake gateway.
 
+mod common;
+
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -16,9 +18,10 @@ use openshell_webui::{
     about::Updates,
     audit::AuditLog,
     error::{status_with_error_info, status_with_reason},
-    gateway::{Gateways, Registry},
+    gateway::{Gateways, Registry, registry_write::RegistryWriter},
     http::router,
     local::gateway_log::LogSource,
+    oauth,
     proto::{POOL, SERVICES},
     proto::{
         api::{
@@ -327,6 +330,7 @@ struct Harness {
     fake: FakeGateway,
     audit: AuditLog,
     dir: TempDir,
+    state: AppState,
 }
 
 async fn harness(read_only: bool) -> Harness {
@@ -334,6 +338,10 @@ async fn harness(read_only: bool) -> Harness {
 }
 
 async fn harness_with(read_only: bool, updates: Updates) -> Harness {
+    harness_with_oauth(read_only, updates, Some("http://127.0.0.1:8787/callback")).await
+}
+
+async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: Option<&str>) -> Harness {
     let fake = FakeGateway::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -357,7 +365,7 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
         .unwrap();
 
     let audit = AuditLog::new(dir.path().join("audit.jsonl"));
-    let app = router(AppState::new(Inner {
+    let state = AppState::new(Inner {
         gateways: Gateways::new(Registry::new(dir.path()), Duration::from_secs(5)),
         audit: audit.clone(),
         docker: None,
@@ -367,8 +375,11 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
         allowed_hosts: state::allowed_hosts(HOST.parse::<SocketAddr>().unwrap(), &[]),
         write_timeout: Duration::from_secs(5),
         updates,
-    }));
-    Harness { app, fake, audit, dir }
+        oauth: oauth::Flows::new(oauth_redirect.map(str::to_owned)),
+        registry_writer: RegistryWriter::new(dir.path().to_path_buf()),
+    });
+    let app = router(state.clone());
+    Harness { app, fake, audit, dir, state }
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -543,7 +554,15 @@ async fn invalid_requests_are_rejected_before_the_gateway() {
 async fn session_and_convert() {
     let h = harness(true).await;
     let (_, body) = send(&h.app, get("/api/session")).await;
-    assert_eq!(body, json!({"csrf_token": CSRF, "read_only": true}));
+    assert_eq!(
+        body,
+        json!({
+            "csrf_token": CSRF,
+            "read_only": true,
+            "registry_writable": true,
+            "oauth_redirect_uri": "http://127.0.0.1:8787/callback",
+        })
+    );
 
     let req = Request::post("/api/convert/profile")
         .header("host", HOST)
@@ -554,6 +573,34 @@ async fn session_and_convert() {
     let (status, body) = send(&h.app, req).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["category"], "PROVIDER_PROFILE_CATEGORY_AGENT");
+}
+
+#[tokio::test]
+async fn session_reports_oauth_unavailable() {
+    let h = harness_with_oauth(false, Updates::new(None), None).await;
+    let (_, body) = send(&h.app, get("/api/session")).await;
+    assert_eq!(body["oauth_redirect_uri"], Value::Null);
+    assert_eq!(body["registry_writable"], true);
+    assert!(h.state.oauth.redirect_uri().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_reports_a_read_only_registry() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness(false).await;
+    let gws = h.dir.path().join("gateways");
+    std::fs::set_permissions(&gws, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let root = std::fs::write(gws.join(".root-probe"), b"x").is_ok();
+    let (_, body) = send(&h.app, get("/api/session")).await;
+    std::fs::set_permissions(&gws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if root {
+        eprintln!("skipped: running with permission overrides (root)");
+        return;
+    }
+    assert_eq!(body["registry_writable"], false);
+    let (_, body) = send(&h.app, get("/api/session")).await;
+    assert_eq!(body["registry_writable"], true, "checked on every call");
 }
 
 #[tokio::test]

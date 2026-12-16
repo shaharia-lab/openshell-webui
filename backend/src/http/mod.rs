@@ -5,6 +5,7 @@ mod calls;
 mod files;
 pub mod guard;
 mod local;
+mod oauth;
 mod proto_json;
 pub(crate) mod reads;
 mod terminal;
@@ -40,12 +41,16 @@ pub fn router(state: AppState) -> Router {
         .merge(files::routes())
         .merge(terminal::routes())
         .merge(watch::routes())
+        .merge(oauth::routes())
         .fallback(assets::fallback)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .layer(CatchPanicLayer::new())
-        .layer(TraceLayer::new_for_http());
+        // Path only: a query can carry OAuth codes and `state`.
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |r: &axum::extract::Request| tracing::debug_span!("request", method = %r.method(), path = %r.uri().path()),
+        ));
     for (name, value) in headers {
         app = app.layer(SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value)));
     }
