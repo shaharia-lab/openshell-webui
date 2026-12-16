@@ -11,6 +11,7 @@ import {
   buildRefreshRequest,
   effectiveTokenEndpoint,
   materialKeyProblems,
+  refreshErrorText,
   secretCompatibility,
   secretMaterialProblems,
   type RefreshFormValues,
@@ -19,7 +20,7 @@ import { STRATEGIES } from './refresh-strategies'
 import { useRpc } from '@/api/mutations'
 import { useGwCall, useProviderProfileFor, useSecrets } from '@/api/queries'
 import { submitValueSafe, useValueSafeSubmit } from '@/api/value-safe'
-import { secretErrorMessage, secretErrorText } from '@/features/secrets/errors'
+import { secretErrorMessage } from '@/features/secrets/errors'
 import { isRefreshEligible } from '@/features/secrets/summary'
 import { Button } from '@/components/ui/button'
 import { useConfirm } from '@/components/common/confirm-context'
@@ -321,7 +322,7 @@ function ConfigureForm({
   // Only the provider's own profile counts; anything unresolved means "unknown".
   const resolved = profile.data?.profile?.id === provider.type ? profile.data?.profile : undefined
   // Material values go through the value-safe path: never into a mutation's variables.
-  const { run, pending, error } = useValueSafeSubmit(secretErrorText)
+  const { run, pending, error } = useValueSafeSubmit(refreshErrorText)
   const {
     control,
     handleSubmit,

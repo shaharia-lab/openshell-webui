@@ -16,6 +16,7 @@ import { secretErrorMessage } from '../errors'
 import SecretsPage from '../secrets-page'
 import { ApiError } from '@/api/errors'
 import ProvidersPage from '@/features/providers/providers-page'
+import { refreshErrorMessage } from '@/features/providers/refresh-request'
 import { renderApp } from '@/test/render'
 import { server } from '@/test/server'
 
@@ -30,6 +31,9 @@ const FAILURES = [
 
 const fixedText = (f: (typeof FAILURES)[number]) =>
   secretErrorMessage(new ApiError(f.body.error, f.status, f.body.code, f.body.reason))
+/** ConfigureProviderRefresh shows refresh texts, not secret-write texts. */
+const refreshText = (f: (typeof FAILURES)[number]) =>
+  refreshErrorMessage(new ApiError(f.body.error, f.status, f.body.code, f.body.reason))
 
 let calls: unknown[][]
 beforeEach(() => {
@@ -168,7 +172,7 @@ describe('secret values never leak, even from a backend that echoes them', () =>
         await user.type(screen.getByPlaceholderText('name'), 'client_secret')
         await user.type(screen.getByPlaceholderText('value'), VALUE)
         await user.click(screen.getByRole('button', { name: 'Save' }))
-        expect(await screen.findByText(fixedText(f))).toBeInTheDocument()
+        expect(await screen.findByText(refreshText(f))).toBeInTheDocument()
         expect(sent.join()).toContain(VALUE)
         assertNoLeak(client, router)
         act(() => undefined)

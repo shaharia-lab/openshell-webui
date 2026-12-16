@@ -15,7 +15,7 @@ import { gateway, server } from '@/test/server'
 const VALUE = 'not-a-real-secret-9c1e'
 const TOKEN_URL = 'https://auth.example.test/token'
 const INVALID_SENTENCE =
-  'The gateway rejected the input. Check the name, description (max 1024 bytes), labels, value (max 8192 bytes) and endpoints.'
+  'The gateway rejected the refresh configuration. Check the strategy, the material keys and values, the picked secrets and the expiry.'
 
 const provider = (workspace: string, profileWorkspace = workspace) => ({
   metadata: { name: 'gh', workspace },
@@ -534,4 +534,41 @@ describe('Configure refresh with workspace secrets', () => {
       expect(seen.configures[0]).toMatchObject({ material_secrets: { client_secret: 'other' } })
     })
   })
+
+  for (const [code, status, text, secretText] of [
+    [
+      'InvalidArgument',
+      400,
+      INVALID_SENTENCE,
+      'The gateway rejected the input. Check the name, description (max 1024 bytes), labels, value (max 8192 bytes) and endpoints.',
+    ],
+    [
+      'Aborted',
+      409,
+      'This changed since it was loaded. Reload it and try again.',
+      'This secret changed since you opened it. Close and reopen to edit the latest version.',
+    ],
+  ] as const) {
+    it(`shows refresh text, not secret-write text, on ${code}`, async () => {
+      setup({
+        configure: () =>
+          HttpResponse.json(
+            {
+              error: code === 'Aborted' ? SANITIZED_ERROR.conflict : SANITIZED_ERROR.invalid,
+              code,
+            },
+            { status },
+          ),
+      })
+      renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await user.click(screen.getByRole('button', { name: /Add material/ }))
+      await user.type(screen.getByPlaceholderText('name'), 'refresh_token')
+      await user.type(screen.getByPlaceholderText('value'), 'abc')
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      expect(await screen.findByText(text)).toBeInTheDocument()
+      expect(screen.queryByText(secretText)).toBeNull()
+    })
+  }
 })

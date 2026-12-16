@@ -1,3 +1,4 @@
+import { ApiError, safeErrorMessage } from '@/api/errors'
 import type { RpcRequest } from '@/api/rpc'
 import { allowedEndpoints, endpointKey, isRefreshEligible } from '@/features/secrets/summary'
 import type * as pb from '@/gen/openshell'
@@ -152,3 +153,16 @@ export function secretMaterialProblems(
   })
   return problems
 }
+
+/**
+ * The ConfigureProviderRefresh mapper for the value-safe helper: fixed text
+ * about refresh configuration, never the secret-write sentences. Undefined
+ * falls back to the generic `SAFE_TEXT` sentences.
+ */
+export function refreshErrorText(err: unknown): string | undefined {
+  if (err instanceof ApiError && err.code === 'InvalidArgument')
+    return 'The gateway rejected the refresh configuration. Check the strategy, the material keys and values, the picked secrets and the expiry.'
+  return undefined
+}
+
+export const refreshErrorMessage = (err: unknown): string => safeErrorMessage(err, refreshErrorText)
