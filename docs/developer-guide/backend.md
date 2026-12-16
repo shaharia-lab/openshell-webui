@@ -13,12 +13,13 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/lib.rs` | `bind` builds `AppState`; `serve` runs axum until Ctrl+C or SIGTERM |
 | `src/config.rs` | Command-line flags, each with an `OPENSHELL_UI_*` variable |
 | `src/state.rs` | `AppState`, the Host allowlist, the random CSRF token |
-| `src/error.rs` | `ApiError`, gRPC to HTTP status mapping |
+| `src/error.rs` | `ApiError`, gRPC to HTTP status mapping, `reason` from `google.rpc.ErrorInfo` (`KNOWN_REASONS`) |
 | `src/proto.rs` | Generated types and the embedded descriptor `POOL` |
 | `src/reflect.rs` | Method lookup, proto JSON in and out, filling `workspace_scope`, clearing `request_id` |
 | `src/redact.rs` | Masks `(openshell.options.v1.secret)` fields; detects echoed masks |
 | `src/rpcs.rs` | `ALLOWED`: the methods the browser may call, each `Read` or `Write` |
 | `src/audit.rs` | Append-only JSON-lines audit log |
+| `src/sensitive.rs` | `SANITIZED`: methods whose gateway error messages are replaced by fixed texts (`TEXTS`) in responses and the audit log |
 | `src/convert.rs` | CLI-style policy and provider-profile YAML or JSON to proto |
 | `src/workspace.rs` | The `?workspace=` value and its `WorkspaceSelector` |
 | `src/validate.rs` | Name regex, `since` durations, clamped integer query values |
@@ -111,6 +112,8 @@ Write a custom handler only when the response needs shaping, like `effective_pol
 Add one line to `ALLOWED` in `backend/src/rpcs.rs` as `Read` or `Write`. The generic `POST /api/gw/{gw}/call/{method}` endpoint handles parsing, redaction checks, workspace scope, request ID, read-only mode and auditing. Then add it to `RpcMap` in `frontend/src/api/rpc.ts`. See [Recipes](recipes.md#expose-a-new-gateway-method) and the [blocked RPCs](upstream-openshell.md#rpcs-that-stay-blocked).
 
 The unit test `every_allowlisted_method_exists_and_is_unary` fails if you add a name that is not a unary gateway method.
+
+If the request carries values a gateway error could echo (secret material, argv, environment), add the method to `SANITIZED` in `backend/src/sensitive.rs` in the same change that allowlists it. A method-specific text goes into `TEXTS`, an arm of `method_text` and `frontend/src/api/sanitized-errors.json`; `fixed_texts_match_the_shared_fixture` fails until both sides match. The frontend shows such errors with `safeErrorMessage` from `src/api/errors.ts`, never `err.message`.
 
 ## Tests
 

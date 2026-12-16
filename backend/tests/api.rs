@@ -15,6 +15,7 @@ use http_body_util::BodyExt;
 use openshell_webui::{
     about::Updates,
     audit::AuditLog,
+    error::{status_with_error_info, status_with_reason},
     gateway::{Gateways, Registry},
     http::router,
     local::gateway_log::LogSource,
@@ -39,6 +40,8 @@ use tower::ServiceExt;
 
 const HOST: &str = "127.0.0.1:8787";
 const CSRF: &str = "test-csrf-token";
+/// A fake value the fake gateway echoes in errors; it must never reach the browser or the audit log.
+const SENTINEL: &str = "SENTINEL-not-a-real-secret-7";
 
 /// A gateway that implements just enough methods for the tests and records
 /// the write requests it receives.
@@ -144,11 +147,44 @@ impl OpenShell for FakeGateway {
         req: tonic::Request<DeleteSandboxRequest>,
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
         let req = req.into_inner();
-        if req.name == "forbidden" {
-            return Err(Status::permission_denied("not yours"));
+        match req.name.as_str() {
+            "forbidden" => return Err(Status::permission_denied("not yours")),
+            "conflicted" => {
+                return Err(status_with_reason(
+                    tonic::Code::Aborted,
+                    "concurrent modification",
+                    "RESOURCE_VERSION_CONFLICT",
+                    "openshell.nvidia.com",
+                ));
+            }
+            "sentinel" => {
+                return Err(status_with_error_info(
+                    tonic::Code::Aborted,
+                    "concurrent modification",
+                    SENTINEL,
+                    "openshell.nvidia.com",
+                    &[("hint", SENTINEL)],
+                ));
+            }
+            _ => {}
         }
         self.deletes.lock().unwrap().push(req);
         Ok(Response::new(DeleteSandboxResponse::default()))
+    }
+
+    /// Fails with a message, an unknown reason and metadata that all echo a
+    /// value, as a gateway error about refresh material could.
+    async fn configure_provider_refresh(
+        &self,
+        _: tonic::Request<ConfigureProviderRefreshRequest>,
+    ) -> Result<Response<ConfigureProviderRefreshResponse>, Status> {
+        Err(status_with_error_info(
+            tonic::Code::InvalidArgument,
+            &format!("bad material {SENTINEL}"),
+            SENTINEL,
+            "openshell.nvidia.com",
+            &[("hint", SENTINEL)],
+        ))
     }
 
     async fn delete_provider_profile(
@@ -602,4 +638,65 @@ async fn the_generic_endpoint_refuses_every_method_off_the_allowlist() {
         assert!(body["error"].as_str().unwrap().contains("method not available in the WebUI"), "{n}");
     }
     assert!(h.audit.tail(1).is_empty(), "refused before the gateway call, so nothing is audited");
+}
+
+#[tokio::test]
+async fn error_reasons_reach_the_browser_and_the_audit_log() {
+    let h = harness(false).await;
+    // DeleteSandbox is not in sensitive::SANITIZED, so its message is unchanged.
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/DeleteSandbox", json!({"name": "conflicted"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({"error": "concurrent modification", "code": "Aborted", "reason": "RESOURCE_VERSION_CONFLICT"})
+    );
+    let entry = &h.audit.tail(1)[0];
+    assert_eq!(entry["result"], "Aborted");
+    assert_eq!(entry["error"], "concurrent modification");
+    assert_eq!(entry["reason"], "RESOURCE_VERSION_CONFLICT");
+
+    let (_, body) = send(&h.app, post("/api/gw/fake/call/DeleteSandbox", json!({"name": "forbidden"}))).await;
+    assert!(body.get("reason").is_none());
+    assert!(h.audit.tail(1)[0].get("reason").is_none());
+}
+
+#[tokio::test]
+async fn untrusted_error_details_never_reach_the_browser_or_the_audit_log() {
+    let h = harness(false).await;
+    // Sanitized method: message, unknown reason and metadata all withheld.
+    let (status, body) = send(
+        &h.app,
+        post(
+            "/api/gw/fake/call/ConfigureProviderRefresh?workspace=default",
+            json!({"provider": "p", "credential_key": "k"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": "gateway rejected a field", "code": "InvalidArgument"}));
+    // Unsanitized method: message passes through as today, but the unknown reason and metadata do not.
+    let (_, body2) =
+        send(&h.app, post("/api/gw/fake/call/DeleteSandbox?workspace=default", json!({"name": "sentinel"}))).await;
+    assert!(body2.get("reason").is_none());
+    for b in [&body, &body2] {
+        assert!(!b.to_string().contains(SENTINEL), "{b}");
+    }
+    let audit = std::fs::read_to_string(h.audit.path()).unwrap();
+    assert!(!audit.contains(SENTINEL), "audit file leaks the sentinel");
+    assert!(audit.contains("gateway rejected a field"), "the sanitized call is audited with the fixed text");
+}
+
+#[tokio::test]
+async fn malformed_bodies_of_sanitized_methods_get_a_fixed_message() {
+    let h = harness(false).await;
+    let (status, body) = send(
+        &h.app,
+        post(
+            "/api/gw/fake/call/ConfigureProviderRefresh",
+            json!({"provider": "p", "material": {"token": 7}, "unknown_field": SENTINEL}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": "invalid request body"}));
 }
