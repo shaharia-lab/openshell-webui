@@ -97,6 +97,10 @@ CLI equivalent: `openshell sandbox upload` and `openshell sandbox download`.
 The table shows **Name**, **Size**, **Modified**, **Mode** and **Owner**. Symbolic links show
 their target.
 
+The listing runs a small shell command in the sandbox. It works with GNU tools and with BusyBox
+(for example Alpine-based images). The image needs `/bin/sh`, and either GNU `find` or `stat` and
+`readlink`.
+
 ### Preview and edit
 
 1. Click a file, or choose **Preview** in its **⋯** menu.
