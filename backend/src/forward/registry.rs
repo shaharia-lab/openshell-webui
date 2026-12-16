@@ -379,6 +379,8 @@ async fn health_loop(fwd: Arc<Fwd>, token: CancellationToken, every: Duration) {
         };
         let reason = match phase {
             Ok(SandboxPhase::Ready) => continue,
+            // A deleted sandbox usually passes through Deleting before NotFound.
+            Ok(SandboxPhase::Deleting) => texts::SANDBOX_GONE,
             Ok(_) => texts::SANDBOX_STOPPED,
             Err(e) if e.grpc_code == Some("NotFound") => texts::SANDBOX_GONE,
             Err(_) => {

@@ -69,6 +69,8 @@ struct FakeGateway {
     get_sandbox_calls: Arc<AtomicUsize>,
     /// While set, `GetSandbox` never answers.
     hang_get_sandbox: Arc<AtomicBool>,
+    /// Sandboxes a test marked as being deleted: `GetSandbox` reports `Deleting`.
+    deleting: Arc<Mutex<HashSet<String>>>,
 }
 
 type FrameStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<TcpForwardFrame, Status>> + Send>>;
@@ -131,7 +133,13 @@ impl OpenShell for FakeGateway {
         if name == "gone" || self.deleted.lock().unwrap().contains(&name) {
             return Err(Status::not_found(format!("sandbox {SENTINEL} not found")));
         }
-        let phase = if name == "starting" { SandboxPhase::Provisioning } else { SandboxPhase::Ready };
+        let phase = if name == "starting" {
+            SandboxPhase::Provisioning
+        } else if self.deleting.lock().unwrap().contains(&name) {
+            SandboxPhase::Deleting
+        } else {
+            SandboxPhase::Ready
+        };
         let mut sb = sandbox(&name);
         sb.status = Some(SandboxStatus { phase: phase.into(), ..Default::default() });
         Ok(Response::new(SandboxResponse { sandbox: Some(sb), ..Default::default() }))
@@ -1392,4 +1400,14 @@ async fn forward_tcp_is_refused_on_the_call_endpoint() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body["error"].as_str().unwrap().contains("method not available in the WebUI"));
     assert!(h.fake.forward_inits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sandbox_being_deleted_ends_the_forward_as_gone() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    h.fake.deleting.lock().unwrap().insert("sb".into());
+    eventually(|| info(fw, &f.id).ended_at.is_some()).await;
+    assert_eq!(info(fw, &f.id).last_error.as_deref(), Some(texts::SANDBOX_GONE));
 }
