@@ -100,38 +100,61 @@ describe('materialKeyProblems', () => {
 })
 
 describe('token endpoint and compatibility', () => {
-  it('knows the token endpoint only from a concrete profile URL without overrides', () => {
-    const v = values()
-    expect(effectiveTokenEndpoint(profile('https://auth.example.test/token'), 'TOKEN', v)).toBe(
-      'https://auth.example.test/token',
+  // Mirrors upstream minter::effective_token_endpoint as used at configure time
+  // (strategy, inline material, the profile's token_url); null when not exact.
+  const S = 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_'
+  const URL_ = 'https://auth.example.test/token'
+  const MS = 'https://login.microsoftonline.com/contoso/oauth2/v2.0/token'
+  const at = (p: pb.ProviderProfile | undefined, over: Partial<RefreshFormValues> = {}) =>
+    effectiveTokenEndpoint(p, values(over))
+
+  it('OAuth2: the profile URL, or the Microsoft URL for inline tenant_id', () => {
+    for (const strategy of [`${S}OAUTH2_CLIENT_CREDENTIALS`, `${S}OAUTH2_REFRESH_TOKEN`]) {
+      expect(at(profile(URL_), { strategy })).toBe(URL_)
+      const tenant = { strategy, material: [{ key: 'tenant_id', value: ' contoso ' }] }
+      expect(at(profile(URL_), tenant)).toBe(MS)
+      expect(at(profile(''), tenant)).toBe(MS)
+      expect(at(undefined, tenant)).toBe(MS)
+      // A blank tenant_id is ignored, as upstream trims it.
+      expect(at(profile(URL_), { strategy, material: [{ key: 'tenant_id', value: ' ' }] })).toBe(
+        URL_,
+      )
+      expect(at(profile(''), { strategy })).toBeNull()
+      expect(at(profile(), { strategy })).toBeNull()
+      expect(at(undefined, { strategy })).toBeNull()
+    }
+  })
+
+  it('a token_url material key is never consulted', () => {
+    expect(at(profile(URL_), { material: [{ key: 'token_url', value: 'https://x.test/t' }] })).toBe(
+      URL_,
     )
-    expect(effectiveTokenEndpoint(profile(''), 'TOKEN', v)).toBeNull()
-    expect(effectiveTokenEndpoint(profile(), 'TOKEN', v)).toBeNull()
+    expect(at(profile(URL_), { secretMaterial: [{ key: 'token_url', secret: 's' }] })).toBe(URL_)
+  })
+
+  it('tenant_id from a secret is not known: unknown', () => {
+    expect(at(profile(URL_), { secretMaterial: [{ key: 'tenant_id', secret: 's' }] })).toBeNull()
+  })
+
+  it('Google service account: the profile URL or the Google default', () => {
+    const strategy = `${S}GOOGLE_SERVICE_ACCOUNT_JWT`
+    expect(at(profile(URL_), { strategy })).toBe(URL_)
+    expect(at(profile(''), { strategy })).toBe('https://oauth2.googleapis.com/token')
+    expect(at(undefined, { strategy })).toBeNull()
+  })
+
+  it('other strategies, templates and unknown credentials are unknown', () => {
+    for (const strategy of [
+      `${S}GITHUB_APP_INSTALLATION`,
+      `${S}AWS_STS_ASSUME_ROLE`,
+      `${S}EXTERNAL`,
+      `${S}STATIC`,
+    ])
+      expect(at(profile(URL_), { strategy })).toBeNull()
     expect(
-      effectiveTokenEndpoint(
-        profile('https://api.github.test/app/installations/{installation_id}/access_tokens'),
-        'TOKEN',
-        v,
-      ),
+      at(profile('https://api.github.test/app/installations/{installation_id}/access_tokens')),
     ).toBeNull()
-    expect(
-      effectiveTokenEndpoint(
-        profile('https://auth.example.test/token'),
-        'TOKEN',
-        values({ material: [{ key: 'token_url', value: 'https://x.test/t' }] }),
-      ),
-    ).toBeNull()
-    expect(
-      effectiveTokenEndpoint(
-        profile('https://auth.example.test/token'),
-        'TOKEN',
-        values({ secretMaterial: [{ key: 'token_url', secret: 's' }] }),
-      ),
-    ).toBeNull()
-    expect(
-      effectiveTokenEndpoint(profile('https://auth.example.test/token'), 'OTHER', v),
-    ).toBeNull()
-    expect(effectiveTokenEndpoint(undefined, 'TOKEN', v)).toBeNull()
+    expect(at(profile(URL_), { key: 'OTHER' })).toBeNull()
   })
 
   it('classifies secret compatibility', () => {

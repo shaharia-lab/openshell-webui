@@ -63,18 +63,45 @@ export function materialKeyProblems(v: Pick<RefreshFormValues, 'material' | 'sec
   return { both: [...both], repeated: [...repeated] }
 }
 
-/** The token endpoint this credential refreshes against, when the UI can know it; else null. */
+const STRATEGY = 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_'
+
+/**
+ * The token endpoint the gateway checks picked secrets against, when the UI
+ * can know it exactly; else null (unknown: the gateway decides). Mirrors
+ * upstream `minter::effective_token_endpoint` as called at configure time
+ * with the strategy, the inline material and the profile's `token_url`:
+ *
+ * - OAuth2 (refresh token, client credentials): inline `tenant_id` (trimmed,
+ *   non-empty) → the Microsoft identity platform URL for that tenant; else the
+ *   profile's `token_url`.
+ * - Google service account: the profile's `token_url`, else Google's default.
+ * - Anything else (GitHub App templates, AWS STS, external, static): unknown.
+ *
+ * A `token_url` material key is never consulted. A `tenant_id` from a secret
+ * row is unknown to the UI, so the endpoint is too.
+ */
 export function effectiveTokenEndpoint(
   profile: pb.ProviderProfile | undefined,
-  credentialKey: string,
-  v: Pick<RefreshFormValues, 'material' | 'secretMaterial'>,
+  v: Pick<RefreshFormValues, 'key' | 'strategy' | 'material' | 'secretMaterial'>,
 ): string | null {
-  const url = profile?.credentials?.find((c) => c.name === credentialKey)?.refresh?.token_url
-  // Empty, or a template the gateway fills in (GitHub App installations).
-  if (!url || url.includes('{')) return null
-  // Material may override the endpoint.
-  if ([...keysOf(v.material), ...keysOf(v.secretMaterial)].includes('token_url')) return null
-  return url
+  const credential = profile?.credentials?.find((c) => c.name === v.key)
+  const url = credential?.refresh?.token_url?.trim() ?? ''
+  const profileUrl = url && !url.includes('{') ? url : null
+  if (keysOf(v.secretMaterial).includes('tenant_id')) return null
+  switch (v.strategy) {
+    case `${STRATEGY}OAUTH2_REFRESH_TOKEN`:
+    case `${STRATEGY}OAUTH2_CLIENT_CREDENTIALS`: {
+      const tenant = v.material.find((r) => r.key.trim() === 'tenant_id')?.value.trim()
+      if (tenant) return `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`
+      return profileUrl
+    }
+    case `${STRATEGY}GOOGLE_SERVICE_ACCOUNT_JWT`:
+      // Unresolved profile or credential: its token_url is not known.
+      if (!credential) return null
+      return url ? profileUrl : 'https://oauth2.googleapis.com/token'
+    default:
+      return null
+  }
 }
 
 export type SecretCompatibility =
@@ -107,7 +134,7 @@ export function secretMaterialProblems(
   profile: pb.ProviderProfile | undefined,
 ): { index: number; message: string }[] {
   if (!listed) return []
-  const endpoint = effectiveTokenEndpoint(profile, v.key, v)
+  const endpoint = effectiveTokenEndpoint(profile, v)
   const problems: { index: number; message: string }[] = []
   v.secretMaterial.forEach((r, index) => {
     if (!r.secret) return

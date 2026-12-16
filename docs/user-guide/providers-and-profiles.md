@@ -106,10 +106,22 @@ provider from its next refresh.
 
 - Only secrets of the provider's workspace that have allowed refresh endpoints are listed.
   Reveal-only secrets are not. If none qualifies, the form links to the **Secrets** page.
-- When the WebUI knows the credential's token endpoint (from the provider's own profile, with a
-  concrete token URL and no `token_url` material), secrets whose allowed endpoints do not
-  include it are shown disabled: "Not allowed for <url>". Otherwise every listed secret can be
+- When the WebUI knows the token endpoint the gateway will check, secrets whose allowed
+  endpoints do not include it are shown disabled: "Not allowed for <url>". It follows the
+  gateway's rule for the chosen strategy:
+  - OAuth2 refresh token and client credentials: a typed `tenant_id` material selects
+    `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`; otherwise the token URL of
+    the provider's own profile for this credential.
+  - Google service account: the profile's token URL, or `https://oauth2.googleapis.com/token`
+    when it declares none.
+  - A `token_url` material key does not change the endpoint.
+
+  In every other case (GitHub App installations, AWS STS, a templated or missing URL, a
+  `tenant_id` taken from a secret, a profile the WebUI cannot read) every listed secret can be
   picked and the gateway decides.
+- **Save** checks the picked secrets again: a secret that was deleted, lost its allowed
+  endpoints, or is not allowed for the endpoint known now is refused on its row before
+  anything is sent.
 - Each material key comes from one source: "A material key comes from either a value or a
   secret, not both" and "Each secret-backed material key can appear once" are refused in the
   form.

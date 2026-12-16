@@ -443,11 +443,13 @@ function SecretMaterial({
   control: Control<ConfigureValues>
 }) {
   const { fields, append, remove } = useFieldArray({ control, name: 'secretMaterial' })
-  const [key, material, secretMaterial] = useWatch({
+  const [key, strategy, material, secretMaterial] = useWatch({
     control,
-    name: ['key', 'material', 'secretMaterial'],
+    name: ['key', 'strategy', 'material', 'secretMaterial'],
   })
-  const endpoint = effectiveTokenEndpoint(profile, key, {
+  const endpoint = effectiveTokenEndpoint(profile, {
+    key,
+    strategy,
     material: material ?? [],
     secretMaterial: secretMaterial ?? [],
   })
