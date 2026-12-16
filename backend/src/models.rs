@@ -302,17 +302,36 @@ fn path_glob_matches(glob: &str, path: &str) -> Option<bool> {
     Some(segments_match(&glob, &path))
 }
 
+/// Iterative: after each glob segment, `reach[j]` says whether the glob so
+/// far matches the first `j` path segments. Worst case is one
+/// `segment_matches` call per (glob segment, path segment) pair.
 fn segments_match(glob: &[&str], path: &[&str]) -> bool {
-    match glob.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| segments_match(rest, &path[skip..])),
-        Some((seg, rest)) => {
-            path.split_first().is_some_and(|(p, path_rest)| segment_matches(seg, p) && segments_match(rest, path_rest))
+    let mut reach = vec![false; path.len() + 1];
+    reach[0] = true;
+    for &seg in glob {
+        if seg == "**" {
+            // Spans any number of segments: reachable from any earlier point.
+            let mut any = false;
+            for r in &mut reach {
+                any |= *r;
+                *r = any;
+            }
+        } else {
+            // Backwards so each step reads the previous segment's state.
+            for j in (1..=path.len()).rev() {
+                reach[j] = reach[j - 1] && segment_matches(seg, path[j - 1]);
+            }
+            reach[0] = false;
+        }
+        if !reach.contains(&true) {
+            return false;
         }
     }
+    reach[path.len()]
 }
 
-/// `*` matches any run of characters within one segment.
+/// `*` matches any run of characters within one segment, greedily: linear
+/// in the glob and the segment.
 fn segment_matches(glob: &str, s: &str) -> bool {
     let mut parts = glob.split('*');
     let first = parts.next().unwrap_or("");
@@ -967,6 +986,34 @@ mod tests {
         }
         for glob in ["/v1/m?dels", "/v1/[a]", "/v1/{a,b}", "/v1/a\\b"] {
             assert_eq!(path_glob_matches(glob, "/v1/models"), None, "{glob}");
+        }
+    }
+
+    /// Many `**` and `*` segments against a long path that does not match
+    /// must finish fast, not explore every split of the path.
+    #[test]
+    fn adversarial_globs_are_bounded() {
+        let stars = "/**".repeat(40);
+        let long_path = "/a".repeat(40);
+        let wild = "/*a*a*a*a*a*b".repeat(10);
+        let cases = vec![
+            (format!("{stars}/nomatch"), long_path.clone(), false),
+            (format!("{stars}/a"), long_path.clone(), true),
+            (format!("{}/nomatch", "/**".repeat(3000)), MODELS_PATH.to_owned(), false),
+            (format!("{}/models", "/**".repeat(3000)), MODELS_PATH.to_owned(), true),
+            (format!("{stars}{wild}"), "/aaaaaaaaaaaaaaaaaaaa".repeat(40), false),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (glob, path, want) in cases {
+                let start = Instant::now();
+                assert_eq!(path_glob_matches(&glob, &path), Some(want), "{} segments", glob.split('/').count());
+                tx.send(start.elapsed()).unwrap();
+            }
+        });
+        for _ in 0..5 {
+            let took = rx.recv_timeout(Duration::from_secs(5)).expect("glob matcher must finish within 5 s");
+            assert!(took < Duration::from_secs(1), "took {took:?}");
         }
     }
 
