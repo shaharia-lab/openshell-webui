@@ -1,5 +1,6 @@
 //! Gateway access: the CLI registry, connections, and reflection-based calls.
 
+pub mod cli_metadata;
 mod client;
 mod codec;
 pub mod endpoint;

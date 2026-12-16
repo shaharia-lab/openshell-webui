@@ -1,0 +1,11 @@
+{
+  "name": "gw.example.test",
+  "gateway_endpoint": "https://gw.example.test:8443",
+  "is_remote": true,
+  "gateway_port": 0,
+  "auth_mode": "oidc",
+  "oidc_issuer": "https://idp.example.test/realms/openshell",
+  "oidc_client_id": "openshell-cli",
+  "oidc_audience": "openshell-api",
+  "oidc_scopes": "sandbox:read sandbox:write"
+}
