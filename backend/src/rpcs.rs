@@ -145,6 +145,16 @@ mod tests {
     }
 
     #[test]
+    fn local_only_methods_are_not_allowlisted() {
+        // Used only inside backend domain modules (reachability probe, port
+        // forwards, SSH); never callable from the browser.
+        for name in ["Health", "CreateSshSession", "RevokeSshSession", "ForwardTcp"] {
+            assert_eq!(lookup(name), None, "{name}");
+            assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
+        }
+    }
+
+    #[test]
     fn secret_writes_are_allowlisted_and_named_only() {
         for name in ["CreateSecret", "UpdateSecret", "DeleteSecret"] {
             assert_eq!(lookup(name), Some(Write), "{name}");

@@ -377,6 +377,7 @@ async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: O
         updates,
         oauth: oauth::Flows::new(oauth_redirect.map(str::to_owned)),
         registry_writer: RegistryWriter::new(dir.path().to_path_buf()),
+        local_tls_dirs: vec![dir.path().join("local-tls")],
     });
     let app = router(state.clone());
     Harness { app, fake, audit, dir, state }

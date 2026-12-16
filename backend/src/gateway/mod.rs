@@ -4,8 +4,10 @@ pub mod cli_metadata;
 mod client;
 mod codec;
 pub mod endpoint;
+pub mod local_tls;
 pub mod oidc_token;
 pub mod registry;
+pub mod registry_ops;
 pub mod registry_write;
 
 use std::{
@@ -63,6 +65,17 @@ impl Gateways {
         Ok(client)
     }
 
+    /// Drops the cached client of `name`, so the next call re-dials. Called
+    /// after every registry write to that name.
+    pub fn forget(&self, name: &str) {
+        self.conns.lock().expect("connection pool lock poisoned").remove(name);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cached(&self, name: &str) -> bool {
+        self.conns.lock().expect("connection pool lock poisoned").contains_key(name)
+    }
+
     /// Calls a unary method with an already-built request message.
     pub async fn call(
         &self,
@@ -116,5 +129,24 @@ impl Gateways {
         last.clear_field_by_name("next_page_token");
         last.set_field_by_name(items_field, prost_reflect::Value::List(items));
         Ok(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forget_drops_the_cached_client() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gateways/g");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("metadata.json"), r#"{"name":"g","gateway_endpoint":"http://127.0.0.1:1"}"#).unwrap();
+        let gws = Gateways::new(Registry::new(tmp.path()), Duration::from_secs(1));
+        gws.client("g").unwrap();
+        assert!(gws.is_cached("g"));
+        gws.forget("g");
+        assert!(!gws.is_cached("g"));
+        gws.forget("never-cached");
     }
 }

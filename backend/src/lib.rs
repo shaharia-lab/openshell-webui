@@ -68,6 +68,7 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         updates: Updates::new((!config.no_update_check).then(|| about::LATEST_RELEASE_URL.to_owned())),
         oauth: oauth::Flows::new(redirect_uri),
         registry_writer,
+        local_tls_dirs: gateway::local_tls::dirs_from_env(),
     });
     state.oauth.spawn_expiry_sweep();
     Ok((listener, state))
