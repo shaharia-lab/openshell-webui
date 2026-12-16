@@ -45,6 +45,8 @@ const CSRF: &str = "test-csrf-token";
 struct FakeGateway {
     deletes: Arc<Mutex<Vec<DeleteSandboxRequest>>>,
     profile_deletes: Arc<Mutex<Vec<DeleteProviderProfileRequest>>>,
+    creates: Arc<Mutex<Vec<CreateSandboxRequest>>>,
+    template_creates: Arc<Mutex<Vec<CreateSandboxTemplateRequest>>>,
     /// Files written through the fake `cat > "$1"`, by path, plus the size of
     /// every stdin chunk received.
     files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
@@ -148,6 +150,22 @@ impl OpenShell for FakeGateway {
         }
         self.deletes.lock().unwrap().push(req);
         Ok(Response::new(DeleteSandboxResponse::default()))
+    }
+
+    async fn create_sandbox(
+        &self,
+        req: tonic::Request<CreateSandboxRequest>,
+    ) -> Result<Response<SandboxResponse>, Status> {
+        self.creates.lock().unwrap().push(req.into_inner());
+        Ok(Response::new(SandboxResponse::default()))
+    }
+
+    async fn create_sandbox_template(
+        &self,
+        req: tonic::Request<CreateSandboxTemplateRequest>,
+    ) -> Result<Response<SandboxTemplateResponse>, Status> {
+        self.template_creates.lock().unwrap().push(req.into_inner());
+        Ok(Response::new(SandboxTemplateResponse::default()))
     }
 
     async fn delete_provider_profile(
@@ -561,4 +579,95 @@ async fn dirs_cross_site_refused() {
         .unwrap();
     let (status, _) = send(&h.app, req).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+fn outside_dir(h: &Harness) -> std::path::PathBuf {
+    h.root.parent().unwrap().parent().unwrap().join("outside")
+}
+
+/// A `CreateSandbox` body with one docker bind mount, using `key` as the
+/// name of the driver config field.
+fn create_with_mount(key: &str, source: &std::path::Path) -> Value {
+    json!({"name": "sb", "spec": {"template": {"image": "img", key: {
+        "docker": {"mounts": [{"type": "bind", "source": source.to_str().unwrap(), "target": "/sandbox/work"}]}
+    }}}})
+}
+
+#[tokio::test]
+async fn create_sandbox_with_mount_outside_roots_is_rejected() {
+    let h = harness(false).await;
+    let body = create_with_mount("driver_config", &outside_dir(&h));
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/CreateSandbox", body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body["error"].as_str().unwrap().starts_with("mount not allowed: "), "{body}");
+    assert!(h.fake.creates.lock().unwrap().is_empty());
+    assert!(h.audit.tail(10).is_empty());
+}
+
+#[tokio::test]
+async fn camel_case_driver_config_is_checked() {
+    let h = harness(false).await;
+    let body = create_with_mount("driverConfig", &outside_dir(&h));
+    let (status, _) = send(&h.app, post("/api/gw/fake/call/CreateSandbox", body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(h.fake.creates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn create_sandbox_with_mount_inside_roots_is_forwarded() {
+    let h = harness(false).await;
+    let source = h.root.join("a");
+    let (status, body) =
+        send(&h.app, post("/api/gw/fake/call/CreateSandbox", create_with_mount("driver_config", &source))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let req = h.fake.creates.lock().unwrap().pop().unwrap();
+    let config = req.spec.unwrap().template.unwrap().driver_config.unwrap();
+    let docker =
+        openshell_webui::reflect::to_json(&openshell_webui::reflect::to_dynamic(&config, "google.protobuf.Struct"));
+    assert_eq!(docker["docker"]["mounts"][0]["source"], source.to_str().unwrap());
+    assert_eq!(docker["docker"]["mounts"][0]["target"], "/sandbox/work");
+}
+
+#[tokio::test]
+async fn template_with_outside_mount_is_rejected() {
+    let h = harness(false).await;
+    let body = json!({"template": {"metadata": {"name": "t"}, "spec": {"driver_config": {
+        "docker": {"mounts": [{"type": "bind", "source": outside_dir(&h).to_str().unwrap(), "target": "/sandbox/w"}]}
+    }}}});
+    let (status, _) = send(&h.app, post("/api/gw/fake/call/CreateSandboxTemplate", body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(h.fake.template_creates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn create_sandbox_without_mounts_is_forwarded() {
+    let h = harness(false).await;
+    let body =
+        json!({"name": "sb", "spec": {"environment": {"driver_config": "production"}, "template": {"image": "img"}}});
+    let (status, _) = send(&h.app, post("/api/gw/fake/call/CreateSandbox", body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h.fake.creates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn read_only_webui_refuses_mounted_create() {
+    let h = harness(true).await;
+    let body = create_with_mount("driver_config", &h.root.join("a"));
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/CreateSandbox", body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "the WebUI runs in read-only mode");
+    assert!(h.fake.creates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mount_to_a_remote_gateway_is_rejected() {
+    let h = harness(false).await;
+    let gw_dir = h._dir.path().join("gateways/remote");
+    std::fs::create_dir_all(&gw_dir).unwrap();
+    std::fs::write(gw_dir.join("metadata.json"), json!({ "gateway_endpoint": "http://192.0.2.1:1" }).to_string())
+        .unwrap();
+    let body = create_with_mount("driver_config", &h.root.join("a"));
+    let (status, body) = send(&h.app, post("/api/gw/remote/call/CreateSandbox", body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "mount not allowed: gateway is not local");
 }

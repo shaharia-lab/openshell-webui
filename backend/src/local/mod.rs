@@ -6,3 +6,4 @@ pub mod command;
 pub mod docker;
 pub mod gateway_log;
 pub mod host_dirs;
+pub mod mount_policy;

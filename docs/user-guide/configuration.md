@@ -55,6 +55,35 @@ Notes:
   supported for mounts.
 - A missing root, or one that is not a directory, stops startup with an error.
 
+### What the roots restrict
+
+With at least one root set, the WebUI checks every mount in a request to create a sandbox or a
+template, not only the ones picked in the folder picker. A request that breaks a rule is refused
+before it reaches the gateway, with `mount not allowed: <reason>` (HTTP 403) or
+`invalid mount: <reason>` (HTTP 400) for a malformed entry. Each mount must:
+
+- be a bind mount (`"type": "bind"`), with only the fields `type`, `source`, `target` and
+  `read_only` (`read_only` must be `true` or `false`);
+- have a `source` that is a folder inside a root, written as its real path: no symlink, no `..`
+  and no trailing `/`;
+- have a `target` under `/sandbox/` (not `/sandbox` itself), with no `.`, `..` or empty parts,
+  used by one mount only and not inside another mount's target.
+
+Mounts are only accepted for a local gateway (one registered on a loopback address). A mount sent
+to any other gateway is refused; requests without mounts go through as usual. Each driver takes at
+most 3 mounts for `vm` and 10 for other drivers. These limits are the WebUI's, not the gateway's.
+
+This is a check on what the WebUI lets through, not a boundary on the gateway:
+
+- Templates already stored on the gateway (made with the CLI, or before you set roots) are not
+  checked again when a sandbox is created from them.
+- Other gateway clients, such as the CLI, are not affected.
+- The WebUI can't stop a folder from being swapped between its check and the moment the driver
+  opens it. Real isolation comes from the gateway's driver settings and from choosing narrow
+  roots.
+
+With no roots set, nothing is checked and requests pass through unchanged.
+
 ## Timeouts
 
 - Reads time out after `--timeout-secs` (20 seconds by default).
