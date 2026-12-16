@@ -162,3 +162,97 @@ describe('PortForwardsSection', () => {
     expect(screen.getByText(/other-gw/)).toBeInTheDocument()
   })
 })
+
+const FINGERPRINT_A = 'SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA'
+const sshFwd = (over: Partial<ForwardInfo> = {}) =>
+  fwd({ id: 's1', target: { kind: 'ssh' }, local_addr: '127.0.0.1:41022', ...over })
+const sshCard = (fp = FINGERPRINT_A) => (
+  <PortForwardsCard gw={GW} sandbox="sb" workspace="default" hostKeyFingerprint={fp} />
+)
+
+describe('SSH ports', () => {
+  it('the ssh start dialog warns that any local process can open a shell', async () => {
+    serveList([])
+    const bodies: unknown[] = []
+    server.use(
+      http.post('/api/gw/:gw/sandboxes/:name/forwards', async ({ request }) => {
+        bodies.push(await request.json())
+        return HttpResponse.json(sshFwd())
+      }),
+    )
+    renderApp(sshCard())
+    const user = userEvent.setup()
+    const button = () => screen.getByRole('button', { name: /Open SSH port/ })
+    await waitFor(() => expect(button()).toBeEnabled())
+    await user.click(button())
+    const dialog = await screen.findByRole('dialog')
+    expect(
+      within(dialog).getByText(
+        'While this port is open, any program or user on this computer can open a shell in the sandbox through it.',
+      ),
+    ).toBeInTheDocument()
+    await user.click(within(dialog).getByRole('button', { name: 'Open' }))
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toEqual({ kind: 'ssh' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
+
+  it('the ssh start dialog shows a server error inline', async () => {
+    serveList([])
+    server.use(
+      http.post('/api/gw/:gw/sandboxes/:name/forwards', () =>
+        HttpResponse.json(
+          { error: 'at most 32 port forwards can be open at once' },
+          { status: 429 },
+        ),
+      ),
+    )
+    renderApp(sshCard())
+    const user = userEvent.setup()
+    const button = () => screen.getByRole('button', { name: /Open SSH port/ })
+    await waitFor(() => expect(button()).toBeEnabled())
+    await user.click(button())
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Open' }))
+    expect(
+      await within(dialog).findByText('at most 32 port forwards can be open at once'),
+    ).toBeInTheDocument()
+  })
+
+  it('an ssh forward shows the ssh command and the host key', async () => {
+    serveList([sshFwd()])
+    renderApp(sshCard())
+    expect(await screen.findByText('ssh -p 41022 sandbox@127.0.0.1')).toBeInTheDocument()
+    expect(screen.getByText(FINGERPRINT_A)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copy SSH command' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copy host key' })).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'Your first connection asks you to trust this key. Check that the fingerprint matches.',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('link')).toBeNull()
+  })
+
+  it('without a published host key the ssh button is disabled with the reason', async () => {
+    serveList([])
+    const { client } = renderApp(sshCard(''))
+    await waitFor(() => expect(client.getQueryData(['session'])).toBeDefined())
+    const button = screen.getByRole('button', { name: /Open SSH port/ })
+    expect(button).toBeDisabled()
+    const user = userEvent.setup()
+    await user.hover(button.parentElement!)
+    expect(
+      await screen.findByText(
+        'this gateway publishes no SSH host key for the sandbox, so the WebUI cannot verify it; use `openshell sandbox connect` from the CLI',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('the services section labels ssh forwards', async () => {
+    serveList([sshFwd()])
+    renderApp(<PortForwardsSection />)
+    expect(await screen.findByText('SSH')).toBeInTheDocument()
+    expect(screen.getByText('ssh -p 41022 sandbox@127.0.0.1')).toBeInTheDocument()
+  })
+})

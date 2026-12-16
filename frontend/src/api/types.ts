@@ -100,7 +100,10 @@ export interface FileListing {
 }
 
 /** What a port forward reaches inside the sandbox. */
-export type ForwardTarget = { kind: 'tcp'; target_host: string; target_port: number } // PR 13 adds | { kind: 'ssh' }
+export type ForwardTarget =
+  | { kind: 'tcp'; target_host: string; target_port: number }
+  /** The sandbox's SSH server: `ssh -p <local port> sandbox@127.0.0.1`. */
+  | { kind: 'ssh' }
 
 /** A port forward from 127.0.0.1 on the WebUI's machine into a sandbox. */
 export interface ForwardInfo {

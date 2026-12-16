@@ -2,6 +2,7 @@ import { PlusIcon } from 'lucide-react'
 import { useState } from 'react'
 
 import { ForwardItem } from './forward-item'
+import { SshPortButton } from './ssh-port-button'
 import { StartForwardDialog } from './start-forward-dialog'
 import { useForwards } from '@/api/queries'
 import { Section } from '@/components/common/page'
@@ -14,10 +15,13 @@ export function PortForwardsCard({
   gw,
   sandbox,
   workspace,
+  hostKeyFingerprint = '',
 }: {
   gw: string
   sandbox: string
   workspace: string
+  /** The sandbox's published SSH host key; empty when the gateway publishes none. */
+  hostKeyFingerprint?: string
 }) {
   const forwards = useForwards()
   const [starting, setStarting] = useState(false)
@@ -31,7 +35,12 @@ export function PortForwardsCard({
           <WriteButton size="sm" variant="outline" onClick={() => setStarting(true)}>
             <PlusIcon /> Forward port
           </WriteButton>
-          {/* PR 13: the "Open SSH port" control goes here */}
+          <SshPortButton
+            gw={gw}
+            workspace={workspace}
+            sandbox={sandbox}
+            hostKeyFingerprint={hostKeyFingerprint}
+          />
         </div>
       }
     >
@@ -45,7 +54,7 @@ export function PortForwardsCard({
           return (
             <ItemGroup className="gap-2">
               {mine.map((f) => (
-                <ForwardItem key={f.id} forward={f} />
+                <ForwardItem key={f.id} forward={f} hostKeyFingerprint={hostKeyFingerprint} />
               ))}
             </ItemGroup>
           )

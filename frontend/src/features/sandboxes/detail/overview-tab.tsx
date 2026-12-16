@@ -198,7 +198,12 @@ export function OverviewTab({ gw, sandbox }: { gw: string; sandbox: Sandbox }) {
         <div className="space-y-6">
           <ProvidersCard gw={gw} sandbox={sandbox} />
           <ServicesCard gw={gw} sandboxRef={refOf(sandbox)} />
-          <PortForwardsCard gw={gw} sandbox={m.name ?? ''} workspace={refOf(sandbox).workspace} />
+          <PortForwardsCard
+            gw={gw}
+            sandbox={m.name ?? ''}
+            workspace={refOf(sandbox).workspace}
+            hostKeyFingerprint={sandbox.host_key_fingerprint ?? ''}
+          />
         </div>
       </div>
 

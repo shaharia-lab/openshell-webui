@@ -1,6 +1,6 @@
 import { Link } from 'react-router'
 
-import { describeTarget, localUrl } from './target'
+import { describeTarget, localUrl, sshCommand } from './target'
 import { useStopForward } from '@/api/mutations'
 import type { ForwardInfo } from '@/api/types'
 import { CopyButton } from '@/components/common/copy-button'
@@ -10,19 +10,26 @@ import { Item, ItemActions, ItemContent, ItemDescription, ItemTitle } from '@/co
 import { useScope } from '@/hooks/use-scope'
 import { sandboxHref } from '@/lib/sandbox'
 
-/** One port forward: target, local address, connections, last error and Stop or Remove. */
+/**
+ * One port forward: target, local address, connections, last error and Stop
+ * or Remove. An SSH port also shows its `ssh` command and, when given, the
+ * sandbox's host key fingerprint.
+ */
 export function ForwardItem({
   forward: f,
   showSandbox,
+  hostKeyFingerprint,
 }: {
   forward: ForwardInfo
   showSandbox?: boolean
+  hostKeyFingerprint?: string
 }) {
   const { gw, ws } = useScope()
   const stop = useStopForward()
   const url = localUrl(f)
   const ended = !!f.ended_at
   const action = ended ? 'Remove' : 'Stop'
+  const ssh = f.target.kind === 'ssh' && !ended ? sshCommand(f) : null
 
   return (
     <Item variant="outline" size="sm">
@@ -65,6 +72,25 @@ export function ForwardItem({
               </span>
             )}
           </span>
+          {ssh && (
+            <span className="flex flex-wrap items-center gap-1">
+              <code className="font-mono">{ssh}</code>
+              <CopyButton value={ssh} label="Copy SSH command" />
+            </span>
+          )}
+          {ssh && hostKeyFingerprint && (
+            <span className="block text-xs">
+              <span className="flex flex-wrap items-center gap-1">
+                <span>Host key:</span>
+                <code className="font-mono break-all">{hostKeyFingerprint}</code>
+                <CopyButton value={hostKeyFingerprint} label="Copy host key" />
+              </span>
+              <span className="block text-muted-foreground">
+                Your first connection asks you to trust this key. Check that the fingerprint
+                matches.
+              </span>
+            </span>
+          )}
           {showSandbox && (f.gw !== gw || f.workspace !== ws) && (
             <span className="block text-xs">
               {f.gw} / {f.workspace}

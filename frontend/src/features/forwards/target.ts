@@ -11,8 +11,10 @@ export function describeTarget(t: ForwardTarget): string {
       return t.target_host.includes(':')
         ? `[${t.target_host}]:${t.target_port}`
         : `${t.target_host}:${t.target_port}`
+    case 'ssh':
+      return 'SSH'
     default:
-      return unknownKind(t.kind)
+      return unknownKind(t)
   }
 }
 
@@ -22,7 +24,15 @@ export function localUrl(f: ForwardInfo): string | null {
   switch (f.target.kind) {
     case 'tcp':
       return `http://${f.local_addr}`
+    case 'ssh':
+      return null
     default:
-      return unknownKind(f.target.kind)
+      return unknownKind(f.target)
   }
+}
+
+/** The command that reaches an SSH port, e.g. `ssh -p 41022 sandbox@127.0.0.1`. */
+export function sshCommand(f: ForwardInfo): string {
+  const port = f.local_addr.slice(f.local_addr.lastIndexOf(':') + 1)
+  return `ssh -p ${port} sandbox@127.0.0.1`
 }
