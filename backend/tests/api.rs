@@ -78,6 +78,10 @@ struct FakeGateway {
     events: Arc<Mutex<Vec<(&'static str, String)>>>,
     /// Every `ConfigureProviderRefresh` takes (and keeps) one permit.
     configure_gate: Gate,
+    /// Every `RotateProviderCredential` takes (and keeps) one permit.
+    rotate_gate: Gate,
+    /// An `sso*` `GetProvider` waits for a permit after it is recorded.
+    provider_get_gate: Gate,
 }
 
 /// A semaphore that starts open; tests close it and release calls one by one.
@@ -220,6 +224,7 @@ impl OpenShell for FakeGateway {
         let req = req.into_inner();
         if req.name.starts_with("sso") {
             self.provider_gets.lock().unwrap().push(req.clone());
+            drop(self.provider_get_gate.0.acquire().await.unwrap());
             let id = self.provider_ids.lock().unwrap().get(&req.name).cloned().unwrap_or(format!("id-{}", req.name));
             let provider = Provider {
                 metadata: Some(ObjectMeta { name: req.name, workspace: "team".into(), id, ..Default::default() }),
@@ -408,6 +413,7 @@ impl OpenShell for FakeGateway {
         req: tonic::Request<RotateProviderCredentialRequest>,
     ) -> Result<Response<RotateProviderCredentialResponse>, Status> {
         let req = req.into_inner();
+        self.rotate_gate.0.acquire().await.unwrap().forget();
         self.events.lock().unwrap().push(("rotate", req.provider.clone()));
         let status = if req.provider == "sso-rotate-fails" {
             ProviderCredentialRefreshStatus {
@@ -1552,29 +1558,72 @@ async fn gateway_reregistered_during_authorization_writes_nothing() {
 async fn a_cancel_during_completion_writes_nothing() {
     let (h, iss) = sso_harness(false).await;
     let (_, started) = authorize(&h, "sso", "team", "access_token", &iss.issuer).await;
-    let key = "provider-oauth:fake:team:sso:SSO_TOKEN";
-    // Hold the credential lock so the completion waits right before it commits.
-    let held = h.state.credential_locks.lock(key).await;
-    let (app, s2) = (h.app.clone(), started.clone());
-    let state = url_query(s2["authorize_url"].as_str().unwrap())["state"].clone();
+    assert_eq!(h.fake.provider_gets.lock().unwrap().len(), 1);
+    // The completion's re-capture is recorded, then waits: the exchange is over
+    // and on_tokens is running, right before the commit checks.
+    h.fake.provider_get_gate.close();
+    let app = h.app.clone();
+    let state = url_query(started["authorize_url"].as_str().unwrap())["state"].clone();
     let cb = tokio::spawn(async move { send_text(&app, get(&format!("/callback?state={state}&code={CODE}"))).await });
-    let id = started["flow_id"].as_str().unwrap().to_owned();
-    for _ in 0..200 {
-        if flow_status(&h, &id).await["status"] == "completing" {
+    for _ in 0..300 {
+        if h.fake.provider_gets.lock().unwrap().len() == 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(flow_status(&h, &id).await["status"], "completing");
-    h.state.oauth.cancel_key(key);
-    drop(held);
+    assert_eq!(h.fake.provider_gets.lock().unwrap().len(), 2, "the completion is re-capturing");
+    h.state.oauth.cancel_key("provider-oauth:fake:team:sso:SSO_TOKEN");
+    h.fake.provider_get_gate.release(1 << 10);
     cb.await.unwrap();
-    assert_eq!(flow_status(&h, &id).await, json!({"status": "cancelled"}));
+    let id = started["flow_id"].as_str().unwrap();
+    assert_eq!(flow_status(&h, id).await, json!({"status": "cancelled"}));
     assert!(h.fake.refresh_configs.lock().unwrap().is_empty());
     assert!(h.fake.rotates.lock().unwrap().is_empty());
     let outcomes = outcome_entries(&h);
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0]["error"], oauth::CANCELLED_TEXT);
+}
+
+async fn wait_for_audit(h: &Harness, method: &str) {
+    for _ in 0..300 {
+        if h.audit.tail(100).iter().any(|e| e["method"] == method) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no {method} audit entry");
+}
+
+async fn slow_completion(h: &Harness) -> Result<(), oauth::FlowError> {
+    let ws = Workspace::Named("team".into());
+    let snap = provider_oauth::capture(&h.state, "fake", &ws, "sso", "access_token").await.unwrap();
+    let c = provider_oauth::Completion::new(&h.state, snap, CLIENT_ID.into()).with_budget(Duration::from_millis(300));
+    tokio::time::timeout(Duration::from_secs(3), c.run(tokens(FAKE_REFRESH)))
+        .await
+        .expect("the completion answers within its budget")
+}
+
+#[tokio::test]
+async fn a_save_past_the_budget_is_reported_uncertain_and_still_audited() {
+    let (h, _iss) = sso_harness(false).await;
+    h.fake.configure_gate.close();
+    let err = slow_completion(&h).await.unwrap_err();
+    assert_eq!(err.0, sensitive::text("outcomeUncertain"));
+    // The write was not dropped halfway: it finishes and is audited.
+    h.fake.configure_gate.release(1);
+    wait_for_audit(&h, "ConfigureProviderRefresh").await;
+    wait_for_audit(&h, "RotateProviderCredential").await;
+    assert_eq!(h.fake.refresh_configs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rotation_past_the_budget_reports_saved_material() {
+    let (h, _iss) = sso_harness(false).await;
+    h.fake.rotate_gate.close();
+    let err = slow_completion(&h).await.unwrap_err();
+    assert_eq!(err.0, sensitive::text("oauthSavedRotateFailed"));
+    h.fake.rotate_gate.release(1);
+    wait_for_audit(&h, "RotateProviderCredential").await;
 }
 
 #[tokio::test]

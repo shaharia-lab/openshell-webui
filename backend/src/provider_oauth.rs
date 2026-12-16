@@ -9,7 +9,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -225,12 +229,18 @@ impl OutcomeAudit {
 }
 
 /// The completion handler `oauth::Flows` runs with the tokens.
+#[derive(Clone)]
 pub struct Completion {
     state: AppState,
     snapshot: Snapshot,
     client_id: String,
     outcome: OutcomeAudit,
+    budget: Duration,
 }
+
+/// How long a completion may take before it reports its own result: below
+/// the flow's 60 s completion deadline, so that deadline never decides it.
+pub const COMPLETION_BUDGET: Duration = Duration::from_secs(50);
 
 impl Completion {
     pub fn new(state: &AppState, snapshot: Snapshot, client_id: String) -> Self {
@@ -241,7 +251,14 @@ impl Completion {
             provider: snapshot.provider.clone(),
             credential_key: snapshot.input_key.clone(),
         };
-        Self { state: state.clone(), snapshot, client_id, outcome }
+        Self { state: state.clone(), snapshot, client_id, outcome, budget: COMPLETION_BUDGET }
+    }
+
+    /// Replaces [`COMPLETION_BUDGET`] (tests).
+    #[doc(hidden)]
+    pub fn with_budget(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// Saves the refresh token as refresh material and rotates once. Writes
@@ -254,19 +271,51 @@ impl Completion {
     }
 
     async fn commit(&self, tokens: Tokens) -> Result<(), FlowError> {
+        let deadline = tokio::time::Instant::now() + self.budget;
         let Some(refresh_token) = tokens.refresh_token.filter(|t| !t.trim().is_empty()) else {
             return Err(FlowError(text("oauthNoRefreshToken")));
         };
         let snap = &self.snapshot;
-        let _guard = self.state.credential_locks.lock(&flow_key(snap)).await;
-        match capture(&self.state, &snap.gw, &snap.ws, &snap.provider, &snap.input_key).await {
-            Ok(now) if now == *snap => {}
-            _ => return Err(FlowError(text("oauthChanged"))),
+        let late = || FlowError(oauth::COMPLETION_TIMEOUT_TEXT);
+        let guard = tokio::time::timeout_at(deadline, self.state.credential_locks.lock(&flow_key(snap)))
+            .await
+            .map_err(|_| late())?;
+        match tokio::time::timeout_at(
+            deadline,
+            capture(&self.state, &snap.gw, &snap.ws, &snap.provider, &snap.input_key),
+        )
+        .await
+        {
+            Err(_) => return Err(late()),
+            Ok(Ok(now)) if now == *snap => {}
+            Ok(_) => return Err(FlowError(text("oauthChanged"))),
         }
-        // A newer start for this credential or a cancel landed while we waited.
+        // `cancel_key` marked this flow while it was completing.
         if oauth::flow_cancelled() {
             return Err(FlowError(oauth::CANCELLED_TEXT));
         }
+        // The writes run in their own task, holding the credential lock: a
+        // deadline drops this future, never a write halfway, and every write
+        // is audited when it ends.
+        let saved = Arc::new(AtomicBool::new(false));
+        let writes = tokio::spawn(self.clone().write_all(refresh_token, saved.clone(), guard));
+        match tokio::time::timeout_at(deadline, writes).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_panicked)) => Err(FlowError(oauth::COMPLETION_FAILED_TEXT)),
+            Err(_late) if saved.load(Ordering::SeqCst) => Err(FlowError(text("oauthSavedRotateFailed"))),
+            Err(_late) => Err(FlowError(text("outcomeUncertain"))),
+        }
+    }
+
+    /// ConfigureProviderRefresh, then RotateProviderCredential; `saved` is set
+    /// once the material is stored.
+    async fn write_all(
+        self,
+        refresh_token: String,
+        saved: Arc<AtomicBool>,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), FlowError> {
+        let snap = &self.snapshot;
         let key = snap.target.credential_key.clone();
         let configure = ConfigureProviderRefreshRequest {
             workspace_scope: Some(snap.ws.selector_proto()),
@@ -287,6 +336,7 @@ impl Completion {
         if let Err(e) = result {
             return Err(FlowError(sensitive::fixed_text("ConfigureProviderRefresh", &e)));
         }
+        saved.store(true, Ordering::SeqCst);
 
         let rotate = RotateProviderCredentialRequest {
             workspace_scope: Some(snap.ws.selector_proto()),
