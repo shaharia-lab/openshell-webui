@@ -101,8 +101,15 @@ mod tests {
         }
     }
 
+    /// The SSH handoff (PR 13): used only inside `forward::ssh`, never callable from the browser.
+    const SSH_HANDOFF_NEVER_ALLOWLISTED: &[&str] = &["CreateSshSession", "RevokeSshSession", "ForwardTcp"];
+
     #[test]
     fn sensitive_methods_are_not_allowlisted() {
+        for name in SSH_HANDOFF_NEVER_ALLOWLISTED {
+            assert_eq!(lookup(name), None, "{name}");
+            assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
+        }
         for name in [
             "IssueSandboxToken",
             "RefreshSandboxToken",

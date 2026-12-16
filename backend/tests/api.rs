@@ -186,7 +186,7 @@ impl OpenShell for FakeGateway {
             "sb-ssh" | "sb-fwdfail" | "sb-hang" => {}
             "sb-denied" => return Err(Status::permission_denied(SENTINEL)),
             "sb-replaced" => sandbox_id = "id-other".into(),
-            "sb-badsession" => token = "bad token;".into(),
+            "sb-badsession" => token = format!("bad token;{n}"),
             "sb-slow" => tokio::time::sleep(Duration::from_millis(300)).await,
             _ => return Err(Status::unimplemented("not in the fake")),
         }
@@ -1744,7 +1744,8 @@ async fn an_invalid_session_response_is_revoked_and_refused() {
     let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
     assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
     eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::BAD_SESSION)).await;
-    eventually(|| *h.fake.ssh_revokes.lock().unwrap() == ["bad token;"]).await;
+    eventually(|| *h.fake.ssh_revokes.lock().unwrap() == ["bad token;0"]).await;
+    assert_revoked_once_each(&h.fake);
     assert!(ssh_inits(&h.fake, "sb-badsession").is_empty());
 }
 
@@ -1844,4 +1845,117 @@ async fn the_direct_path_never_creates_a_session() {
     assert_eq!(echo(&mut sock, b"ping").await, b"ping");
     assert_eq!(h.fake.ssh_sessions.load(Ordering::SeqCst), 0);
     assert!(h.fake.ssh_tokens.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_call_endpoint_refuses_the_ssh_handoff_rpcs() {
+    let h = harness(false).await;
+    for name in ["CreateSshSession", "RevokeSshSession", "ForwardTcp"] {
+        let (status, body) = send(&h.app, post(&format!("/api/gw/fake/call/{name}"), json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+        assert!(body["error"].as_str().unwrap().contains("method not available in the WebUI"), "{name}: {body}");
+    }
+    assert_eq!(h.fake.ssh_sessions.load(Ordering::SeqCst), 0);
+    assert!(h.fake.ssh_revokes.lock().unwrap().is_empty());
+    assert!(h.fake.forward_inits.lock().unwrap().is_empty());
+    assert!(h.audit.tail(1).is_empty());
+}
+
+thread_local! {
+    /// Where this thread's log events go while a test captures them.
+    static CAPTURE: std::cell::RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Writes a log line into the calling thread's capture buffer, if any.
+struct ThreadCapture;
+
+impl std::io::Write for ThreadCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        CAPTURE.with(|c| {
+            if let Some(out) = c.borrow().as_ref() {
+                out.lock().unwrap().extend_from_slice(buf);
+            }
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Captures every log event (any level) emitted on this thread from now on.
+/// One global subscriber records only on threads that opted in: a scoped
+/// `set_default` misses events when other test threads race the callsite
+/// cache. With a `current_thread` runtime every task of the test runs here.
+fn capture_logs_on_this_thread() -> Arc<Mutex<Vec<u8>>> {
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        // Dynamic: `filter_fn` would cache its first answer per callsite, for every thread.
+        let capturing = tracing_subscriber::filter::DynFilterFn::new(|_, _| CAPTURE.with(|c| c.borrow().is_some()))
+            .with_callsite_filter(|_| tracing::subscriber::Interest::sometimes());
+        let layer =
+            tracing_subscriber::fmt::layer().with_ansi(false).with_writer(|| ThreadCapture).with_filter(capturing);
+        tracing_subscriber::registry().with(layer).try_init().expect("no other global subscriber in tests");
+    });
+    let out = Arc::new(Mutex::new(Vec::new()));
+    CAPTURE.with(|c| *c.borrow_mut() = Some(Arc::clone(&out)));
+    out
+}
+
+/// Sends a request and returns the raw body text.
+async fn send_text(app: &Router, req: Request<Body>) -> (StatusCode, String) {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_tokens_never_reach_responses_logs_or_the_audit_log() {
+    let log = capture_logs_on_this_thread();
+
+    let h = harness(false).await;
+    let mut bodies = String::new();
+    let mut ids = Vec::new();
+    for sb in ["sb-ssh", "sb-denied", "sb-fwdfail", "sb-badsession"] {
+        let (status, text) = send_text(&h.app, post(&ssh_path(sb), json!({"kind":"ssh"}))).await;
+        assert_eq!(status, StatusCode::OK, "{sb}: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        bodies.push_str(&text);
+        ids.push(v["id"].as_str().unwrap().to_owned());
+        let addr = v["local_addr"].as_str().unwrap().to_owned();
+        for _ in 0..3 {
+            if sb == "sb-ssh" {
+                let mut sock = ssh_connect(&addr).await;
+                assert_eq!(echo(&mut sock, b"ping").await, b"ping");
+            } else {
+                let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                assert!(reads_eof(&mut sock, Duration::from_secs(2)).await, "{sb}");
+            }
+        }
+    }
+    eventually(|| h.fake.ssh_tokens.lock().unwrap().len() == 9 && revoked_once_each(&h.fake)).await;
+    let (_, text) = send_text(&h.app, get("/api/forwards")).await;
+    bodies.push_str(&text);
+    for id in &ids {
+        let (status, text) = send_text(&h.app, delete(&format!("/api/forwards/{id}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        bodies.push_str(&text);
+    }
+    h.state.forwards.shutdown().await;
+
+    CAPTURE.with(|c| c.borrow_mut().take());
+    let log = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
+    let audit = std::fs::read_to_string(h.audit.path()).unwrap();
+    assert!(!log.is_empty(), "nothing was logged: the capture is not working");
+    assert!(log.contains("TRACE"), "trace events were not captured");
+    assert!(!h.fake.ssh_tokens.lock().unwrap().is_empty(), "no tokens were issued");
+    for needle in ["SSHTOKEN-", "bad token;", SENTINEL] {
+        assert!(!bodies.contains(needle), "an HTTP body contains {needle}");
+        assert!(!audit.contains(needle), "the audit log contains {needle}");
+        assert!(!log.contains(needle), "the log contains {needle}");
+    }
+    assert_revoked_once_each(&h.fake);
 }
