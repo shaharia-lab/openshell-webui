@@ -92,14 +92,33 @@ export function useBulkSandboxActions(gw: string) {
     /**
      * Starts each sandbox only if a fresh read at execution time still allows
      * it (same id, startable, nothing pending); lists the skipped ones by reason.
+     * Each worker checks one sandbox and sends its Start right away, so the
+     * window between check and write is one round trip, not the whole batch.
      */
     start: async (refs: CheckedRef[]) => {
       const skipped = new Map<SkipReason, SandboxRef[]>()
-      const startable: CheckedRef[] = []
-      const checkFailed = await forEachLimited(refs, async (r) => {
-        const why = skipReason(r, await fetchSandboxFresh(qc, gw, r))
-        if (why) skipped.set(why, [...(skipped.get(why) ?? []), r])
-        else startable.push(r)
+      const checkFailed: { item: CheckedRef; error: unknown }[] = []
+      const startFailed: { item: CheckedRef; error: unknown }[] = []
+      let started = 0
+      await forEachLimited(refs, async (r) => {
+        let fresh: pb.Sandbox | undefined
+        try {
+          fresh = await fetchSandboxFresh(qc, gw, r)
+        } catch (error) {
+          checkFailed.push({ item: r, error })
+          return
+        }
+        const why = skipReason(r, fresh)
+        if (why) {
+          skipped.set(why, [...(skipped.get(why) ?? []), r])
+          return
+        }
+        try {
+          await start.mutateAsync({ ws: r.workspace, body: { name: r.name } })
+          started++
+        } catch (error) {
+          startFailed.push({ item: r, error })
+        }
       })
       for (const [why, list] of skipped) toast.warning(SKIP_TEXT[why](list.length, names(list)))
       if (checkFailed.length) {
@@ -109,12 +128,15 @@ export function useBulkSandboxActions(gw: string) {
             .join('\n'),
         })
       }
-      if (!startable.length) return checkFailed.length === 0 && skipped.size === 0
-      return runAll(
-        startable,
-        (r) => start.mutateAsync({ ws: r.workspace, body: { name: r.name } }),
-        'Starting',
-      )
+      if (started) toast.success(`Starting ${plural(started)}.`)
+      if (startFailed.length) {
+        toast.error(`${startFailed.length} of ${plural(started + startFailed.length)} failed`, {
+          description: startFailed
+            .map((f) => `${f.item.name}: ${errorMessage(f.error)}`)
+            .join('\n'),
+        })
+      }
+      return checkFailed.length === 0 && skipped.size === 0 && startFailed.length === 0
     },
     stop: (refs: SandboxRef[], onDone?: () => void) =>
       confirm({
