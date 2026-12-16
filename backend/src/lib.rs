@@ -9,6 +9,7 @@ pub mod about;
 pub mod audit;
 pub mod config;
 pub mod convert;
+pub mod diagnostics;
 pub mod error;
 pub mod exec;
 pub mod files;

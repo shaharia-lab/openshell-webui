@@ -88,9 +88,28 @@ impl GatewayClient {
         message: DynamicMessage,
         timeout: Duration,
     ) -> Result<DynamicMessage, Status> {
+        let request = self.request(message, Some(timeout))?;
+        self.call(method, request, timeout).await
+    }
+
+    /// Calls `Health` without the OIDC bearer: the method is unauthenticated
+    /// upstream, so reachability is reported even when the token is missing
+    /// or expired. mTLS still applies, as part of the transport.
+    pub async fn health(&self, timeout: Duration) -> Result<DynamicMessage, Status> {
+        let method = crate::reflect::method("Health").map_err(|_| Status::internal("Health is not in the schema"))?;
+        let mut request = Request::new(DynamicMessage::new(method.input()));
+        request.set_timeout(timeout);
+        self.call(&method, request, timeout).await
+    }
+
+    async fn call(
+        &self,
+        method: &MethodDescriptor,
+        request: Request<DynamicMessage>,
+        timeout: Duration,
+    ) -> Result<DynamicMessage, Status> {
         let path = path(method)?;
         let mut grpc = tonic::client::Grpc::new(self.channel.clone());
-        let request = self.request(message, Some(timeout))?;
         let call = async {
             grpc.ready().await.map_err(|e| Status::unavailable(format!("gateway unreachable: {e}")))?;
             grpc.unary(request, path, DynamicCodec::new(method.output())).await

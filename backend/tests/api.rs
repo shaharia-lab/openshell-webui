@@ -17,6 +17,7 @@ use http_body_util::BodyExt;
 use openshell_webui::{
     about::Updates,
     audit::AuditLog,
+    diagnostics,
     error::{status_with_error_info, status_with_reason},
     gateway::{Gateways, Registry, registry_write::RegistryWriter},
     http::router,
@@ -1030,4 +1031,57 @@ async fn refresh_material_from_a_secret_reaches_the_gateway() {
     assert_eq!(req.material, [("client_id".to_owned(), "abc".to_owned())].into());
     assert_eq!(req.material_secrets, [("client_secret".to_owned(), "oauth-client".to_owned())].into());
     assert_eq!(req.secret_material_keys, ["client_id", "client_secret"]);
+}
+
+/// Registers another gateway in the harness's CLI config directory.
+fn add_gateway(h: &Harness, name: &str, meta: Value) {
+    let dir = h.dir.path().join("gateways").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("metadata.json"), meta.to_string()).unwrap();
+}
+
+/// The fake gateway's endpoint, for more registry entries that point at it.
+fn fake_endpoint(h: &Harness) -> String {
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(h.dir.path().join("gateways/fake/metadata.json")).unwrap()).unwrap();
+    meta["gateway_endpoint"].as_str().unwrap().to_owned()
+}
+
+fn row<'a>(r: &'a Value, name: &str) -> &'a Value {
+    r["gateways"].as_array().unwrap().iter().find(|g| g["name"] == name).unwrap()
+}
+
+#[tokio::test]
+async fn a_hanging_gateway_does_not_block_the_others() {
+    let h = harness(false).await;
+    // Accepts TCP and never answers; the accepted sockets stay open.
+    let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hang_addr = hang.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in hang.incoming() {
+            held.push(s);
+        }
+    });
+    add_gateway(&h, "hang", json!({ "gateway_endpoint": format!("http://{hang_addr}") }));
+    add_gateway(&h, "oidc-gw", json!({ "gateway_endpoint": fake_endpoint(&h), "auth_mode": "oidc" }));
+
+    let gws = Gateways::new(Registry::new(h.dir.path()), Duration::from_secs(5));
+    let t = std::time::Instant::now();
+    let r = diagnostics::collect(&gws, None, Duration::from_millis(500)).await.unwrap();
+    assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
+    let r = serde_json::to_value(&r).unwrap();
+
+    let fake = row(&r, "fake");
+    assert_eq!(fake["health"], "ok");
+    assert!(fake["latency_ms"].is_u64());
+    let hung = row(&r, "hang");
+    assert_eq!(hung["health"], "error");
+    assert_eq!(hung["error"], "timed out");
+    assert!(hung.get("latency_ms").is_none());
+    let oidc = row(&r, "oidc-gw");
+    assert_eq!(oidc["health"], "ok", "Health needs no bearer");
+    assert_eq!(oidc["oidc_token"], json!({"state": "missing"}));
+    assert_eq!(oidc["login_prompt_required"], false);
+    assert_eq!(r["docker"]["available"], false);
 }
