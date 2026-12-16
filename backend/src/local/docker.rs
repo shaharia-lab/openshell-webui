@@ -1,10 +1,10 @@
 //! OpenShell-managed containers on the local Docker engine, with live stats.
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-use super::command;
+use super::command::{self, RunFailure};
 
 const MANAGED_FILTER: &str = "label=openshell.ai/managed-by=openshell";
 
@@ -59,8 +59,10 @@ struct StatsLine {
 }
 
 /// The local Docker CLI, pointed at the same engine as the local gateway.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Docker {
+    /// The CLI to run: `docker` from `PATH`, or a test script.
+    bin: String,
     /// `DOCKER_HOST` for the CLI when the WebUI's own environment has none.
     host: Option<String>,
 }
@@ -77,13 +79,45 @@ impl Docker {
             Ok(h) if !h.is_empty() => None,
             _ => std::fs::read_to_string(config_dir.join("gateway.env")).ok().and_then(|env| docker_host(&env)),
         };
-        Some(Self { host })
+        Some(Self { bin: "docker".into(), host })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_bin(bin: impl Into<String>, host: Option<String>) -> Self {
+        Self { bin: bin.into(), host }
+    }
+
+    fn env(&self) -> Vec<(&str, &str)> {
+        self.host.as_deref().map(|h| vec![("DOCKER_HOST", h)]).unwrap_or_default()
     }
 
     async fn run(&self, args: &[&str]) -> Result<String, String> {
-        match &self.host {
-            Some(host) => command::output_with_env("docker", args, &[("DOCKER_HOST", host)]).await,
-            None => command::output("docker", args).await,
+        command::output_with_env(&self.bin, args, &self.env()).await
+    }
+
+    /// The engine's version from `docker info`. Stderr is never kept.
+    pub async fn server_version(&self, timeout: Duration) -> Result<String, RunFailure> {
+        let out = command::run(&self.bin, &["info", "--format", "{{.ServerVersion}}"], &self.env(), timeout).await?;
+        Ok(out.trim().to_owned())
+    }
+
+    /// The `DOCKER_HOST` the CLI uses, without any `user[:password]@`.
+    pub fn display_host(&self) -> Option<String> {
+        self.display_host_from(std::env::var("DOCKER_HOST").ok())
+    }
+
+    fn display_host_from(&self, env: Option<String>) -> Option<String> {
+        let host = env.filter(|h| !h.is_empty()).or_else(|| self.host.clone())?;
+        match url::Url::parse(&host) {
+            Ok(mut u) => {
+                if u.has_authority() {
+                    let _ = u.set_username("");
+                    let _ = u.set_password(None);
+                }
+                Some(u.to_string())
+            }
+            Err(_) if host.contains('@') => None,
+            Err(_) => Some(host),
         }
     }
 
@@ -186,5 +220,75 @@ garbage"#;
         let json = serde_json::to_value(&list[0]).unwrap();
         assert_eq!(json["memPerc"], "1%");
         assert!(serde_json::to_value(&list[1]).unwrap().get("cpu").is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod run_tests {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::local::command::RunFailure;
+
+    fn script(dir: &tempfile::TempDir, body: &str) -> String {
+        let path = dir.path().join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn docker_info_reports_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Docker::with_bin(script(&dir, r#"echo " 27.3.1 ""#), None);
+        assert_eq!(d.server_version(Duration::from_secs(5)).await.unwrap(), "27.3.1");
+    }
+
+    #[tokio::test]
+    async fn docker_info_failure_drops_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Docker::with_bin(script(&dir, r#"echo "tcp://u:SENTINEL@h" >&2; exit 3"#), None);
+        let err = d.server_version(Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(err, RunFailure::Exited(Some(3)));
+        assert!(!format!("{err:?}").contains("SENTINEL"));
+    }
+
+    #[tokio::test]
+    async fn docker_info_times_out_and_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Docker::with_bin(script(&dir, "exec sleep 30"), None);
+        let t = Instant::now();
+        assert_eq!(d.server_version(Duration::from_millis(200)).await.unwrap_err(), RunFailure::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn docker_host_is_passed_to_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Docker::with_bin(script(&dir, r#"echo "$DOCKER_HOST""#), Some("unix:///tmp/fake.sock".into()));
+        assert_eq!(d.server_version(Duration::from_secs(5)).await.unwrap(), "unix:///tmp/fake.sock");
+    }
+
+    #[tokio::test]
+    async fn missing_binary_is_not_started() {
+        let d = Docker::with_bin("/nonexistent/docker", None);
+        assert_eq!(d.server_version(Duration::from_secs(5)).await.unwrap_err(), RunFailure::NotStarted);
+    }
+
+    #[test]
+    fn display_host_strips_userinfo() {
+        let d = Docker::with_bin("docker", Some("ssh://me:pw@box".into()));
+        assert_eq!(d.display_host_from(None), Some("ssh://box".into()));
+        let d = Docker::with_bin("docker", Some("unix:///run/docker.sock".into()));
+        assert_eq!(d.display_host_from(None), Some("unix:///run/docker.sock".into()));
+        let d = Docker::with_bin("docker", None);
+        assert_eq!(d.display_host_from(None), None);
+        assert_eq!(d.display_host_from(Some(String::new())), None, "empty env is unset");
+        assert_eq!(d.display_host_from(Some("tcp://u@h:2376".into())), Some("tcp://h:2376".into()));
+        assert_eq!(d.display_host_from(Some("not a url".into())), Some("not a url".into()));
+        assert_eq!(d.display_host_from(Some("weird u@h".into())), None, "unparsable with @ is dropped");
     }
 }
