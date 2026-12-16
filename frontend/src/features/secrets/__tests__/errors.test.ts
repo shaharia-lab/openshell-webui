@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { secretErrorMessage, secretErrorText } from '../errors'
+import { createSecretErrorText, secretErrorMessage, secretErrorText } from '../errors'
 import { ApiError, SAFE_TEXT, SANITIZED_ERROR } from '@/api/errors'
 
 const VALUE = 'not-a-real-secret-9c1e'
@@ -68,5 +68,21 @@ describe('secretErrorText', () => {
     const text = secretErrorMessage(new ApiError(`bad value ${VALUE}`, 400, 'InvalidArgument'))
     expect(text).toContain('The gateway rejected the input.')
     expect(text).not.toContain(VALUE)
+  })
+})
+
+describe('createSecretErrorText', () => {
+  it('never reports a stale version for a create', () => {
+    expect(createSecretErrorText(new ApiError(SANITIZED_ERROR.conflict, 409, 'Aborted'))).toBe(
+      'Creating the secret was interrupted. Try again.',
+    )
+    expect(
+      createSecretErrorText(
+        new ApiError('x', 400, 'FailedPrecondition', 'RESOURCE_VERSION_CONFLICT'),
+      ),
+    ).toBeUndefined()
+    expect(createSecretErrorText(new ApiError(SANITIZED_ERROR.exists, 409, 'AlreadyExists'))).toBe(
+      'A secret with this name already exists in this workspace.',
+    )
   })
 })

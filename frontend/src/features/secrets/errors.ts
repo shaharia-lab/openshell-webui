@@ -32,6 +32,18 @@ export function secretErrorText(err: unknown): string | undefined {
   return undefined
 }
 
+/**
+ * CreateSecret has no version, so nothing about it can be stale: its
+ * `Aborted` means creation was interrupted by workspace cleanup (upstream
+ * asks to retry). Everything else as `secretErrorText`.
+ */
+export function createSecretErrorText(err: unknown): string | undefined {
+  if (err instanceof ApiError && err.code === 'Aborted')
+    return 'Creating the secret was interrupted. Try again.'
+  if (isStaleVersion(err)) return undefined
+  return secretErrorText(err)
+}
+
 /** For places outside `useValueSafeSubmit` (delete confirm, query errors). */
 export function secretErrorMessage(err: unknown): string {
   return safeErrorMessage(err, secretErrorText)

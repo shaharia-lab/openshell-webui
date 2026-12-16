@@ -5,7 +5,7 @@ import { Controller, useFieldArray, useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
-import { secretErrorText } from './errors'
+import { createSecretErrorText } from './errors'
 import { SecretValueInput, type SecretValueHandle } from './secret-value-input'
 import { createSecret } from './submit'
 import {
@@ -82,7 +82,7 @@ function CreateSecretForm({ gw, ws, onDone }: { gw: string; ws: string; onDone: 
   const handle = useRef<SecretValueHandle>(null)
   const [blocked, setBlocked] = useState(false)
   const [valueError, setValueError] = useState<string | null>(null)
-  const { run, pending, error } = useValueSafeSubmit(secretErrorText)
+  const { run, pending, error } = useValueSafeSubmit(createSecretErrorText)
   const {
     control,
     handleSubmit,

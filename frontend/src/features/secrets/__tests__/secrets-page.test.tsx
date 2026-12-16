@@ -298,6 +298,23 @@ describe('Create secret', () => {
     expect(failure).not.toHaveBeenCalled()
   })
 
+  it('an interrupted create is not reported as a stale version', async () => {
+    listSecrets([])
+    const bodies = capture('CreateSecret', () =>
+      HttpResponse.json({ error: SANITIZED_ERROR.conflict, code: 'Aborted' }, { status: 409 }),
+    )
+    renderApp(<SecretsPage />, { route: '/secrets' })
+    const user = userEvent.setup()
+    await openCreate(user)
+    await fillCreate(user, false)
+    await user.click(screen.getByRole('button', { name: 'Create secret' }))
+    expect(
+      await screen.findByText('Creating the secret was interrupted. Try again.'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/This secret changed since you opened it/)).toBeNull()
+    expect(bodies).toHaveLength(1)
+  })
+
   it('submits once while pending', async () => {
     listSecrets([])
     const bodies = capture('CreateSecret', async () => {

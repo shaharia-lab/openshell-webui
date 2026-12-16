@@ -78,18 +78,23 @@ pub fn sanitize(method: &str, err: ApiError) -> ApiError {
 /// only: the message is discarded afterwards).
 fn method_text(method: &str, err: &ApiError) -> Option<&'static str> {
     match method {
-        "CreateSecret" | "UpdateSecret" | "DeleteSecret" => secret_text(err),
+        "CreateSecret" | "UpdateSecret" | "DeleteSecret" => secret_text(method, err),
         _ => None,
     }
 }
 
 /// Secret writes. `secret.rs` at a1efbb38 sets no ErrorInfo reason for
 /// in-use or missing storage, so those match the message (server side only).
-fn secret_text(err: &ApiError) -> Option<&'static str> {
+/// The stale-version text applies only to writes that carry a version
+/// (update, delete): CreateSecret's `Aborted` means creation was interrupted
+/// by workspace cleanup, and falls through to the generic text.
+fn secret_text(method: &str, err: &ApiError) -> Option<&'static str> {
     let precondition = |needle: &str| err.grpc_code == Some("FailedPrecondition") && err.message.contains(needle);
-    let key = if err.reason.as_deref() == Some("RESOURCE_VERSION_CONFLICT")
-        || err.grpc_code == Some("Aborted")
-        || precondition("resource version")
+    let versioned = method != "CreateSecret";
+    let key = if versioned
+        && (err.reason.as_deref() == Some("RESOURCE_VERSION_CONFLICT")
+            || err.grpc_code == Some("Aborted")
+            || precondition("resource version"))
     {
         "secretStale"
     } else if precondition("referenced by provider refresh") {
@@ -228,7 +233,11 @@ mod tests {
                 )),
                 text("secretStale"),
             ),
-            ("CreateSecret", ApiError::from(Status::aborted(format!("conflict {SECRET}"))), text("secretStale")),
+            ("UpdateSecret", ApiError::from(Status::aborted(format!("conflict {SECRET}"))), text("secretStale")),
+            ("DeleteSecret", ApiError::from(Status::aborted(format!("conflict {SECRET}"))), text("secretStale")),
+            // Create has no version: upstream's Aborted means "interrupted by workspace
+            // cleanup; retry", so it gets the generic text, not the stale one.
+            ("CreateSecret", ApiError::from(Status::aborted(format!("interrupted {SECRET}"))), text("conflict")),
             (
                 "DeleteSecret",
                 ApiError::from(Status::failed_precondition(format!(

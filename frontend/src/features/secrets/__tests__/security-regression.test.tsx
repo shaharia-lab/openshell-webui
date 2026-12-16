@@ -12,9 +12,9 @@ import type { createMemoryRouter } from 'react-router'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { secretErrorMessage } from '../errors'
+import { createSecretErrorText, secretErrorMessage } from '../errors'
 import SecretsPage from '../secrets-page'
-import { ApiError } from '@/api/errors'
+import { ApiError, safeErrorMessage } from '@/api/errors'
 import ProvidersPage from '@/features/providers/providers-page'
 import { refreshErrorMessage } from '@/features/providers/refresh-request'
 import { renderApp } from '@/test/render'
@@ -31,6 +31,12 @@ const FAILURES = [
 
 const fixedText = (f: (typeof FAILURES)[number]) =>
   secretErrorMessage(new ApiError(f.body.error, f.status, f.body.code, f.body.reason))
+/** CreateSecret has no version: its Aborted is "interrupted", not stale. */
+const createText = (f: (typeof FAILURES)[number]) =>
+  safeErrorMessage(
+    new ApiError(f.body.error, f.status, f.body.code, f.body.reason),
+    createSecretErrorText,
+  )
 /** ConfigureProviderRefresh shows refresh texts, not secret-write texts. */
 const refreshText = (f: (typeof FAILURES)[number]) =>
   refreshErrorMessage(new ApiError(f.body.error, f.status, f.body.code, f.body.reason))
@@ -99,7 +105,7 @@ describe('secret values never leak, even from a backend that echoes them', () =>
         await openCreate(user)
         await user.type(screen.getByLabelText('Secret value'), VALUE)
         await user.click(screen.getByRole('button', { name: 'Create secret' }))
-        expect(await screen.findByText(fixedText(f))).toBeInTheDocument()
+        expect(await screen.findByText(createText(f))).toBeInTheDocument()
         expect(sent.join()).toContain(VALUE)
         assertNoLeak(client, router)
       })
@@ -113,7 +119,7 @@ describe('secret values never leak, even from a backend that echoes them', () =>
         await user.upload(screen.getByLabelText('Secret file'), new File([`${VALUE}\n`], 'k.pem'))
         await screen.findByText(/Loaded k\.pem/)
         await user.click(screen.getByRole('button', { name: 'Create secret' }))
-        expect(await screen.findByText(fixedText(f))).toBeInTheDocument()
+        expect(await screen.findByText(createText(f))).toBeInTheDocument()
         expect(sent.join()).toContain(VALUE)
         assertNoLeak(client, router)
       })
