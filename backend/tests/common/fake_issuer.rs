@@ -45,6 +45,9 @@ pub const FAKE_ACCESS: &str = "fake-access-token-not-real-1";
 pub const FAKE_REFRESH: &str = "fake-refresh-token-not-real-1";
 pub const FAKE_ID: &str = "fake-id-token-not-real-1";
 
+/// The issuer's side of a [`DiscoveryGate`]: `arrived` and `release`.
+type GateSide = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
 /// Holds back one discovery answer; see [`FakeIssuer::gate_discovery`].
 pub struct DiscoveryGate {
     arrived: oneshot::Receiver<()>,
@@ -74,7 +77,7 @@ pub struct FakeIssuer {
     /// `http://127.0.0.1:<port>`
     pub issuer: String,
     shared: Arc<Mutex<Shared>>,
-    discovery_gate: Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
+    discovery_gate: Arc<Mutex<Option<GateSide>>>,
 }
 
 impl FakeIssuer {
