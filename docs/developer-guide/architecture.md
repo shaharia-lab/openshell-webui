@@ -152,6 +152,19 @@ API errors carry `reason` from the gateway's `google.rpc.ErrorInfo` only when it
 
 The frontend reads it with `EventSource` in `frontend/src/features/logs/use-log-stream.ts`.
 
+`GET /api/gw/{gw}/service-routes/watch?workspace=` (same file) opens `WatchServiceRoutes`. Once the request passes validation (a bad `workspace` is a 400 and an unknown gateway a 404, as on every route), the response is always `200 text/event-stream`. These events are the whole contract:
+
+| Event | `data:` | When |
+|---|---|---|
+| (unnamed) | Redacted proto JSON of `WatchServiceRoutesResponse`: `{"snapshot":{…}}`, a complete replacement | Each gateway message |
+| `error` | `{"code"}` or `{"code","reason"}` (a known reason only) | The watch could not be opened, or failed mid-stream. Terminal. |
+| `end` | `{}` | The gateway ended the stream cleanly. Terminal; never sent after `error`. |
+| `: ping` comment | | Every 15 seconds |
+
+A failure to open the stream is an event, not an HTTP error, because `EventSource` cannot read an HTTP error body, and the client must classify the failure. Neither event carries gateway text. `WatchSandbox` keeps its HTTP error on open and `{"error","code"}` error data.
+
+The frontend reads it in `frontend/src/features/services/use-service-routes.ts`, after fetching `GET /api/gw/{gw}/service-routes` (whose gateway errors carry a fixed text from `sensitive::sanitize`).
+
 ### WebSocket terminal
 
 `GET /api/gw/{gw}/sandboxes/{name}/exec` (`backend/src/http/terminal.rs`) upgrades to a WebSocket and bridges it to `ExecSandboxInteractive`.

@@ -1,7 +1,15 @@
-//! Live sandbox updates as Server-Sent Events, backed by `WatchSandbox`:
-//! status changes, log lines and platform events. Each `SandboxStreamEvent`
-//! is one `data:` line of redacted proto JSON; a gateway error is sent as
-//! `event: error` before the stream ends.
+//! Live gateway streams as Server-Sent Events. Every gateway message is one
+//! `data:` line of redacted proto JSON; a `: ping` comment is sent every 15 s.
+//!
+//! - `/sandboxes/{name}/watch` bridges `WatchSandbox` (status changes, log
+//!   lines, platform events). A failure to open the stream is an HTTP error;
+//!   a mid-stream failure is `event: error` with `{"error","code"}`, then the
+//!   stream ends.
+//! - `/service-routes/watch` bridges `WatchServiceRoutes`. After validation it
+//!   always answers `200 text/event-stream`, because `EventSource` cannot read
+//!   an HTTP error body: an open or mid-stream failure is one terminal
+//!   `event: error` with `{"code"}` or `{"code","reason"}` (never the gateway's
+//!   message), and a clean end is a terminal `event: end` with `{}`.
 
 use std::{convert::Infallible, time::Duration};
 
@@ -11,7 +19,8 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
     routing::get,
 };
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream};
+use prost_reflect::DynamicMessage;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -27,7 +36,13 @@ use crate::{
 };
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/gw/{gw}/sandboxes/{name}/watch", get(watch))
+    Router::new()
+        .route("/api/gw/{gw}/sandboxes/{name}/watch", get(watch))
+        .route("/api/gw/{gw}/service-routes/watch", get(service_routes_watch))
+}
+
+fn keep_alive() -> KeepAlive {
+    KeepAlive::new().interval(Duration::from_secs(15)).text("ping")
 }
 
 #[derive(Deserialize)]
@@ -86,5 +101,51 @@ async fn watch(
             *stopped |= is_error;
             futures::future::ready(next)
         });
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+    Ok(Sse::new(stream).keep_alive(keep_alive()))
+}
+
+/// The terminal error event of the service-routes watch: only the gRPC code
+/// (`Unknown` when there is none) and a known reason, never a message.
+fn error_event(err: &ApiError) -> Event {
+    let mut data = json!({ "code": err.grpc_code.unwrap_or("Unknown") });
+    if let Some(reason) = &err.reason {
+        data["reason"] = json!(reason);
+    }
+    Event::default().event("error").data(data.to_string())
+}
+
+/// Gateway messages as events; the first error becomes `error_event` and
+/// ends the stream, a clean end becomes `event: end`.
+fn route_events(events: tonic::Streaming<DynamicMessage>) -> impl Stream<Item = Result<Event, Infallible>> {
+    events.map(Some).chain(stream::once(futures::future::ready(None))).scan(false, |stopped, item| {
+        let next = match item {
+            _ if *stopped => None,
+            Some(Ok(msg)) => Some(Event::default().data(ProtoJson(msg).into_value().to_string())),
+            Some(Err(status)) => {
+                *stopped = true;
+                Some(error_event(&ApiError::from(status)))
+            }
+            None => {
+                *stopped = true;
+                Some(Event::default().event("end").data("{}"))
+            }
+        };
+        futures::future::ready(next.map(Ok))
+    })
+}
+
+async fn service_routes_watch(
+    State(s): State<AppState>,
+    Path(gw): Path<String>,
+    Query(q): Query<ScopeQuery>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let request = json!({ "workspace_scope": q.workspace()?.selector() });
+    let method = reflect::method("WatchServiceRoutes")?;
+    let request = reflect::from_json(&method.input(), request)?;
+    let client = s.gateways.client(&gw)?;
+    let stream = match client.server_streaming(&method, request, s.gateways.timeout()).await {
+        Ok(events) => route_events(events).left_stream(),
+        Err(status) => stream::once(futures::future::ready(Ok(error_event(&ApiError::from(status))))).right_stream(),
+    };
+    Ok(Sse::new(stream).keep_alive(keep_alive()))
 }

@@ -272,12 +272,17 @@ impl ServiceDiscovery for FakeGateway {
 
     async fn watch_service_routes(
         &self,
-        _: tonic::Request<WatchServiceRoutesRequest>,
+        req: tonic::Request<WatchServiceRoutesRequest>,
     ) -> Result<Response<RouteStream>, Status> {
-        let snapshot = |rev: &str| WatchServiceRoutesResponse {
-            snapshot: Some(ServiceRouteSnapshot { revision: rev.into(), ..Default::default() }),
+        let ws = self.route_scope(req.into_inner().workspace_scope)?;
+        let event = |s: ServiceRouteSnapshot| Ok(WatchServiceRoutesResponse { snapshot: Some(s) });
+        let r1 = event(route_snapshot("r1", vec![route(&ws, "web"), route(&ws, "")]));
+        let events = if ws == "broken" {
+            vec![r1, Err(Status::unavailable("detail-not-for-browser-3"))]
+        } else {
+            vec![r1, event(route_snapshot("r2", vec![route(&ws, "web")]))]
         };
-        Ok(Response::new(Box::pin(futures::stream::iter([Ok(snapshot("r1")), Ok(snapshot("r2"))]))))
+        Ok(Response::new(Box::pin(futures::stream::iter(events))))
     }
 }
 
@@ -491,6 +496,7 @@ async fn invalid_requests_are_rejected_before_the_gateway() {
         (get("/api/gw/fake/sandboxes/bad%20name"), StatusCode::BAD_REQUEST),
         (get("/api/gw/fake/sandboxes/x/logs?level=loud"), StatusCode::BAD_REQUEST),
         (get("/api/gw/fake/service-routes?workspace=bad%20name"), StatusCode::BAD_REQUEST),
+        (get("/api/gw/fake/service-routes/watch?workspace=bad%20name"), StatusCode::BAD_REQUEST),
         (get("/api/nope"), StatusCode::NOT_FOUND),
     ];
     for (req, want) in cases {
@@ -821,4 +827,101 @@ async fn service_route_snapshot_errors_are_fixed_text_with_code_and_reason() {
         assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), want_body, "{ws}");
         assert!(!raw.contains("detail-not-for-browser") && !raw.contains("supervisor app listener"), "{raw}");
     }
+}
+
+/// Reads an SSE response: status, raw body, and the frames as
+/// `(event name or "", parsed data)`, skipping comments.
+async fn sse(app: &Router, path: &str) -> (StatusCode, String, String, Vec<(String, Value)>) {
+    let res = app.clone().oneshot(get(path)).await.unwrap();
+    let status = res.status();
+    let content_type = res.headers().get("content-type").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default();
+    let bytes = tokio::time::timeout(Duration::from_secs(5), res.into_body().collect())
+        .await
+        .expect("the stream ended")
+        .unwrap()
+        .to_bytes();
+    let raw = String::from_utf8(bytes.to_vec()).unwrap();
+    let mut frames = vec![];
+    for block in raw.split("\n\n").filter(|b| !b.trim().is_empty()) {
+        let (mut event, mut data, mut any) = (String::new(), String::new(), false);
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("event:") {
+                event = v.trim().to_owned();
+                any = true;
+            } else if let Some(v) = line.strip_prefix("data:") {
+                data.push_str(v.strip_prefix(' ').unwrap_or(v));
+                any = true;
+            }
+        }
+        if any {
+            frames.push((event, serde_json::from_str(&data).unwrap_or(Value::Null)));
+        }
+    }
+    (status, content_type, raw, frames)
+}
+
+fn route_json(ws: &str, name: &str) -> Value {
+    let host = if name.is_empty() { "sb" } else { name };
+    json!({"workspace": ws, "sandbox": "sb", "name": name, "hostname": format!("{host}.apps.test"),
+        "endpoint": {"host": "10.0.0.5", "port": 8443}, "installation_version": "i1",
+        "declaration_revision": "3", "expires_at": "2100-01-01T00:00:00Z"})
+}
+
+#[tokio::test]
+async fn service_route_watch_streams_full_snapshots_then_end() {
+    let h = harness(false).await;
+    let (status, content_type, _, frames) = sse(&h.app, "/api/gw/fake/service-routes/watch?workspace=team").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.starts_with("text/event-stream"), "{content_type}");
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    let mut unnamed = route_json("team", "");
+    unnamed.as_object_mut().unwrap().remove("name");
+    assert_eq!(
+        frames[0],
+        (String::new(), json!({"snapshot": {"revision": "r1", "routes": [route_json("team", "web"), unnamed]}}))
+    );
+    assert_eq!(frames[1].1["snapshot"]["revision"], "r2");
+    assert_eq!(frames[1].1["snapshot"]["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(frames[1].1["snapshot"]["routes"][0]["name"], "web");
+    assert_eq!(frames[2], ("end".to_owned(), json!({})));
+    assert_eq!(h.fake.route_scopes.lock().unwrap().pop().unwrap(), named("team"));
+}
+
+#[tokio::test]
+async fn service_route_watch_reports_mid_stream_errors_by_code_only() {
+    let h = harness(false).await;
+    let (status, _, raw, frames) = sse(&h.app, "/api/gw/fake/service-routes/watch?workspace=broken").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0].0, "");
+    assert_eq!(frames[0].1["snapshot"]["revision"], "r1");
+    assert_eq!(frames[1], ("error".to_owned(), json!({"code": "Unavailable"})));
+    assert!(!raw.contains("detail-not-for-browser-3"), "{raw}");
+}
+
+#[tokio::test]
+async fn service_route_watch_reports_open_failures_as_events() {
+    let h = harness(false).await;
+    let cases = [
+        ("legacy", json!({"code": "Unimplemented"})),
+        ("denied", json!({"code": "PermissionDenied"})),
+        ("disabled", json!({"code": "FailedPrecondition"})),
+        ("conflicted", json!({"code": "Aborted", "reason": "RESOURCE_VERSION_CONFLICT"})),
+    ];
+    for (ws, data) in cases {
+        let (status, content_type, raw, frames) =
+            sse(&h.app, &format!("/api/gw/fake/service-routes/watch?workspace={ws}")).await;
+        assert_eq!(status, StatusCode::OK, "{ws}");
+        assert!(content_type.starts_with("text/event-stream"), "{ws}: {content_type}");
+        assert_eq!(frames, vec![("error".to_owned(), data)], "{ws}");
+        assert!(!raw.contains("detail-not-for-browser") && !raw.contains("supervisor app listener"), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn sandbox_watch_still_returns_http_errors_when_open_fails() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/gw/fake/sandboxes/sb/watch?status=1")).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(body["code"], "Unimplemented");
 }

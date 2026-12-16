@@ -59,6 +59,8 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/gw/{gw}/info` | `reads.rs` | `GetGatewayInfo` |
 | `GET /api/gw/{gw}/workspaces` | `reads.rs` | `ListWorkspaces` (all pages) |
 | `GET /api/gw/{gw}/{sandboxes,providers,profiles,services,templates}` | `reads.rs` | Paginated lists, workspace-scoped |
+| `GET /api/gw/{gw}/service-routes` | `reads.rs` | `GetServiceRouteSnapshot`, workspace-scoped; gateway errors carry a fixed text |
+| `GET /api/gw/{gw}/service-routes/watch` | `watch.rs` | SSE over `WatchServiceRoutes` |
 | `GET /api/gw/{gw}/sandboxes/{name}` | `reads.rs` | `GetSandbox` |
 | `GET /api/gw/{gw}/sandboxes/{name}/policy` | `reads.rs` | `GetSandboxPolicyStatus` |
 | `GET /api/gw/{gw}/sandboxes/{name}/effective-policy` | `reads.rs` | Policy fields of `GetSandboxConfig` |
