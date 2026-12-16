@@ -54,7 +54,8 @@ const modeTone: Record<string, string> = {
 
 interface NetworkRulesTableProps {
   rules: Record<string, NetworkPolicyRule>
-  actions: RuleActions
+  /** Removal actions; without them the table is read-only. */
+  actions?: RuleActions
 }
 
 /** The network rules of a policy: who may reach what, with per-part removal. */
@@ -84,7 +85,7 @@ export function NetworkRulesTable({ rules, actions }: NetworkRulesTableProps) {
         <TableBody>
           {entries.map(([name, rule]) => {
             const managed = isProviderRule(name)
-            const editable = canWrite && !managed
+            const editable = canWrite && !managed && actions !== undefined
             const endpoints = rule.endpoints ?? []
             const binaries = rule.binaries ?? []
             return (
@@ -123,7 +124,7 @@ export function NetworkRulesTable({ rules, actions }: NetworkRulesTableProps) {
                               variant="ghost"
                               className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                               aria-label={`Remove ${e.host}:${e.port} from ${name}`}
-                              onClick={() => actions.removeEndpoint(name, e)}
+                              onClick={() => actions?.removeEndpoint(name, e)}
                             >
                               <XIcon />
                             </Button>
@@ -147,7 +148,7 @@ export function NetworkRulesTable({ rules, actions }: NetworkRulesTableProps) {
                               type="button"
                               className="rounded p-0.5 opacity-40 group-hover:opacity-100 hover:bg-background"
                               aria-label={`Remove ${b.path} from ${name}`}
-                              onClick={() => actions.removeBinary(name, b.path ?? '')}
+                              onClick={() => actions?.removeBinary(name, b.path ?? '')}
                             >
                               <XIcon className="size-3" />
                             </button>
@@ -160,7 +161,7 @@ export function NetworkRulesTable({ rules, actions }: NetworkRulesTableProps) {
                   </div>
                 </TableCell>
                 <TableCell className="px-4 text-right align-top">
-                  {!managed && (
+                  {!managed && actions && (
                     <DropdownMenu>
                       <DropdownMenuTrigger
                         render={
@@ -177,7 +178,7 @@ export function NetworkRulesTable({ rules, actions }: NetworkRulesTableProps) {
                       <DropdownMenuContent align="end">
                         <DropdownMenuItem
                           variant="destructive"
-                          onClick={() => actions.removeRule(name)}
+                          onClick={() => actions?.removeRule(name)}
                         >
                           Remove rule
                         </DropdownMenuItem>

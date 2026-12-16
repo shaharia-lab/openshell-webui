@@ -16,8 +16,11 @@ const yamlRevision = {
     policy: {
       network_policies: {
         allow_a: {
-          endpoints: [{ host: 'a.example.test', port: 443 }],
-          binaries: [{ path: '/usr/bin/curl' }],
+          endpoints: [
+            { host: 'a.example.test', port: 443 },
+            { host: 'b.example.test', port: 443 },
+          ],
+          binaries: [{ path: '/usr/bin/curl' }, { path: '/usr/bin/wget' }],
         },
       },
     },
@@ -31,6 +34,9 @@ function serve(policy: object, effective: () => Response | Promise<Response>) {
     http.get('/api/gw/:gw/sandboxes/:name/effective-policy', effective),
   )
 }
+
+/** Rule removal: the per-rule actions menu and the endpoint/binary remove buttons. */
+const RULE_MUTATION = /^(Actions for rule|Remove )/
 
 const button = (name: string) => screen.getByRole('button', { name })
 
@@ -129,7 +135,32 @@ describe('PolicyTab', () => {
     await screen.findByText(/Unavailable:/)
     expect(button('Edit YAML')).toBeDisabled()
     expect(button('Add rules')).toBeDisabled()
+    expect(screen.queryByRole('button', { name: RULE_MUTATION })).toBeNull()
+    expect(screen.getByRole('button', { name: /Retry/ })).toBeInTheDocument()
     await expectReason('Edit YAML', reason)
+  })
+
+  it('effective policy fails: Retry recovers rule edits', async () => {
+    let fail = true
+    serve(yamlRevision, () =>
+      fail
+        ? HttpResponse.json({ error: 'no', code: 'PermissionDenied' }, { status: 403 })
+        : HttpResponse.json({ policy: yamlRevision.revision.policy }),
+    )
+    renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
+    const retry = await screen.findByRole('button', { name: /Retry/ })
+    fail = false
+    await userEvent.setup().click(retry)
+    await waitFor(() => expect(button('Edit YAML')).toBeEnabled())
+    expect(button('Actions for rule allow_a')).toBeEnabled()
+  })
+
+  it('no rule removal while the policy is being checked', async () => {
+    serve(yamlRevision, () => new Promise<Response>(() => {}))
+    renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
+    await waitFor(() => expect(screen.getAllByText('allow_a').length).toBeGreaterThan(0))
+    expect(button('Edit YAML')).toBeDisabled()
+    expect(screen.queryByRole('button', { name: RULE_MUTATION })).toBeNull()
   })
 
   it('edit-policy dialog refuses a Cedar policy', async () => {

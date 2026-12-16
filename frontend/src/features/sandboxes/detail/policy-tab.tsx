@@ -1,4 +1,4 @@
-import { FileCodeIcon, InfoIcon, PlusIcon, TriangleAlertIcon } from 'lucide-react'
+import { FileCodeIcon, InfoIcon, PlusIcon, RotateCwIcon, TriangleAlertIcon } from 'lucide-react'
 import { useState } from 'react'
 
 import { useRpc } from '@/api/mutations'
@@ -13,7 +13,8 @@ import { LoadingRows } from '@/components/common/query-view'
 import { ErrorAlert } from '@/components/common/error-alert'
 import { StatusBadge } from '@/components/common/status-badge'
 import { WriteButton } from '@/components/common/write-button'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Alert, AlertAction, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { AddRulesDialog } from '@/features/policy/add-rules-dialog'
 import { EditPolicyDialog } from '@/features/policy/edit-policy-dialog'
 import { NetworkRulesTable, type RuleActions } from '@/features/policy/network-rules'
@@ -32,6 +33,9 @@ const RULE_EDIT_BLOCKED: Record<PolicyKind, string | undefined> = {
   cedar: CEDAR_POLICY_NOTICE,
 }
 
+/** Shown with Retry when the policy kind cannot be confirmed. */
+const POLICY_CHECK_FAILED = 'Could not confirm the sandbox policy, so rule edits are off.'
+
 const STATUS_TONE: Partial<Record<PolicyStatus, 'success' | 'warning' | 'danger' | 'info'>> = {
   POLICY_STATUS_LOADED: 'success',
   POLICY_STATUS_PENDING: 'info',
@@ -44,7 +48,7 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
   const status = useSandboxPolicy(gw, ws, name)
   const effective = useEffectivePolicy(gw, ws, name)
   // Rule and policy edits wait until the policy is confirmed YAML.
-  const { kind } = usePolicyKind(gw, ws, name)
+  const { kind, retry } = usePolicyKind(gw, ws, name)
   const ruleEditBlocked = RULE_EDIT_BLOCKED[kind]
   const cedar = kind === 'cedar'
   const [adding, setAdding] = useState(false)
@@ -105,6 +109,17 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
 
   return (
     <div className="space-y-6">
+      {kind === 'error' && (
+        <Alert>
+          <TriangleAlertIcon />
+          <AlertDescription>{POLICY_CHECK_FAILED}</AlertDescription>
+          <AlertAction>
+            <Button size="xs" variant="outline" onClick={retry}>
+              <RotateCwIcon /> Retry
+            </Button>
+          </AlertAction>
+        </Alert>
+      )}
       {(rev.load_error || effective.data?.configuration_error) && (
         <Alert variant="destructive">
           <TriangleAlertIcon />
@@ -164,7 +179,10 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
             </Alert>
           </div>
         ) : (
-          <NetworkRulesTable rules={policy.network_policies ?? {}} actions={actions} />
+          <NetworkRulesTable
+            rules={policy.network_policies ?? {}}
+            actions={kind === 'yaml' ? actions : undefined}
+          />
         )}
       </Section>
 
