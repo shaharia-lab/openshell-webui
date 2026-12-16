@@ -136,3 +136,20 @@ export function safeErrorMessage(
   }
   return 'The request failed.'
 }
+
+/**
+ * A secret write lost an optimistic-concurrency race: the gateway's reason,
+ * `Aborted`, or the backend's fixed stale-version text (compared by equality;
+ * raw gateway text is classified on the server only).
+ */
+export const isStaleVersion = (err: unknown): boolean =>
+  err instanceof ApiError &&
+  (err.reason === 'RESOURCE_VERSION_CONFLICT' ||
+    err.code === 'Aborted' ||
+    (err.code === 'FailedPrecondition' && err.message === SANITIZED_ERROR.secretStale))
+
+/** Deleting a secret that a provider refresh configuration references. */
+export const isSecretInUse = (err: unknown): boolean =>
+  err instanceof ApiError &&
+  err.code === 'FailedPrecondition' &&
+  err.message === SANITIZED_ERROR.secretInUse

@@ -1,6 +1,7 @@
 import { keepPreviousData, useQuery, type UseQueryOptions } from '@tanstack/react-query'
 
 import { api } from './client'
+import { ApiError, isPermissionDenied, isUnimplemented } from './errors'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
 import { ALL_WORKSPACES } from './types'
 import { usePreferences } from '@/lib/preferences'
@@ -178,6 +179,49 @@ export const useServices = (gw: string, ws: string) =>
   useGwGet<pb.ListServicesResponse>(gw, 'services', { workspace: ws })
 export const useTemplates = (gw: string, ws: string) =>
   useGwGet<pb.ListSandboxTemplatesResponse>(gw, 'templates', { workspace: ws })
+
+/** Errors that will not go away by asking again: stop polling, retrying and focus refetches. */
+const permanent = (e: unknown) => isUnimplemented(e) || isPermissionDenied(e)
+
+/**
+ * Workspace secrets (metadata only). Secrets exist per workspace, so nothing
+ * is sent for all workspaces. No placeholder data: another scope's list must
+ * never stand in while this one loads.
+ */
+export function useSecrets(gw: string, ws: string) {
+  const base = useRefetchInterval()
+  return useGwGet<pb.ListSecretsResponse>(
+    gw,
+    'secrets',
+    { workspace: ws },
+    {
+      placeholderData: undefined,
+      enabled: ws !== ALL_WORKSPACES,
+      retry: (n, e) => !(permanent(e) || (e instanceof ApiError && e.status < 500)) && n < 2,
+      refetchInterval: (q) => (permanent(q.state.error) ? false : base),
+      refetchOnWindowFocus: (q) => !permanent(q.state.error),
+    },
+  )
+}
+
+/**
+ * One secret, always fetched fresh on mount: edit dialogs initialize from
+ * data with `isFetchedAfterMount` so they capture the current resource version.
+ */
+export const useSecret = (gw: string, ws: string, name: string) =>
+  useGwGet<pb.SecretResponse>(
+    gw,
+    `secrets/${encodeURIComponent(name)}`,
+    { workspace: ws },
+    {
+      placeholderData: undefined,
+      refetchOnMount: 'always',
+      staleTime: 0,
+      refetchInterval: false,
+      refetchOnWindowFocus: false,
+      enabled: !!name && ws !== ALL_WORKSPACES,
+    },
+  )
 
 // ---------- local machine and WebUI ----------
 

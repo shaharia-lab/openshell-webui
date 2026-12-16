@@ -55,6 +55,7 @@ export const defaultHandlers = [
   http.get('/api/gw/:gw/profiles', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/templates', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/services', () => HttpResponse.json({})),
+  http.get('/api/gw/:gw/secrets', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/info', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/sandboxes/:name/policy', () =>
     HttpResponse.json({ revision: { version: 1, policy: {} } }),
