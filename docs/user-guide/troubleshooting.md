@@ -102,7 +102,8 @@ need to restart it.
 | `a sign-in for this is already completing; wait for it to finish` | An earlier login for the same gateway is finishing. Wait a few seconds and try again. |
 | `the gateway was removed during sign-in` | The gateway was removed from the CLI registry while you signed in. Nothing was written. Add it again, then log in. |
 | `the gateway's registration changed during sign-in; try again` | The gateway's settings (endpoint, issuer, client) changed while you signed in. Nothing was written. Log in again. |
-| `you logged out of this gateway during sign-in; log in again` | A logout happened while the login was finishing, so the login was not saved. Log in again. |
+| `you logged out of this gateway during sign-in; log in again` | A logout happened while the login was starting or finishing, so the login was not saved. Log in again. |
+| `the sign-in was cancelled` | A newer login for the same gateway replaced this one. Finish the newer one, or log in again. |
 
 ### mTLS client certificate not found (Docker)
 

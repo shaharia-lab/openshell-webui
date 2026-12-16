@@ -15,10 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     audit::Entry,
     error::ApiError,
-    gateway::{
-        login,
-        registry_write::{GatewayFile, RegistryWriteError},
-    },
+    gateway::{login, registry_write::RegistryWriteError},
     oauth::{self, StartedFlow},
     state::AppState,
 };
@@ -43,9 +40,7 @@ async fn start_login(State(s): State<AppState>, Path(name): Path<String>) -> Res
         return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, oauth::NO_REDIRECT_TEXT));
     }
     let discovery = oauth::discover(s.oauth.http(), &settings.issuer).await?;
-    let prompt = s.registry_writer.exists(&name, GatewayFile::LoginPromptMarker);
-    let spec = login::flow_spec(s.clone(), ticket, &settings, discovery, prompt);
-    Ok(Json(s.oauth.start(spec)?))
+    Ok(Json(login::register(&s, ticket, &settings, discovery).await?))
 }
 
 async fn logout(State(s): State<AppState>, Path(name): Path<String>) -> Result<Json<Value>, ApiError> {

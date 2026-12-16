@@ -1363,6 +1363,43 @@ mod gateway_auth {
         assert_eq!(mode(&gw_dir(&h, "corp").join("oidc_token.json")), 0o600);
     }
 
+    /// Login A waits in discovery while, optionally, a logout runs and login B starts;
+    /// then A's discovery answers. A is refused with `refusal` and B, still
+    /// pending, completes and stores its token.
+    async fn overtaken_start(logout_between: bool, refusal: &str) {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let mut gate = iss.gate_discovery();
+        let app = h.app.clone();
+        let a = tokio::spawn(async move { send(&app, post("/api/gateways/corp/login", json!({}))).await });
+        gate.arrived().await;
+        if logout_between {
+            assert_eq!(logout_req(&h, "corp").await.0, StatusCode::OK);
+        }
+        let (id, state) = start_login(&h, "corp").await;
+        gate.release();
+        assert_eq!(a.await.unwrap(), (StatusCode::CONFLICT, json!({ "error": refusal })));
+
+        assert_eq!(flow(&h, &id).await["status"], "pending");
+        assert!(audits(&h, "GatewayLogin").is_empty());
+        assert_eq!(callback(&h.app, &state, "b1").await, StatusCode::OK);
+        assert_eq!(flow(&h, &id).await["status"], "succeeded");
+        assert_eq!(token_json(&h, "corp").unwrap()["access_token"], tok("b1"));
+        assert_eq!(audits(&h, "GatewayLogin").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_overtaken_by_a_logout_does_not_replace_a_newer_login() {
+        overtaken_start(true, login::LOGGED_OUT_DURING_SIGN_IN).await;
+    }
+
+    #[tokio::test]
+    async fn start_overtaken_by_a_newer_start_does_not_replace_it() {
+        overtaken_start(false, oauth::CANCELLED_TEXT).await;
+    }
+
     #[tokio::test]
     async fn idp_refresh_and_expiry_variants_are_stored_like_the_cli() {
         let h = harness(false).await;

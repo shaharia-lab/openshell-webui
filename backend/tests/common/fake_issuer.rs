@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 /// How the token endpoint answers.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +45,24 @@ pub const FAKE_ACCESS: &str = "fake-access-token-not-real-1";
 pub const FAKE_REFRESH: &str = "fake-refresh-token-not-real-1";
 pub const FAKE_ID: &str = "fake-id-token-not-real-1";
 
+/// Holds back one discovery answer; see [`FakeIssuer::gate_discovery`].
+pub struct DiscoveryGate {
+    arrived: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+impl DiscoveryGate {
+    /// Waits until the gated request has reached the issuer.
+    pub async fn arrived(&mut self) {
+        (&mut self.arrived).await.unwrap();
+    }
+
+    /// Lets the issuer answer the gated request.
+    pub fn release(self) {
+        self.release.send(()).unwrap();
+    }
+}
+
 struct Shared {
     mode: TokenMode,
     discovery: Option<Value>,
@@ -55,6 +74,7 @@ pub struct FakeIssuer {
     /// `http://127.0.0.1:<port>`
     pub issuer: String,
     shared: Arc<Mutex<Shared>>,
+    discovery_gate: Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
 }
 
 impl FakeIssuer {
@@ -65,7 +85,7 @@ impl FakeIssuer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
         let shared = Arc::new(Mutex::new(Shared { mode: TokenMode::Ok, discovery: None, requests: Vec::new() }));
-        let me = Self { issuer, shared };
+        let me = Self { issuer, shared, discovery_gate: Arc::default() };
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
             .route("/notjson/.well-known/openid-configuration", get(|| async { "not json" }))
@@ -90,6 +110,14 @@ impl FakeIssuer {
         self.shared.lock().unwrap().discovery = Some(doc);
     }
 
+    /// Gates the next discovery request only; later ones are answered at once.
+    pub fn gate_discovery(&self) -> DiscoveryGate {
+        let (arrived_tx, arrived) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *self.discovery_gate.lock().unwrap() = Some((arrived_tx, release_rx));
+        DiscoveryGate { arrived, release }
+    }
+
     /// The forms the token endpoint received, in order.
     pub fn token_requests(&self) -> Vec<HashMap<String, String>> {
         self.shared.lock().unwrap().requests.clone()
@@ -106,6 +134,11 @@ impl FakeIssuer {
 }
 
 async fn discovery(State(me): State<FakeIssuer>) -> Json<Value> {
+    let gate = me.discovery_gate.lock().unwrap().take();
+    if let Some((arrived, release)) = gate {
+        let _ = arrived.send(());
+        let _ = release.await;
+    }
     let doc = me.shared.lock().unwrap().discovery.clone();
     Json(doc.unwrap_or_else(|| me.default_discovery()))
 }

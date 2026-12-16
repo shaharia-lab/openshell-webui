@@ -3,13 +3,17 @@
 //! flow, the same `oidc_token.json` and the same `oidc_login_prompt_required`
 //! marker.
 //!
-//! - **Start** captures a [`LoginTicket`]: the registration fingerprint and
-//!   the logout epoch, read inside a registry transaction.
+//! - **Start** captures a [`LoginTicket`]: the registration fingerprint, the
+//!   logout epoch and a start number, read inside a registry transaction.
+//!   After discovery, [`register`] re-checks all three in a second transaction
+//!   and registers the flow while holding it, so a start that was overtaken
+//!   never replaces a newer login.
 //! - **Completion** runs inside `registry_writer.transaction(name)`: it
 //!   re-checks the fingerprint, the epoch and whether the flow was cancelled
 //!   (`oauth::flow_cancelled`), then writes the token and removes the marker.
 //! - **Logout** cancels any login flow for the gateway, then, in one
-//!   transaction, bumps the epoch, removes the token and writes the marker.
+//!   transaction, bumps the epoch, cancels again (a flow may have been
+//!   registered in between), removes the token and writes the marker.
 //!
 //! No token, code or verifier is logged, audited or returned; errors are the
 //! fixed texts below.
@@ -29,7 +33,7 @@ use super::{
 use crate::{
     audit::Entry,
     error::ApiError,
-    oauth::{self, Discovery, FlowError, FlowSpec, OAuthError, Tokens},
+    oauth::{self, Discovery, FlowError, FlowSpec, OAuthError, StartedFlow, Tokens},
     state::AppState,
 };
 
@@ -98,32 +102,63 @@ pub fn flow_key(name: &str) -> String {
     format!("gateway-login:{name}")
 }
 
-/// Per-gateway logout counters. A completion that was already running when a
-/// logout happened sees a newer epoch and does not commit. Read and changed
-/// only while holding a registry transaction for that gateway.
 #[derive(Default)]
-pub struct LoginEpochs(Mutex<HashMap<String, u64>>);
+struct Counters {
+    /// Logouts so far.
+    epoch: u64,
+    /// The last start number handed out.
+    started: u64,
+    /// The highest start number whose flow was registered.
+    registered: u64,
+}
+
+/// Per-gateway login counters. A start or completion that was already running
+/// when a logout happened sees a newer epoch and does not register or commit;
+/// start numbers order the logins between logouts. Read and changed only
+/// while holding a registry transaction for that gateway.
+#[derive(Default)]
+pub struct LoginEpochs(Mutex<HashMap<String, Counters>>);
 
 impl LoginEpochs {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Counters>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn current(&self, name: &str) -> u64 {
-        self.lock().get(name).copied().unwrap_or(0)
+        self.lock().get(name).map_or(0, |c| c.epoch)
     }
 
     pub fn bump(&self, name: &str) {
-        *self.lock().entry(name.to_owned()).or_insert(0) += 1;
+        self.lock().entry(name.to_owned()).or_default().epoch += 1;
+    }
+
+    /// The number of a new login start, higher than every earlier one.
+    fn next_start(&self, name: &str) -> u64 {
+        let mut map = self.lock();
+        let c = map.entry(name.to_owned()).or_default();
+        c.started += 1;
+        c.started
+    }
+
+    /// True when a login that started after `start` already has its flow.
+    fn overtaken(&self, name: &str, start: u64) -> bool {
+        self.lock().get(name).is_some_and(|c| c.registered > start)
+    }
+
+    fn set_registered(&self, name: &str, start: u64) {
+        self.lock().entry(name.to_owned()).or_default().registered = start;
     }
 }
 
-/// What a login start captured; completion commits only if it still holds.
+/// What a login start captured; the flow is registered, and completion
+/// commits, only if it still holds.
 #[derive(Debug, Clone)]
 pub struct LoginTicket {
     pub name: String,
     pub fingerprint: String,
     pub epoch: u64,
+    /// Orders this start among the gateway's logins; checked by [`register`] only.
+    pub start: u64,
     pub issuer: String,
     pub client_id: String,
 }
@@ -142,28 +177,63 @@ fn entry_for_writer(state: &AppState, name: &str) -> Result<Gateway, ApiError> {
     Ok(gw)
 }
 
-/// Captures the ticket for a login on `name`: the fingerprint and epoch
+/// Captures the ticket for a login on `name`: the fingerprint and counters
 /// first, under a transaction, then the settings. A change in between makes
 /// the completion refuse, never commit for another registration.
 pub async fn ticket(state: &AppState, name: &str) -> Result<(LoginTicket, OidcSettings), ApiError> {
     if !is_gateway_name(name) {
         return Err(ApiError::bad_request(format!("invalid gateway name {name:?}")));
     }
-    let (fingerprint, epoch) = {
+    let (fingerprint, epoch, start) = {
         let tx = state.registry_writer.transaction(name).await;
-        (tx.fingerprint(), state.login_epochs.current(name))
+        let fingerprint = tx.fingerprint().ok_or_else(not_found)?;
+        (fingerprint, state.login_epochs.current(name), state.login_epochs.next_start(name))
     };
-    let fingerprint = fingerprint.ok_or_else(not_found)?;
     let gw = entry_for_writer(state, name)?;
     let settings = oidc_settings(&gw)?;
     let t = LoginTicket {
         name: name.to_owned(),
         fingerprint,
         epoch,
+        start,
         issuer: settings.issuer.clone(),
         client_id: settings.client_id.clone(),
     };
     Ok((t, settings))
+}
+
+/// Registers the flow of a login whose discovery is done. Inside the
+/// gateway's transaction, re-checks the registration, the logout epoch and
+/// that no newer login has registered its flow; a stale start is refused and
+/// leaves the newer flow alone. A newer start that failed before it got a flow
+/// does not count.
+///
+/// `Flows::start` runs `on_failure` hooks while the transaction is held, so
+/// no hook may take one.
+pub async fn register(
+    state: &AppState,
+    t: LoginTicket,
+    settings: &OidcSettings,
+    discovery: Discovery,
+) -> Result<StartedFlow, ApiError> {
+    let conflict = |text| Err(ApiError::new(StatusCode::CONFLICT, text));
+    let tx = state.registry_writer.transaction(&t.name).await;
+    match tx.fingerprint() {
+        None => return Err(ApiError::new(StatusCode::NOT_FOUND, GATEWAY_GONE)),
+        Some(fp) if fp != t.fingerprint => return conflict(GATEWAY_CHANGED),
+        Some(_) => {}
+    }
+    if state.login_epochs.current(&t.name) != t.epoch {
+        return conflict(LOGGED_OUT_DURING_SIGN_IN);
+    }
+    if state.login_epochs.overtaken(&t.name, t.start) {
+        return conflict(oauth::CANCELLED_TEXT);
+    }
+    let start = t.start;
+    let prompt = tx.exists(GatewayFile::LoginPromptMarker);
+    let started = state.oauth.start(flow_spec(state.clone(), t, settings, discovery, prompt))?;
+    state.login_epochs.set_registered(tx.name(), start);
+    Ok(started)
 }
 
 /// The flow for a login: on success [`complete`] commits the token, and
@@ -235,9 +305,13 @@ pub async fn logout(state: &AppState, gw: &Gateway) -> Result<(), ApiError> {
     if gw.dir.file_name().and_then(|f| f.to_str()) != Some(gw.name.as_str()) {
         return Err(not_found());
     }
-    state.oauth.cancel_key(&flow_key(&gw.name));
+    let key = flow_key(&gw.name);
+    // Before the transaction: a completion that waits for it sees the cancel.
+    state.oauth.cancel_key(&key);
     let tx = state.registry_writer.transaction(&gw.name).await;
     state.login_epochs.bump(&gw.name);
+    // Again inside it: a login may have registered its flow while this waited.
+    state.oauth.cancel_key(&key);
     tx.remove(GatewayFile::OidcToken)?;
     tx.write(GatewayFile::LoginPromptMarker, MARKER)
 }
@@ -274,7 +348,7 @@ mod tests {
         audit::AuditLog,
         gateway::{Gateways, Registry, oidc_token},
         local::gateway_log::LogSource,
-        oauth::{OAuthError, Tokens},
+        oauth::{FlowState, OAuthError, Tokens},
         state::Inner,
     };
 
@@ -470,6 +544,62 @@ mod tests {
         l.await.unwrap().unwrap();
         assert!(!token_path(tmp.path(), "a").exists());
         assert_eq!(std::fs::read(marker_path(tmp.path(), "a")).unwrap(), b"1\n");
+    }
+
+    fn discovery() -> Discovery {
+        Discovery {
+            authorization_endpoint: "https://idp.test/authorize".parse().unwrap(),
+            token_endpoint: "https://idp.test/token".parse().unwrap(),
+        }
+    }
+
+    fn flow_state(state: &AppState, f: &StartedFlow) -> FlowState {
+        state.oauth.status(&f.flow_id).unwrap().status
+    }
+
+    /// The logout's first cancel finds no flow; the login ahead of it in the
+    /// lock's queue then registers one.
+    #[tokio::test]
+    async fn logout_cancels_a_flow_registered_while_it_waited() {
+        let (_tmp, state) = setup();
+        let (t, settings) = ticket(&state, "a").await.unwrap();
+        let g = gw(&state, "a");
+        let held = state.registry_writer.transaction("a").await;
+        let mut reg = std::pin::pin!(register(&state, t, &settings, discovery()));
+        assert!(futures::poll!(&mut reg).is_pending());
+        let mut out = std::pin::pin!(logout(&state, &g));
+        assert!(futures::poll!(&mut out).is_pending());
+        drop(held);
+        let flow = reg.await.unwrap();
+        assert_eq!(flow_state(&state, &flow), FlowState::Pending);
+        out.await.unwrap();
+        assert_eq!(flow_state(&state, &flow), FlowState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn register_refuses_a_changed_or_removed_gateway() {
+        let (tmp, state) = setup();
+        let (t, settings) = ticket(&state, "a").await.unwrap();
+        add(tmp.path(), "a", oidc_meta("https://other.test"));
+        let e = register(&state, t.clone(), &settings, discovery()).await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::CONFLICT, GATEWAY_CHANGED));
+        std::fs::remove_dir_all(tmp.path().join("gateways/a")).unwrap();
+        let e = register(&state, t, &settings, discovery()).await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::NOT_FOUND, GATEWAY_GONE));
+    }
+
+    #[tokio::test]
+    async fn only_a_registered_newer_start_overtakes_an_older_one() {
+        let (_tmp, state) = setup();
+        let (old, settings) = ticket(&state, "a").await.unwrap();
+        // A newer start that has no flow (its discovery failed or still runs).
+        let (new, _) = ticket(&state, "a").await.unwrap();
+        let first = register(&state, old.clone(), &settings, discovery()).await.unwrap();
+        let second = register(&state, new, &settings, discovery()).await.unwrap();
+        assert_eq!(flow_state(&state, &first), FlowState::Cancelled);
+        let e = register(&state, old, &settings, discovery()).await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::CONFLICT, oauth::CANCELLED_TEXT));
+        assert_eq!(flow_state(&state, &second), FlowState::Pending);
     }
 
     #[tokio::test]
