@@ -7,7 +7,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -16,12 +16,13 @@ use axum::http::StatusCode;
 use serde_json::json;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
+    task::AbortHandle,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::{
-    ForwardInfo, MAX_FORWARDS, SHUTDOWN_GRACE, StartForward, Target,
+    ForwardInfo, Limits, MAX_FORWARDS, SHUTDOWN_GRACE, StartForward, Target,
     conn::{self, ConnCtx, ForwardError},
     texts,
 };
@@ -65,19 +66,39 @@ impl Live {
     }
 }
 
-/// Counts one live connection for as long as it exists.
-struct ConnGuard(Arc<Live>);
+/// Counts one live connection, in its forward and in the total, for as long
+/// as it exists.
+struct ConnGuard {
+    live: Arc<Live>,
+    total: Arc<AtomicUsize>,
+}
 
 impl ConnGuard {
-    fn new(live: &Arc<Live>) -> Self {
-        live.connections.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(live))
+    /// Admits a connection, or `None` when its forward or all forwards
+    /// together are at their limit.
+    fn admit(fwd: &Fwd) -> Option<Self> {
+        if fwd.live.connections.load(Ordering::SeqCst) as usize >= fwd.limits.per_forward {
+            return None;
+        }
+        let mut total = fwd.total.load(Ordering::SeqCst);
+        loop {
+            if total >= fwd.limits.total {
+                return None;
+            }
+            match fwd.total.compare_exchange(total, total + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(now) => total = now,
+            }
+        }
+        fwd.live.connections.fetch_add(1, Ordering::SeqCst);
+        Some(Self { live: Arc::clone(&fwd.live), total: Arc::clone(&fwd.total) })
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+        self.live.connections.fetch_sub(1, Ordering::SeqCst);
+        self.total.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -94,15 +115,28 @@ struct Fwd {
     live: Arc<Live>,
     /// Where a connection or the health loop sends the reason the forward ends.
     end: mpsc::Sender<&'static str>,
+    limits: Limits,
+    /// Live connections of every forward.
+    total: Arc<AtomicUsize>,
+    /// Permits for concurrent stream openings of this forward.
+    opening: Arc<Semaphore>,
 }
 
 struct Slot {
     info: ForwardInfo,
     live: Arc<Live>,
     token: CancellationToken,
+    /// The accept task, which owns the listener.
+    accept: AbortHandle,
 }
 
 impl Slot {
+    /// Ends the forward's tasks and closes its listener at once.
+    fn cancel(&self) {
+        self.token.cancel();
+        self.accept.abort();
+    }
+
     fn snapshot(&self) -> ForwardInfo {
         ForwardInfo {
             connections: self.live.connections.load(Ordering::SeqCst),
@@ -121,18 +155,37 @@ pub struct Forwards {
     /// Accept, health and connection tasks plus tracked cleanup.
     tracker: TaskTracker,
     health_interval: Duration,
+    limits: Limits,
+    total: Arc<AtomicUsize>,
 }
 
 impl Forwards {
     pub fn new(health_interval: Duration) -> Self {
-        Self { slots: Mutex::default(), root: CancellationToken::new(), tracker: TaskTracker::new(), health_interval }
+        Self::with_limits(health_interval, Limits::default())
+    }
+
+    pub fn with_limits(health_interval: Duration, limits: Limits) -> Self {
+        Self {
+            slots: Mutex::default(),
+            root: CancellationToken::new(),
+            tracker: TaskTracker::new(),
+            health_interval,
+            limits,
+            total: Arc::default(),
+        }
+    }
+
+    /// Accept, health and connection tasks plus tracked cleanup still running (a test seam).
+    #[doc(hidden)]
+    pub fn live_tasks(&self) -> usize {
+        self.tracker.len()
     }
 
     /// Starts a forward after checking the request, the limit and the
     /// sandbox, and binding `127.0.0.1:<local_port>`.
     pub async fn start(&self, state: AppState, req: StartForward) -> Result<ForwardInfo, ApiError> {
         if self.root.is_cancelled() {
-            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, texts::SHUT_DOWN));
+            return Err(shut_down());
         }
         if req.workspace == Workspace::All {
             return Err(ApiError::bad_request(texts::ONE_WORKSPACE));
@@ -141,9 +194,12 @@ impl Forwards {
         if self.running() >= MAX_FORWARDS {
             return Err(limit());
         }
-        let phase = sandbox_phase(&state.gateways, &req.gw, &req.workspace, &req.sandbox)
-            .await
-            .map_err(|e| sensitive::sanitize("GetSandbox", e))?;
+        let phase = tokio::select! {
+            biased;
+            () = self.root.cancelled() => return Err(shut_down()),
+            phase = sandbox_phase(&state.gateways, &req.gw, &req.workspace, &req.sandbox) => phase,
+        };
+        let phase = phase.map_err(|e| sensitive::sanitize("GetSandbox", e))?;
         if phase != SandboxPhase::Ready {
             return Err(ApiError::new(StatusCode::CONFLICT, texts::NOT_READY));
         }
@@ -157,8 +213,13 @@ impl Forwards {
             tasks: self.tracker.clone(),
             guards: Mutex::default(),
         };
-        conn::precheck(&state, &ctx, &req.target).await?;
+        let checked = tokio::select! {
+            biased;
+            () = self.root.cancelled() => Err(shut_down()),
+            checked = conn::precheck(&state, &ctx, &req.target) => checked,
+        };
         drop(ctx);
+        checked?;
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, req.local_port)).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -193,17 +254,24 @@ impl Forwards {
             tracker: self.tracker.clone(),
             live: Arc::clone(&live),
             end,
+            limits: self.limits,
+            total: Arc::clone(&self.total),
+            opening: Arc::new(Semaphore::new(self.limits.opening)),
         });
 
         let mut slots = self.slots.lock().expect("forwards lock poisoned");
+        // Shutdown may have started while this start awaited the gateway.
+        if self.root.is_cancelled() {
+            return Err(shut_down());
+        }
         if running(&slots) >= MAX_FORWARDS {
             return Err(limit());
         }
         prune(&mut slots);
         let token = self.root.child_token();
         self.tracker.spawn(health_loop(Arc::clone(&fwd), token.clone(), self.health_interval));
-        self.tracker.spawn(accept_loop(listener, fwd, end_rx, token.clone()));
-        slots.insert(id, Slot { info: info.clone(), live, token });
+        let accept = self.tracker.spawn(accept_loop(listener, fwd, end_rx, token.clone())).abort_handle();
+        slots.insert(id, Slot { info: info.clone(), live, token, accept });
         Ok(info)
     }
 
@@ -225,7 +293,7 @@ impl Forwards {
     pub fn stop(&self, id: &str) -> Result<(), ApiError> {
         let slot = self.slots.lock().expect("forwards lock poisoned").remove(id);
         let slot = slot.ok_or_else(|| ApiError::not_found(texts::NO_SUCH_FORWARD))?;
-        slot.token.cancel();
+        slot.cancel();
         Ok(())
     }
 
@@ -233,7 +301,9 @@ impl Forwards {
     /// `SHUTDOWN_GRACE` for connection tasks and tracked cleanup.
     pub async fn shutdown(&self) {
         self.root.cancel();
-        self.slots.lock().expect("forwards lock poisoned").clear();
+        for (_, slot) in self.slots.lock().expect("forwards lock poisoned").drain() {
+            slot.cancel();
+        }
         self.tracker.close();
         let _ = tokio::time::timeout(SHUTDOWN_GRACE, self.tracker.wait()).await;
     }
@@ -266,6 +336,10 @@ fn prune(slots: &mut HashMap<String, Slot>) {
     for (_, id) in ended.iter().take(ended.len() - MAX_FORWARDS) {
         slots.remove(id);
     }
+}
+
+fn shut_down() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, texts::SHUT_DOWN)
 }
 
 fn limit() -> ApiError {
@@ -357,7 +431,12 @@ fn spawn_conn(fwd: &Arc<Fwd>, socket: TcpStream, token: &CancellationToken) {
         fwd.live.set_error(texts::CONNECTION_FAILED);
         return;
     };
-    let guard = ConnGuard::new(&fwd.live);
+    let Some(guard) = ConnGuard::admit(fwd) else {
+        // Closed at once, before any gateway call.
+        drop(socket);
+        fwd.live.set_error(texts::TOO_MANY_CONNECTIONS);
+        return;
+    };
     let ctx = ConnCtx {
         gw: fwd.gw.clone(),
         workspace: fwd.workspace.clone(),
@@ -370,7 +449,8 @@ fn spawn_conn(fwd: &Arc<Fwd>, socket: TcpStream, token: &CancellationToken) {
     let cancel = token.child_token();
     fwd.tracker.spawn(async move {
         let _guard = guard;
-        match conn::serve_conn(client, ctx, fwd2.target.clone(), socket, cancel).await {
+        let opening = Arc::clone(&fwd2.opening);
+        match conn::serve_conn(client, ctx, fwd2.target.clone(), socket, opening, cancel).await {
             Ok(()) => {}
             Err(ForwardError::Connection(text)) => fwd2.live.set_error(text),
             Err(ForwardError::Stop(text)) => {

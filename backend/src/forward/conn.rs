@@ -1,12 +1,16 @@
 //! One forwarded connection: opening the `ForwardTcp` stream and relaying bytes.
 
-use std::{any::Any, sync::Mutex};
+use std::{
+    any::Any,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures::{Stream, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -84,6 +88,10 @@ pub(crate) async fn open_stream(
     }
 }
 
+/// How long a connection that ended early keeps reading (and discarding) its
+/// stream so the gateway can close it.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
+
 /// Aborts the local reader on every return path of `relay`.
 struct AbortOnDrop(tokio::task::AbortHandle);
 
@@ -126,55 +134,100 @@ where
             }
         }
     });
-    let _abort = AbortOnDrop(reader.abort_handle());
+    let abort = AbortOnDrop(reader.abort_handle());
 
-    loop {
-        let next = tokio::select! {
+    // `None`: cancelled.
+    let ended = async {
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                next = inbound.next() => next,
+            };
+            let frame = match next {
+                None => break,
+                Some(Err(status)) => return Some(Err(from_status(&status, target))),
+                Some(Ok(frame)) => frame,
+            };
+            let Some(tcp_forward_frame::Payload::Data(data)) = frame.payload else { continue };
+            if data.is_empty() {
+                continue;
+            }
+            if let Some(gate) = gate.as_mut()
+                && let Err(e) = gate.inspect(&data)
+            {
+                return Some(Err(e));
+            }
+            // A client that never reads cannot hold the connection past `cancel`.
+            let written = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                written = local_write.write_all(&data) => written,
+            };
+            if written.is_err() {
+                return Some(Ok(()));
+            }
+        }
+        tokio::select! {
             biased;
-            () = cancel.cancelled() => return Ok(()),
-            next = inbound.next() => next,
-        };
-        let frame = match next {
-            None => break,
-            Some(Err(status)) => return Err(from_status(&status, target)),
-            Some(Ok(frame)) => frame,
-        };
-        let Some(tcp_forward_frame::Payload::Data(data)) = frame.payload else { continue };
-        if data.is_empty() {
-            continue;
+            () = cancel.cancelled() => return None,
+            _ = local_write.shutdown() => {}
         }
-        if let Some(gate) = gate.as_mut() {
-            gate.inspect(&data)?;
-        }
-        if local_write.write_all(&data).await.is_err() {
-            return Ok(());
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            _ = &mut reader => Some(Ok(())),
         }
     }
+    .await;
 
-    let _ = local_write.shutdown().await;
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => {}
-        _ = &mut reader => {}
-    }
-    Ok(())
+    // Close the local socket at once, then let the gateway finish the stream:
+    // a stream whose window is full cannot even send its end, so it would
+    // stay open on the gateway unless its remaining frames are read.
+    drop(local_write);
+    drop(abort);
+    let _ = tokio::time::timeout(DRAIN_GRACE, async { while let Some(Ok(_)) = inbound.next().await {} }).await;
+    ended.unwrap_or(Ok(()))
 }
 
-/// Serves one accepted connection: opens its stream, relays, then drops
-/// `ctx` so parked guards run after the relay has ended.
+/// Serves one accepted connection: opens its stream (holding one of the
+/// forward's `opening` permits), relays, then drops `ctx` so parked guards
+/// run after the relay has ended. Every await is raced against `cancel`; a
+/// cancelled open returns `Ok(())` and still drops `ctx`.
 pub(crate) async fn serve_conn(
     client: GatewayClient,
     ctx: ConnCtx,
     target: Target,
     socket: TcpStream,
+    opening: Arc<Semaphore>,
     cancel: CancellationToken,
 ) -> Result<(), ForwardError> {
     let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
-    let opened = match open_stream(&client, &ctx, &target, ReceiverStream::new(rx)).await {
-        Ok(opened) => opened,
-        Err(e) => {
+    let opened = {
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            permit = opening.acquire() => permit.ok(),
+        };
+        let Some(_permit) = permit else {
+            drop(ctx);
+            return Ok(());
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            opened = open_stream(&client, &ctx, &target, ReceiverStream::new(rx)) => Some(opened),
+        }
+    };
+    let opened = match opened {
+        Some(Ok(opened)) => opened,
+        Some(Err(e)) => {
             drop(ctx);
             return Err(e);
+        }
+        None => {
+            drop(ctx);
+            return Ok(());
         }
     };
     let (local_read, local_write) = socket.into_split();

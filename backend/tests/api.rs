@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,7 +20,7 @@ use openshell_webui::{
     about::Updates,
     audit::AuditLog,
     error::{status_with_error_info, status_with_reason},
-    forward::{Forwards, StartForward, Target, texts},
+    forward::{Forwards, Limits, StartForward, Target, texts},
     gateway::{Gateways, Registry},
     http::router,
     local::gateway_log::LogSource,
@@ -67,6 +67,8 @@ struct FakeGateway {
     ssh_sessions: Arc<AtomicUsize>,
     deleted: Arc<Mutex<HashSet<String>>>,
     get_sandbox_calls: Arc<AtomicUsize>,
+    /// While set, `GetSandbox` never answers.
+    hang_get_sandbox: Arc<AtomicBool>,
 }
 
 type FrameStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<TcpForwardFrame, Status>> + Send>>;
@@ -122,6 +124,9 @@ impl OpenShell for FakeGateway {
     /// provisioning, every other name is ready.
     async fn get_sandbox(&self, req: tonic::Request<GetSandboxRequest>) -> Result<Response<SandboxResponse>, Status> {
         self.get_sandbox_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hang_get_sandbox.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let name = req.into_inner().name;
         if name == "gone" || self.deleted.lock().unwrap().contains(&name) {
             return Err(Status::not_found(format!("sandbox {SENTINEL} not found")));
@@ -142,7 +147,8 @@ impl OpenShell for FakeGateway {
     }
 
     /// Records the init frame, then behaves by target port: 9000 old gateway,
-    /// 9001 not found, 9002 failed precondition, 9003 unavailable; any other
+    /// 9001 not found, 9002 failed precondition, 9003 unavailable, 9004 never
+    /// completes establishment; any other
     /// port echoes every data frame until the inbound stream ends.
     async fn forward_tcp(
         &self,
@@ -164,6 +170,7 @@ impl OpenShell for FakeGateway {
             9001 => return Err(Status::not_found(format!("sandbox {SENTINEL} not found"))),
             9002 => return Err(Status::failed_precondition(SENTINEL)),
             9003 => return Err(Status::unavailable(SENTINEL)),
+            9004 => std::future::pending::<()>().await,
             _ => {}
         }
         let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -810,9 +817,23 @@ fn tcp_req(sandbox: &str, port: u16, local: u16) -> StartForward {
 
 /// Polls `f` every 20 ms for at most 2 s.
 async fn eventually(f: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    eventually_within(Duration::from_secs(2), f).await;
+}
+
+/// Polls `f` every 20 ms for at most `within`.
+async fn eventually_within(within: Duration, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + within;
     while !f() {
-        assert!(Instant::now() < deadline, "condition not met within 2 s");
+        assert!(Instant::now() < deadline, "condition not met within {within:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Polls `connect` every 20 ms; the first refusal must come within 1 s.
+async fn refused_within_1s(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !refused(addr).await {
+        assert!(Instant::now() < deadline, "{addr} still accepts connections after 1 s");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -1107,4 +1128,137 @@ async fn shutdown_waits_for_tracked_cleanup_at_most_3s() {
     let t = Instant::now();
     fw.shutdown().await;
     assert!(t.elapsed() < Duration::from_millis(3500), "{:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn stop_is_immediate_while_a_stream_open_hangs() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), tcp_req("sb", 9004, 0)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    let inits = h.fake.forward_inits.clone();
+    eventually(|| inits.lock().unwrap().len() == 1).await;
+    fw.stop(&f.id).unwrap();
+    refused_within_1s(&f.local_addr).await;
+    assert!(reads_eof(&mut sock, Duration::from_secs(1)).await);
+    eventually(|| fw.live_tasks() == 0).await;
+    assert!(fw.list().is_empty());
+}
+
+#[tokio::test]
+async fn stop_is_immediate_while_get_sandbox_hangs() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    h.fake.hang_get_sandbox.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fw.stop(&f.id).unwrap();
+    refused_within_1s(&f.local_addr).await;
+    eventually(|| fw.live_tasks() == 0).await;
+}
+
+#[tokio::test]
+async fn stop_ends_a_connection_blocked_on_a_local_write() {
+    use tokio::io::AsyncWriteExt;
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    let (_r, mut w) = sock.into_split();
+    let writer = tokio::spawn(async move {
+        let _ = w.write_all(&vec![1u8; 8 << 20]).await;
+    });
+    // The echo fills the client's receive buffer; the relay's local write blocks.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fw.stop(&f.id).unwrap();
+    let streams = h.fake.forward_streams.clone();
+    eventually_within(Duration::from_secs(1), || fw.live_tasks() == 0 && streams.load(Ordering::SeqCst) == 0).await;
+    writer.abort();
+}
+
+#[tokio::test]
+async fn shutdown_is_immediate_while_gateway_calls_hang() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let a = fw.start(h.state.clone(), tcp_req("sb", 9004, 0)).await.unwrap();
+    let b = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let _sock = tokio::net::TcpStream::connect(&a.local_addr).await.unwrap();
+    let inits = h.fake.forward_inits.clone();
+    eventually(|| inits.lock().unwrap().len() == 1).await;
+    h.fake.hang_get_sandbox.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t = Instant::now();
+    fw.shutdown().await;
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(refused(&a.local_addr).await && refused(&b.local_addr).await);
+    assert_eq!(fw.live_tasks(), 0);
+}
+
+#[tokio::test]
+async fn a_start_in_flight_during_shutdown_inserts_nothing() {
+    let h = harness(false).await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    h.fake.hang_get_sandbox.store(true, Ordering::SeqCst);
+    let st = h.state.clone();
+    let start = tokio::spawn(async move { st.forwards.start(st.clone(), tcp_req("sb", 8080, port)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.state.forwards.shutdown().await;
+    let e = tokio::time::timeout(Duration::from_secs(1), start).await.unwrap().unwrap().unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (StatusCode::SERVICE_UNAVAILABLE, texts::SHUT_DOWN));
+    assert!(h.state.forwards.list().is_empty());
+    assert!(refused(&format!("127.0.0.1:{port}")).await);
+}
+
+#[tokio::test]
+async fn connections_past_the_per_forward_limit_are_closed() {
+    let h = harness(false).await;
+    let fw = Forwards::with_limits(Duration::from_millis(100), Limits { per_forward: 2, total: 10, opening: 8 });
+    let f = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let mut one = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    let mut two = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert_eq!(echo(&mut one, b"1").await, b"1");
+    assert_eq!(echo(&mut two, b"2").await, b"2");
+    let mut three = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut three, Duration::from_millis(500)).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.fake.forward_inits.lock().unwrap().len(), 2, "no stream for the refused connection");
+    assert_eq!(info(&fw, &f.id).last_error.as_deref(), Some(texts::TOO_MANY_CONNECTIONS));
+    drop(one);
+    eventually(|| info(&fw, &f.id).connections == 1).await;
+    let mut four = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert_eq!(echo(&mut four, b"4").await, b"4");
+}
+
+#[tokio::test]
+async fn connections_past_the_total_limit_are_closed() {
+    let h = harness(false).await;
+    let fw = Forwards::with_limits(Duration::from_millis(100), Limits { per_forward: 10, total: 3, opening: 8 });
+    let a = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let b = fw.start(h.state.clone(), tcp_req("sb", 8081, 0)).await.unwrap();
+    let mut socks = Vec::new();
+    for addr in [&a.local_addr, &a.local_addr, &b.local_addr] {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert_eq!(echo(&mut s, b"x").await, b"x");
+        socks.push(s);
+    }
+    let mut extra = tokio::net::TcpStream::connect(&b.local_addr).await.unwrap();
+    assert!(reads_eof(&mut extra, Duration::from_millis(500)).await);
+    assert_eq!(info(&fw, &b.id).last_error.as_deref(), Some(texts::TOO_MANY_CONNECTIONS));
+    assert_eq!(info(&fw, &a.id).last_error, None);
+}
+
+#[tokio::test]
+async fn stream_openings_are_limited_per_forward() {
+    let h = harness(false).await;
+    let fw = Forwards::with_limits(Duration::from_millis(100), Limits { per_forward: 10, total: 10, opening: 1 });
+    let f = fw.start(h.state.clone(), tcp_req("sb", 9004, 0)).await.unwrap();
+    let mut one = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    let mut two = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.fake.forward_inits.lock().unwrap().len(), 1);
+    assert_eq!(info(&fw, &f.id).connections, 2, "the second waits; it is not closed");
+    fw.stop(&f.id).unwrap();
+    assert!(reads_eof(&mut one, Duration::from_secs(1)).await);
+    assert!(reads_eof(&mut two, Duration::from_secs(1)).await);
+    eventually(|| fw.live_tasks() == 0).await;
 }

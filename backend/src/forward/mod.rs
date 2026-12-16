@@ -25,6 +25,21 @@ pub const CHANNEL_DEPTH: usize = 16;
 /// How long shutdown waits for connection tasks and tracked cleanup.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
+/// Connection limits (rev 3): live connections per forward and in total,
+/// and concurrent stream openings per forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub per_forward: usize,
+    pub total: usize,
+    pub opening: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { per_forward: 64, total: 256, opening: 8 }
+    }
+}
+
 /// Every user-visible text of port forwarding. Gateway error messages never
 /// reach a response, `ForwardInfo.last_error`, an audit record or a log line.
 pub mod texts {
@@ -136,6 +151,11 @@ mod tests {
 
     fn tcp(host: &str, port: u16) -> Target {
         Target::Tcp { host: host.into(), port }
+    }
+
+    #[test]
+    fn default_limits_are_64_256_8() {
+        assert_eq!(Limits::default(), Limits { per_forward: 64, total: 256, opening: 8 });
     }
 
     #[test]
