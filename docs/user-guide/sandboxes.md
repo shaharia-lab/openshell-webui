@@ -255,6 +255,26 @@ CLI equivalent: `openshell sandbox provider attach`, `openshell sandbox provider
 The **Services** card lists the HTTP ports published for this sandbox, with their URLs.
 **Expose** adds one. See [Services](services.md).
 
+### SSH
+
+The **SSH** card shows an SSH config block for this sandbox. Copy it with **Copy SSH config**,
+append it to `~/.ssh/config`, then connect with `ssh openshell-<sandbox>.<workspace>`, for
+example `ssh openshell-demo.default`. Editors with remote SSH support can use the same host
+name.
+
+The block is the same text the CLI prints. It runs `openshell ssh-proxy` to reach the sandbox
+through the gateway, and trusts only the sandbox's own host key, which it keeps in
+`~/.config/openshell/known_hosts/<gateway>/`. Showing the block does not call the gateway, so
+it also works while the gateway is down.
+
+> [!NOTE]
+> The block names the `openshell` CLI and the config directory of the machine that runs the
+> WebUI. When the WebUI cannot find `openshell` on its `PATH`, for example in the WebUI's
+> Docker image, the card says so and shows the CLI command to run on the machine you run `ssh`
+> on instead, with **Copy command**.
+
+CLI equivalent: `openshell sandbox ssh-config <name>`.
+
 ### Conditions and tool endpoints
 
 **Conditions** lists the status conditions the gateway reports: type, status, reason, message

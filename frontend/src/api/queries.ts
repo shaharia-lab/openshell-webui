@@ -3,7 +3,7 @@ import { keepPreviousData, useQuery, type UseQueryOptions } from '@tanstack/reac
 import { api } from './client'
 import { ApiError, isPermissionDenied, isUnimplemented } from './errors'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
-import { ALL_WORKSPACES, type Session, type SessionView } from './types'
+import { ALL_WORKSPACES, type Session, type SessionView, type SshConfig } from './types'
 import { usePreferences } from '@/lib/preferences'
 import { isTransitional, sandboxPhase } from '@/lib/sandbox'
 import type { Provider } from '@/gen/datamodel'
@@ -280,6 +280,14 @@ export const useContainers = (enabled: boolean) =>
   useLiveQuery(qk.local('containers'), api.containers, { enabled, retry: false })
 export const useGatewayLog = (n: number, enabled: boolean) =>
   useLiveQuery(qk.local('gateway-log', { n }), () => api.gatewayLog(n), { enabled })
+/** The SSH config block for a sandbox; it changes only with the WebUI's own setup. */
+export const useSshConfig = (gw: string, ref: { workspace: string; name: string }) =>
+  useGwGet<SshConfig>(
+    gw,
+    `sandboxes/${encodeURIComponent(ref.name)}/ssh-config`,
+    { workspace: ref.workspace },
+    { refetchInterval: false, staleTime: Infinity },
+  )
 export const useAuditLog = (n: number) => useLiveQuery(qk.audit(n), () => api.audit(n))
 /** Diagnostics run only on load and on Refresh: each run calls every gateway and docker. */
 export const useDiagnostics = () =>

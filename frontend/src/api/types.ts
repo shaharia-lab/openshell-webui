@@ -100,6 +100,15 @@ export interface Diagnostics {
   gateways: GatewayDiagnostics[]
 }
 
+/** GET /api/gw/{gw}/sandboxes/{name}/ssh-config: the CLI's `sandbox ssh-config`. */
+export interface SshConfig {
+  text: string
+  /** Whether the WebUI found `openshell` on its PATH (the block names it). */
+  cli_found: boolean
+  /** The CLI command that prints the block on another machine. */
+  cli_command: string
+}
+
 export interface AuditEntry {
   time: string
   gateway: string

@@ -2,6 +2,7 @@ import { TriangleAlertIcon } from 'lucide-react'
 
 import { ProvidersCard } from './providers-card'
 import { ServicesCard } from './services-card'
+import { SshCard } from './ssh-card'
 import { Chips } from '@/components/common/chips'
 import { columnsFor } from '@/components/common/columns'
 import { DataTable } from '@/components/common/data-table'
@@ -197,6 +198,7 @@ export function OverviewTab({ gw, sandbox }: { gw: string; sandbox: Sandbox }) {
         <div className="space-y-6">
           <ProvidersCard gw={gw} sandbox={sandbox} />
           <ServicesCard gw={gw} sandboxRef={refOf(sandbox)} />
+          <SshCard gw={gw} sandboxRef={refOf(sandbox)} />
         </div>
       </div>
 
