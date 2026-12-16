@@ -37,7 +37,7 @@ show. A bar replaces the filters:
 
 | Button | Does |
 |---|---|
-| **Start** | Starts the selected sandboxes that are stopped |
+| **Start** | Re-reads each selected sandbox, then starts those that are still stopped. Never starts a suspended one: skipped sandboxes are listed by reason, e.g. "Skipped 1 suspended sandbox: held. Use Resume or start it on its own page." |
 | **Stop** | Asks, then stops the selected sandboxes that are running |
 | **Delete** | Asks you to type, for example, `delete 3 sandboxes`, then deletes every selected sandbox |
 | **Clear selection** | Brings the filters back |
@@ -47,8 +47,9 @@ each failed sandbox with the gateway's message.
 
 To remove a whole fleet, filter by its label (such as `fleet=agent`), select all, then
 **Delete**.
-- The **⋯** menu on each row has **Open terminal**, **View logs**, **Start** or **Stop**, and
-  **Delete**.
+- The **⋯** menu on each row has **Open terminal**, **View logs**, the lifecycle actions for the
+  sandbox's phase (**Suspend** and **Stop**, **Resume** and **Start**, **Start**, or **Stop**), and
+  **Delete**. There is no bulk Suspend or Resume.
 
 CLI equivalent: `openshell sandbox list` (add `--all-workspaces` for every workspace, and
 `--selector team=ml` to filter by label).
@@ -198,22 +199,35 @@ openshell sandbox create --name my-sandbox --from ghcr.io/org/image:tag \
 openshell sandbox create --name my-sandbox --template python-dev --provider my-provider
 ```
 
-## Start, stop and delete
+## Start, stop, suspend, resume and delete
 
 | Action | Available when | What happens |
 |---|---|---|
 | **Start** | **Stopped**, **Completed** or **Error** | The sandbox starts again |
+| **Start** | **Suspended** | Asks first: Start boots cleanly and discards the retained memory (running processes and anything held only in memory; files are kept). **Resume** keeps it |
 | **Stop** | **Ready**, **Starting** or **Provisioning** | Asks to confirm. The main process stops; the sandbox and its files are kept |
+| **Suspend** | **Ready** | Freezes the sandbox and keeps its memory. Open terminal sessions disconnect. The gateway may refuse when its compute driver cannot keep sandbox state; the WebUI then says so and Suspend stays available |
+| **Resume** | **Suspended** | Restores the sandbox with its memory. **Restart if restore fails** is off by default; when ticked, the sandbox boots cleanly if its memory cannot be restored, and that memory is lost |
 | **Delete** | Always | You type the sandbox name to confirm. Removes the sandbox, its files and its exposed services. You cannot undo this |
 
 Use the buttons on the detail page header or the **⋯** menu in the list.
+
+- **Fresh check.** Start, Suspend and Resume re-read the sandbox first. If it was deleted and
+  recreated, its phase changed (for example it became Suspended after the list loaded), or an
+  operation is pending, nothing is sent and a message says why.
+- **Pending operations.** While the gateway is still completing an earlier operation on the
+  sandbox, Start, Stop and Edit are disabled with a notice. The gateway completes or recovers it
+  automatically.
+- While one of these actions runs, the sandbox's other lifecycle buttons are disabled.
+- **Older gateways.** On a gateway without suspend or resume, the button is disabled with an
+  explanation after the first try; there is no error message.
 
 CLI equivalent: `openshell sandbox start`, `openshell sandbox stop`, `openshell sandbox delete`.
 
 ## Sandbox detail page
 
-The header shows the name, phase, workspace and image, with **Terminal**, **Start** or
-**Stop**, and **Delete** buttons. **Terminal** needs a ready sandbox.
+The header shows the name, phase, workspace and image, with **Terminal**, the lifecycle buttons
+for the sandbox's phase (see above), and **Delete**. **Terminal** needs a ready sandbox.
 
 | Tab | What it covers |
 |---|---|

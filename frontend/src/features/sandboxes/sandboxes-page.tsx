@@ -236,7 +236,11 @@ export default function SandboxesPage() {
                     variant="outline"
                     size="sm"
                     disabledReason={picked.some(canStart) ? undefined : 'None of them is stopped.'}
-                    onClick={() => void bulk.start(picked.filter(canStart).map(refOf))}
+                    onClick={() =>
+                      void bulk.start(
+                        picked.filter(canStart).map((s) => ({ ...refOf(s), id: s.metadata?.id })),
+                      )
+                    }
                   >
                     <PlayIcon /> Start
                   </WriteButton>

@@ -88,7 +88,7 @@ export function useGwCall<M extends RpcMethod>(
   )
 }
 
-const sandboxPath = (name: string, sub = '') => `sandboxes/${encodeURIComponent(name)}${sub}`
+export const sandboxPath = (name: string, sub = '') => `sandboxes/${encodeURIComponent(name)}${sub}`
 
 export const useHealth = (gw: string, opts?: QueryOpts<pb.HealthResponse>) =>
   useGwGet<pb.HealthResponse>(gw, 'health', undefined, { retry: false, ...opts })
