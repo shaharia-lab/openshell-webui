@@ -136,3 +136,87 @@ export function safeErrorMessage(
   }
   return 'The request failed.'
 }
+
+/**
+ * How the WebUI treats a failed `UpdateSandbox` call. Only `conflict`,
+ * `unsupported` (after reconciling), and `rejected-before-gateway` let the
+ * user edit again; everything else may have been admitted by the gateway
+ * (a status code does not prove the attempt had no effect).
+ */
+export type UpdateOutcome =
+  | 'conflict'
+  | 'unsupported'
+  | 'payload-mismatch'
+  | 'replay-unavailable'
+  | 'uncertain'
+  | 'rejected-before-gateway'
+
+/** Classifies an `UpdateSandbox` error: by reason first, code only without one. */
+export function classifyUpdateError(err: unknown): UpdateOutcome {
+  if (!(err instanceof ApiError)) return 'uncertain'
+  switch (err.reason) {
+    case 'RESOURCE_VERSION_CONFLICT':
+      return 'conflict'
+    case 'REQUEST_ID_PAYLOAD_MISMATCH':
+      return 'payload-mismatch'
+    case 'REQUEST_REPLAY_UNAVAILABLE':
+      return 'replay-unavailable'
+    case undefined:
+      break
+    default:
+      return 'uncertain'
+  }
+  if (err.code === 'Aborted') return 'conflict'
+  if (isUnimplemented(err)) return 'unsupported'
+  // No gateway code: the WebUI refused it itself (read-only, CSRF, bad body or ID).
+  if (!err.code && err.status < 500) return 'rejected-before-gateway'
+  return 'uncertain'
+}
+
+const UPDATE_UNCONFIRMED = 'The WebUI could not confirm the result of the update.'
+
+const updateText = (err: ApiError): string | undefined => {
+  switch (err.reason) {
+    case 'RESOURCE_VERSION_CONFLICT':
+      return 'This sandbox changed since you opened it.'
+    case 'REQUEST_OUTCOME_UNCERTAIN':
+      return 'The gateway accepted this update but has not confirmed it finished.'
+    case 'REQUEST_ID_PAYLOAD_MISMATCH':
+      return 'This request ID was already used for a different update.'
+    case 'REQUEST_REPLAY_UNAVAILABLE':
+      return 'The gateway can no longer confirm the result of this update.'
+  }
+  if (err.reason) return undefined
+  switch (err.code) {
+    case 'Aborted':
+      return 'This sandbox changed since you opened it.'
+    case 'FailedPrecondition':
+      return 'The gateway cannot apply this update to the sandbox in its current state.'
+    case 'PermissionDenied':
+      return 'You do not have permission to edit this sandbox.'
+    case 'Unimplemented':
+      return 'This gateway or its compute driver does not support this change.'
+    case 'DeadlineExceeded':
+      return UPDATE_UNCONFIRMED
+  }
+  return err.status >= 500 ? UPDATE_UNCONFIRMED : undefined
+}
+
+/** A fixed message for an `UpdateSandbox` error; never the gateway's message. */
+export function updateErrorText(err: unknown): string {
+  if (!(err instanceof ApiError)) return UPDATE_UNCONFIRMED
+  return safeErrorMessage(err, updateText)
+}
+
+/** A fixed, method-aware message for a Suspend or Resume error. */
+export function lifecycleErrorText(
+  method: 'SuspendSandbox' | 'ResumeSandbox',
+  err: unknown,
+): string {
+  return safeErrorMessage(err, (e) => {
+    if (e.code !== 'FailedPrecondition') return undefined
+    return method === 'SuspendSandbox'
+      ? 'The gateway refused to suspend this sandbox. Its compute driver may not be able to keep sandbox state.'
+      : 'The gateway could not resume this sandbox in its current state.'
+  })
+}

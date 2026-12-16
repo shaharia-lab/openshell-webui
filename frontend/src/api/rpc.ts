@@ -3,7 +3,8 @@ import type * as sb from '@/gen/sandbox'
 
 // Request and response types of the gateway methods the backend allowlists for
 // POST /api/gw/{gw}/call/{method}. The backend sets workspace_scope and drops
-// request_id, so callers leave them out.
+// request_id, so callers leave them out. UpdateSandbox is the exception: the
+// backend forwards its request_id (durable admission), so callers send one.
 
 type Req<T> = Omit<T, 'workspace_scope' | 'request_id'>
 
@@ -13,6 +14,9 @@ export interface RpcMap {
   StartSandbox: [Req<pb.StartSandboxRequest>, pb.SandboxResponse]
   StopSandbox: [Req<pb.StopSandboxRequest>, pb.SandboxResponse]
   DeleteSandbox: [Req<pb.DeleteSandboxRequest>, pb.DeleteSandboxResponse]
+  SuspendSandbox: [Req<pb.SuspendSandboxRequest>, pb.SandboxResponse]
+  ResumeSandbox: [Req<pb.ResumeSandboxRequest>, pb.SandboxResponse]
+  UpdateSandbox: [Omit<pb.UpdateSandboxRequest, 'workspace_scope'>, pb.SandboxResponse]
   AttachSandboxProvider: [Req<pb.AttachSandboxProviderRequest>, pb.AttachSandboxProviderResponse]
   DetachSandboxProvider: [Req<pb.DetachSandboxProviderRequest>, pb.DetachSandboxProviderResponse]
   ListSandboxProviders: [Req<pb.ListSandboxProvidersRequest>, pb.ListSandboxProvidersResponse]

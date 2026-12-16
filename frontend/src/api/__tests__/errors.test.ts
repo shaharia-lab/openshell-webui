@@ -2,11 +2,14 @@ import { describe, expect, it } from 'vitest'
 
 import {
   ApiError,
+  classifyUpdateError,
   isPermissionDenied,
   isUnimplemented,
+  lifecycleErrorText,
   SAFE_TEXT,
   safeErrorMessage,
   SANITIZED_ERROR,
+  updateErrorText,
 } from '../errors'
 import fixture from '../sanitized-errors.json'
 
@@ -73,5 +76,82 @@ describe('safe error messages', () => {
     expect(safeErrorMessage(new ApiError('m', 400, 'InvalidArgument'), specific)).toBe(
       SAFE_TEXT.invalid,
     )
+  })
+})
+
+describe('sandbox update and lifecycle errors', () => {
+  const e = (s: number, code?: string, reason?: string) => new ApiError('m', s, code, reason)
+
+  it('classifies update errors by reason first, then code, conservatively', () => {
+    expect(classifyUpdateError(e(409, 'Aborted', 'RESOURCE_VERSION_CONFLICT'))).toBe('conflict')
+    expect(classifyUpdateError(e(409, 'Aborted'))).toBe('conflict')
+    expect(classifyUpdateError(e(400, 'FailedPrecondition', 'REQUEST_OUTCOME_UNCERTAIN'))).toBe(
+      'uncertain',
+    )
+    expect(classifyUpdateError(e(400, 'FailedPrecondition', 'REQUEST_ID_PAYLOAD_MISMATCH'))).toBe(
+      'payload-mismatch',
+    )
+    expect(classifyUpdateError(e(400, 'FailedPrecondition', 'REQUEST_REPLAY_UNAVAILABLE'))).toBe(
+      'replay-unavailable',
+    )
+    expect(classifyUpdateError(e(400, 'FailedPrecondition'))).toBe('uncertain')
+    expect(classifyUpdateError(e(501, 'Unimplemented'))).toBe('unsupported')
+    expect(classifyUpdateError(e(400, 'InvalidArgument'))).toBe('uncertain')
+    expect(classifyUpdateError(e(504, 'DeadlineExceeded'))).toBe('uncertain')
+    expect(classifyUpdateError(new TypeError('Failed to fetch'))).toBe('uncertain')
+    expect(classifyUpdateError(e(403))).toBe('rejected-before-gateway')
+    expect(classifyUpdateError(e(400))).toBe('rejected-before-gateway')
+    expect(classifyUpdateError(e(502))).toBe('uncertain')
+  })
+
+  it('update error text never contains the gateway message', () => {
+    expect(
+      updateErrorText(new ApiError('SENTINEL-fake-secret-42', 400, 'InvalidArgument')),
+    ).not.toContain('SENTINEL')
+    expect(updateErrorText(new ApiError('SENTINEL', 400, 'InvalidArgument'))).toBe(
+      SAFE_TEXT.invalid,
+    )
+    expect(updateErrorText(e(409, 'Aborted', 'RESOURCE_VERSION_CONFLICT'))).toBe(
+      'This sandbox changed since you opened it.',
+    )
+    expect(updateErrorText(e(409, 'Aborted'))).toBe('This sandbox changed since you opened it.')
+    expect(updateErrorText(e(400, 'FailedPrecondition', 'REQUEST_OUTCOME_UNCERTAIN'))).toBe(
+      'The gateway accepted this update but has not confirmed it finished.',
+    )
+    expect(updateErrorText(e(400, 'FailedPrecondition', 'REQUEST_ID_PAYLOAD_MISMATCH'))).toBe(
+      'This request ID was already used for a different update.',
+    )
+    expect(updateErrorText(e(400, 'FailedPrecondition', 'REQUEST_REPLAY_UNAVAILABLE'))).toBe(
+      'The gateway can no longer confirm the result of this update.',
+    )
+    expect(updateErrorText(e(400, 'FailedPrecondition'))).toBe(
+      'The gateway cannot apply this update to the sandbox in its current state.',
+    )
+    expect(updateErrorText(e(403, 'PermissionDenied'))).toBe(
+      'You do not have permission to edit this sandbox.',
+    )
+    expect(updateErrorText(e(501, 'Unimplemented'))).toBe(
+      'This gateway or its compute driver does not support this change.',
+    )
+    const unconfirmed = 'The WebUI could not confirm the result of the update.'
+    expect(updateErrorText(e(504, 'DeadlineExceeded'))).toBe(unconfirmed)
+    expect(updateErrorText(e(502))).toBe(unconfirmed)
+    expect(updateErrorText(new TypeError('Failed to fetch'))).toBe(unconfirmed)
+    expect(updateErrorText(new ApiError(SANITIZED_ERROR.readOnly, 403))).toBe(SAFE_TEXT.readOnly)
+  })
+
+  it('lifecycle error text is method-aware and fixed', () => {
+    expect(
+      lifecycleErrorText(
+        'SuspendSandbox',
+        new ApiError('gateway refused the request in its current state', 400, 'FailedPrecondition'),
+      ),
+    ).toMatch(/keep sandbox state/)
+    expect(
+      lifecycleErrorText('ResumeSandbox', new ApiError('x', 400, 'FailedPrecondition')),
+    ).toBe('The gateway could not resume this sandbox in its current state.')
+    expect(
+      lifecycleErrorText('ResumeSandbox', new ApiError('SENTINEL', 400, 'InvalidArgument')),
+    ).toBe(SAFE_TEXT.invalid)
   })
 })

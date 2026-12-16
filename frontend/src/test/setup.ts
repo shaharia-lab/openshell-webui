@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterAll, afterEach, beforeAll } from 'vitest'
 
+import { resetUnsupported } from '@/lib/unsupported'
 import { resetServer, server } from './server'
 
 // jsdom lacks these browser APIs.
@@ -34,6 +35,7 @@ beforeAll(() => server.listen({ onUnhandledFrame: 'error' }))
 afterEach(() => {
   cleanup()
   resetServer()
+  resetUnsupported()
   localStorage.clear()
 })
 afterAll(() => server.close())

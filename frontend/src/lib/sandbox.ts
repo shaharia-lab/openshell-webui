@@ -32,20 +32,43 @@ export const phaseTone = (p: SandboxPhase): Tone => PHASE_TONE[p] ?? 'neutral'
 export const isTransitional = (p: SandboxPhase) => TRANSITIONAL.has(p)
 
 export const isReady = (s?: Sandbox) => sandboxPhase(s) === 'SANDBOX_PHASE_READY'
+export const isSuspended = (s?: Sandbox) => sandboxPhase(s) === 'SANDBOX_PHASE_SUSPENDED'
+
+/**
+ * A compute-driver operation (e.g. an accepted update) has not settled. The
+ * gateway completes or recovers it on its own. `driver_operation_id` stays
+ * after settlement, so only this flag counts.
+ */
+export const hasPendingOperation = (s?: Sandbox) =>
+  s?.status?.provisioning?.driver_operation_pending === true
+
+/** The text shown while a driver operation is pending. */
+export const PENDING_OPERATION_REASON =
+  'An earlier operation on this sandbox is still pending. The gateway completes or recovers it automatically.'
 
 /**
  * Stopped sandboxes (and ones whose process ended) can be started again.
  * Suspended is deliberately absent: Start would discard its retained memory.
  */
 export const canStart = (s?: Sandbox) =>
+  !hasPendingOperation(s) &&
   ['SANDBOX_PHASE_STOPPED', 'SANDBOX_PHASE_COMPLETED', 'SANDBOX_PHASE_ERROR'].includes(
     sandboxPhase(s),
   )
 
 export const canStop = (s?: Sandbox) =>
+  !hasPendingOperation(s) &&
   ['SANDBOX_PHASE_READY', 'SANDBOX_PHASE_STARTING', 'SANDBOX_PHASE_PROVISIONING'].includes(
     sandboxPhase(s),
   )
+
+/** Suspend keeps a Ready sandbox's memory. */
+export const canSuspend = (s?: Sandbox) => isReady(s)
+export const canResume = (s?: Sandbox) => isSuspended(s)
+
+/** Only a Stopped sandbox with nothing pending can be edited. */
+export const canEdit = (s?: Sandbox) =>
+  sandboxPhase(s) === 'SANDBOX_PHASE_STOPPED' && !hasPendingOperation(s)
 
 export const sandboxName = (s?: Sandbox) => s?.metadata?.name ?? ''
 export const sandboxWorkspace = (s?: Sandbox) => s?.metadata?.workspace || 'default'
