@@ -317,19 +317,31 @@ describe('Mounts section', () => {
   })
 
   it('mounts_cleared_when_gateway_changes', async () => {
-    const { user } = await start({
+    const { user, calls } = await start({
       gateways: [
         { ...gateway, local: true },
         { ...gateway, name: 'gw-2', active: false, local: true },
       ],
       drivers: { [GW]: 'vm', 'gw-2': 'vm' },
     })
+    // Visit gw-2 first so its info is cached: on the later switch the driver stays 'vm' and
+    // mounts stay allowed throughout, so only the gateway change itself clears them.
+    await waitFor(() => expect(mountsTrigger()).toBeInTheDocument())
+    act(() => usePreferences.setState({ gateway: 'gw-2' }))
+    await waitFor(() => expect(mountsTrigger()).toBeInTheDocument())
+    act(() => usePreferences.setState({ gateway: GW }))
     await openMounts(user)
     await addMount(user, 'proj')
     expect(mountsTrigger()).toHaveTextContent('1 of 3')
     act(() => usePreferences.setState({ gateway: 'gw-2' }))
+    // The section never hides on this switch.
+    expect(mountsTrigger()).toBeInTheDocument()
     await waitFor(() => expect(mountsTrigger()).toHaveTextContent('None'))
     expect(targets()).toHaveLength(0)
+    await user.type(screen.getByLabelText('Name'), 'agent-1')
+    await user.click(screen.getByRole('button', { name: 'Create sandbox' }))
+    await waitFor(() => expect(calls.CreateSandbox).toBeDefined())
+    expect(JSON.stringify(calls.CreateSandbox)).not.toContain('driver_config')
   })
 
   it('section_hidden_while_gateway_info_placeholder', async () => {
