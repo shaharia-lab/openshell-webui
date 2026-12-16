@@ -213,6 +213,8 @@ describe('error table', () => {
     })
 
     it('from the stream clears the routes and never reconnects', async () => {
+      // After routes arrived, FailedPrecondition is a route-level failure (below).
+      if (code === 'FailedPrecondition') return
       const { result } = await start()
       drive(() => es(0).open())
       drive(() => es(0).message(r1))
@@ -227,6 +229,30 @@ describe('error table', () => {
       expect(fetches).toBe(1)
       expect(FakeEventSource.instances).toHaveLength(1)
     })
+  })
+
+  // Upstream also answers FailedPrecondition when one route cannot be listed
+  // (hostname unavailable or too long), so once routes arrived it is transient.
+  it('FailedPrecondition after routes arrived keeps them stale and reconnects', async () => {
+    const { result } = await start()
+    drive(() => es(0).open())
+    drive(() => es(0).message(r1))
+    drive(() => es(0).named('error', { code: 'FailedPrecondition' }))
+    expect(result.current.status).toBe('stale')
+    expect(result.current.stopped).toBeUndefined()
+    expect(result.current.routes).toHaveLength(2)
+    await expectDelay(1000)
+  })
+
+  it('FailedPrecondition from a later snapshot GET keeps the routes stale', async () => {
+    const { result } = await start()
+    drive(() => es(0).fail())
+    respond = () => gatewayError('FailedPrecondition')
+    await advance(1000)
+    expect(result.current.status).toBe('stale')
+    expect(result.current.stopped).toBeUndefined()
+    expect(result.current.routes).toHaveLength(2)
+    await expectDelay(2000)
   })
 
   it('Unauthenticated resumes only after the gateway or workspace changes', async () => {

@@ -77,6 +77,8 @@ export function useServiceRoutes(gw: string, ws: string): ServiceRoutesState {
     let generation = 0
     let attempt = 0
     let view = EMPTY_VIEW
+    /** A valid snapshot arrived for this scope (discovery is evidently on). */
+    let seen = false
     let status: RouteStreamStatus = 'connecting'
     let controller: AbortController | undefined
     let source: EventSource | undefined
@@ -110,8 +112,12 @@ export function useServiceRoutes(gw: string, ws: string): ServiceRoutesState {
       timer = setTimeout(connect, backoffDelay(attempt++))
     }
 
-    const failure = (kind: RouteErrorKind) => {
+    const failure = (reported: RouteErrorKind) => {
       finish()
+      // Upstream also answers FailedPrecondition when a single route cannot be
+      // listed. Once routes arrived for this scope discovery is clearly on, so
+      // keep them (stale) and reconnect instead of claiming it is disabled.
+      const kind = reported === 'disabled' && seen ? 'transient' : reported
       if (kind === 'transient') {
         if (status !== 'stale') {
           status = 'stale'
@@ -127,6 +133,7 @@ export function useServiceRoutes(gw: string, ws: string): ServiceRoutesState {
 
     const applyValid = (snapshot: ServiceRouteSnapshot, fromStream: boolean) => {
       const patch: Partial<ServiceRoutesState> = {}
+      seen = true
       const next = applySnapshot(view, snapshot)
       if (next !== view) {
         view = next

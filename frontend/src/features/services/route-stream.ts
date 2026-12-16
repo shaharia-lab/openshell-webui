@@ -59,7 +59,9 @@ const PERMANENT_BY_CODE: Record<string, PermanentKind> = {
   PermissionDenied: 'denied',
   Unauthenticated: 'unauthenticated',
   InvalidArgument: 'invalid',
-  // Upstream's code for discovery being disabled (no ErrorInfo reason).
+  // Upstream's code for discovery being disabled (no ErrorInfo reason); it also
+  // uses it when one route cannot be listed, so the hook treats it as transient
+  // once routes have arrived for the scope.
   FailedPrecondition: 'disabled',
 }
 
@@ -89,7 +91,8 @@ export const ROUTE_ERROR_TEXT: Record<PermanentKind, string> = {
   unauthenticated:
     "The gateway did not accept the WebUI's credentials. Sign in again with the OpenShell CLI, then reload this page.",
   invalid: 'The gateway rejected the route request.',
-  disabled: 'Service discovery is not enabled on this gateway.',
+  disabled:
+    'Service discovery is not enabled on this gateway, or a service route could not be listed.',
 }
 
 export const BACKOFF_BASE_MS = 1000
