@@ -147,9 +147,9 @@ describe('sandbox update and lifecycle errors', () => {
         new ApiError('gateway refused the request in its current state', 400, 'FailedPrecondition'),
       ),
     ).toMatch(/keep sandbox state/)
-    expect(
-      lifecycleErrorText('ResumeSandbox', new ApiError('x', 400, 'FailedPrecondition')),
-    ).toBe('The gateway could not resume this sandbox in its current state.')
+    expect(lifecycleErrorText('ResumeSandbox', new ApiError('x', 400, 'FailedPrecondition'))).toBe(
+      'The gateway could not resume this sandbox in its current state.',
+    )
     expect(
       lifecycleErrorText('ResumeSandbox', new ApiError('SENTINEL', 400, 'InvalidArgument')),
     ).toBe(SAFE_TEXT.invalid)
