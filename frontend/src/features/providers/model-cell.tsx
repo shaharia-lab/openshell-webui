@@ -32,9 +32,7 @@ export function ModelCell({ gw, ws, provider }: { gw: string; ws: string; provid
   const query = useProviderModels(gw, rowWs, name, { enabled: discovery })
   const result = query.data
 
-  if (!lookup || query.isError || result?.source === 'unsupported')
-    return <Configured provider={provider} />
-  if (!result) return <span className="text-muted-foreground">…</span>
+  if (!lookup || result?.source === 'unsupported') return <Configured provider={provider} />
 
   const refresh = (
     <Button
@@ -48,6 +46,17 @@ export function ModelCell({ gw, ws, provider }: { gw: string; ws: string; provid
       <RefreshCwIcon className={cn(query.isFetching && 'animate-spin')} />
     </Button>
   )
+
+  // A failed lookup (timeout, gateway error) may be transient: keep the
+  // configured value but let the user ask again.
+  if (query.isError)
+    return (
+      <div className="flex min-w-0 items-center gap-1.5">
+        <Configured provider={provider} />
+        {refresh}
+      </div>
+    )
+  if (!result) return <span className="text-muted-foreground">…</span>
 
   let content
   if (result.source === 'unreachable') {

@@ -199,6 +199,48 @@ describe('ModelCell', () => {
     expect(calls.filter((u) => u.pathname.endsWith('/llama/models'))).toHaveLength(1)
   })
 
+  it('offers a retry after a failed lookup, keeping the configured model', async () => {
+    setSession({ model_discovery: true })
+    let fail = true
+    const calls = setup(
+      {
+        cfg: () =>
+          fail
+            ? HttpResponse.json({ error: 'timed out', code: 'Timeout' }, { status: 504 })
+            : HttpResponse.json(endpoint([{ id: 'org/qwen', status: 'loaded' }])),
+      },
+      [provider('cfg', 'llamacpp-openai', { model: 'qwen' })],
+    )
+    renderApp(<ProvidersPage />, { route: '/providers' })
+    const cell = await modelCell('cfg')
+    expect(await cell.findByText('qwen (configured)')).toBeInTheDocument()
+    const retry = await cell.findByRole('button', { name: 'Refresh models of cfg' })
+    fail = false
+    await userEvent.setup().click(retry)
+    expect(await cell.findByText('qwen')).toBeInTheDocument()
+    expect(cell.queryByText('qwen (configured)')).toBeNull()
+    expect(calls.filter((u) => u.pathname.endsWith('/cfg/models'))).toHaveLength(2)
+  })
+
+  it('offers no refresh for unsupported rows or rows that cannot be looked up', async () => {
+    setSession({ model_discovery: true })
+    const noWs = {
+      metadata: { id: 'x', name: 'nows', workspace: '' },
+      type: 'openai',
+      config: { model: 'gpt-4' },
+    }
+    setup({}, [openai, noWs])
+    renderApp(<ProvidersPage />, { route: '/providers' })
+    const cell = await modelCell('openai')
+    await cell.findByText('gpt-5 (configured)')
+    await sleep(50)
+    expect(cell.queryByRole('button')).toBeNull()
+    act(() => usePreferences.setState({ workspace: '*' }))
+    const nows = await modelCell('nows')
+    await nows.findByText('gpt-4 (configured)')
+    expect(nows.queryByRole('button')).toBeNull()
+  })
+
   it('refresh re-queries the endpoint', async () => {
     setSession({ model_discovery: true })
     const calls = setup({ llama: endpoint([{ id: 'm', status: 'loaded' }]) })

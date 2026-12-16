@@ -73,6 +73,8 @@ several models, **+N** lists them all.
   machine, authorized by that list; it does not reproduce OpenShell's network policy
   enforcement.
 - The refresh button asks again. Results may be up to 5 seconds old.
+- If the lookup itself fails (for example the WebUI could not reach the gateway in time), the
+  column shows the configured value with the refresh button next to it, so you can try again.
 - After the WebUI restarts with a different endpoint list, reload the page.
 - Without discovery, or for other providers, the column shows the provider's `model` config
   value followed by **(configured)**, or `—`. This is a label only: OpenShell does not select or
