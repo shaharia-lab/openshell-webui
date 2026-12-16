@@ -59,9 +59,9 @@ Below the services table, the **Routes** section lists the service routes the ga
 - Endpoints are supervisor TLS endpoints, not browser URLs, so hostnames and endpoints are plain text, never links.
 - A listed route means a sandbox supervisor installed it. It does not mean the application behind it is healthy.
 
-The list updates live: every update from the gateway replaces the whole list. While the connection is up, the section shows a **Live** badge.
+The list updates live: every update from the gateway replaces the whole list. While the connection is up and has delivered the routes, the section shows a **Live** badge. When the gateway ends a watch, the WebUI reconnects at once; until the new watch delivers, the badge gives way to **Last updated**.
 
-If the connection drops, the routes stay on screen, dimmed, with **Disconnected, data may be stale.** and **Last updated** with the time of the last update. The WebUI reconnects on its own, waiting 1 second and then up to 30 seconds between attempts, and fetches the routes again each time. A watch that stays open for more than 90 seconds without the gateway ending it is treated as stalled and reconnected.
+If the connection drops, the routes stay on screen, dimmed, with **Disconnected, data may be stale.** and **Last updated** with the time of the last update. The WebUI reconnects on its own, waiting 1 second and then up to 30 seconds between attempts, and fetches the routes again each time. A route fetch that takes longer than 15 seconds, a watch that does not open within 15 seconds, and a watch that stays open for more than 90 seconds without the gateway ending it are each treated as stalled and reconnected the same way.
 
 Some errors stop the section instead. The routes are cleared and it does not retry:
 

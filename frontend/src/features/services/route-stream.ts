@@ -102,6 +102,8 @@ export const BACKOFF_JITTER = 0.2
 export const MIN_HEALTHY_MS = 10_000
 /** Lifetime watchdog per open watch: upstream WATCH_LIFETIME (60 s) + 30 s margin. */
 export const WATCHDOG_MS = 90_000
+/** Deadline for the snapshot GET, and separately for the watch to open; both are transient failures. */
+export const CONNECT_TIMEOUT_MS = 15_000
 
 /** `round(min(BASE * 2 ** attempt, MAX) * (1 ± JITTER))`; `attempt` is 0-based. */
 export function backoffDelay(attempt: number, random: () => number = Math.random): number {

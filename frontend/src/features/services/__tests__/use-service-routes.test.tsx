@@ -323,7 +323,7 @@ describe('error table', () => {
 })
 
 describe('reconnect', () => {
-  it('a healthy clean end reconnects at once and stays live', async () => {
+  it('a healthy clean end reconnects at once and is live again once the new stream delivers', async () => {
     const { result } = await start()
     await liveFor(es(0), 10_000)
     statuses = []
@@ -331,6 +331,9 @@ describe('reconnect', () => {
     await settle()
     expect(fetches).toBe(2)
     expect(FakeEventSource.instances).toHaveLength(2)
+    expect(result.current.status).toBe('connecting')
+    drive(() => es(1).open())
+    drive(() => es(1).message(r1))
     expect(result.current.status).toBe('live')
     expect(statuses).not.toContain('stale')
   })
@@ -380,7 +383,9 @@ describe('reconnect', () => {
     drive(() => es(0).fail())
     drive(() => es(0).named('error', { code: 'Unavailable' }))
     drive(() => es(0).fail())
-    await advance(60_000)
+    await advance(1000)
+    drive(() => es(1).open())
+    await advance(59_000)
     // One reconnect; the new connection is still open, so nothing more.
     expect(fetches).toBe(2)
     expect(FakeEventSource.instances).toHaveLength(2)
@@ -415,6 +420,7 @@ describe('watchdog', () => {
     await settle()
     expect(FakeEventSource.instances).toHaveLength(2)
     drive(() => es(1).open())
+    drive(() => es(1).message(r1))
     await advance(31_000)
     expect(result.current.status).toBe('live')
     expect(es(1).closed).toBe(false)
@@ -436,17 +442,77 @@ describe('watchdog', () => {
   })
 })
 
+describe('deadlines', () => {
+  /** The snapshot GET never answers; returns the signals of the held requests. */
+  const hang = () => {
+    const signals: AbortSignal[] = []
+    respond = (request) => {
+      signals.push(request.signal)
+      return new Promise<Response>(() => {})
+    }
+    return signals
+  }
+
+  it('a snapshot GET that never answers is aborted at 15 s and retried with backoff', async () => {
+    const signals = hang()
+    const { result } = await start()
+    expect(result.current.status).toBe('connecting')
+    await advance(14_999)
+    expect(signals[0].aborted).toBe(false)
+    expect(result.current.status).toBe('connecting')
+    await advance(1)
+    expect(signals[0].aborted).toBe(true)
+    expect(result.current.status).toBe('stale')
+    expect(FakeEventSource.instances).toHaveLength(0)
+    await expectDelay(1000)
+    await advance(15_000)
+    expect(signals[1].aborted).toBe(true)
+    await expectDelay(2000)
+  })
+
+  it('an EventSource that never opens is closed at 15 s and retried with backoff', async () => {
+    const { result } = await start()
+    await advance(14_999)
+    expect(es(0).closed).toBe(false)
+    await advance(1)
+    expect(es(0).closed).toBe(true)
+    expect(result.current.status).toBe('stale')
+    expect(result.current.routes).toHaveLength(2)
+    await expectDelay(1000)
+    expect(FakeEventSource.instances).toHaveLength(2)
+    drive(() => es(1).open())
+    await advance(60_000)
+    expect(es(1).closed).toBe(false)
+  })
+
+  it('a planned reconnect is not Live until the new stream delivers, and stalls go stale', async () => {
+    const { result } = await start()
+    await liveFor(es(0), 10_000)
+    expect(result.current.status).toBe('live')
+    const signals = hang()
+    statuses = []
+    drive(() => es(0).named('end', {}))
+    await settle()
+    expect(result.current.status).toBe('connecting')
+    await advance(15_000)
+    expect(signals[0].aborted).toBe(true)
+    expect(result.current.status).toBe('stale')
+    expect(statuses).not.toContain('live')
+  })
+})
+
 describe('generations', () => {
   it('events from a superseded connection are ignored', async () => {
     const { result } = await start()
     drive(() => es(0).fail())
     await advance(1000)
     expect(FakeEventSource.instances).toHaveLength(2)
+    drive(() => es(1).open())
     const before = result.current
     drive(() => es(0).message({ snapshot: { revision: 'r9', routes: [other] } }))
     drive(() => es(0).named('end', {}))
     drive(() => es(0).open())
-    await advance(100_000)
+    await advance(89_000)
     expect(result.current).toBe(before)
     expect(fetches).toBe(2)
   })

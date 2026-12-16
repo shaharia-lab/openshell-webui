@@ -4,6 +4,7 @@ import { api } from '@/api/client'
 import type { DiscoveredServiceRoute, ServiceRouteSnapshot } from '@/gen/openshell'
 
 import {
+  CONNECT_TIMEOUT_MS,
   EMPTY_VIEW,
   MIN_HEALTHY_MS,
   ROUTES_PATH,
@@ -54,9 +55,13 @@ const fresh = (key: string): KeyedState => ({
  *   gw/ws changes or the page reloads. Transient ones keep the list, mark it
  *   `stale` and reconnect with jittered exponential backoff; only a healthy
  *   connection (open >= MIN_HEALTHY_MS and delivered a snapshot) resets it.
- * - Each open watch has a WATCHDOG_MS lifetime watchdog that catches a stalled
- *   connection. A quiet connection is not a failure: the gateway sends only
+ * - One deadline timer per connection: CONNECT_TIMEOUT_MS for the snapshot GET
+ *   (aborted when it fires), then CONNECT_TIMEOUT_MS for the watch to open,
+ *   then a WATCHDOG_MS lifetime watchdog once it is open. Each is a transient
+ *   failure. A quiet open connection is not a failure: the gateway sends only
  *   when the revision changes.
+ * - `live` means an open watch delivered a snapshot; a planned reconnect drops
+ *   it to `connecting` until the new watch delivers again.
  * - Every callback is tied to a connection generation; a superseded
  *   connection, fetch or watchdog cannot change state.
  *
@@ -107,6 +112,16 @@ export function useServiceRoutes(gw: string, ws: string): ServiceRoutesState {
       return healthy
     }
 
+    /** Replaces the current connection's deadline; on expiry it fails as transient. */
+    const arm = (current: () => boolean, ms: number) => {
+      clearTimeout(watchdog)
+      watchdog = setTimeout(() => {
+        if (!current()) return
+        settleHealth()
+        failure('transient')
+      }, ms)
+    }
+
     const schedule = () => {
       clearTimeout(timer)
       timer = setTimeout(connect, backoffDelay(attempt++))
@@ -153,15 +168,11 @@ export function useServiceRoutes(gw: string, ws: string): ServiceRoutesState {
       const current = () => gen === generation && !disposed
       const es = new EventSource(routesWatchUrl(gw, ws))
       source = es
+      arm(current, CONNECT_TIMEOUT_MS)
       es.onopen = () => {
         if (!current()) return
         openedAt = Date.now()
-        clearTimeout(watchdog)
-        watchdog = setTimeout(() => {
-          if (!current()) return
-          settleHealth()
-          failure('transient')
-        }, WATCHDOG_MS)
+        arm(current, WATCHDOG_MS)
       }
       es.onmessage = (ev: MessageEvent) => {
         if (!current()) return
@@ -207,8 +218,14 @@ export function useServiceRoutes(gw: string, ws: string): ServiceRoutesState {
       const current = () => gen === generation && !disposed
       gotSnapshot = false
       openedAt = undefined
+      if (status === 'live') {
+        // A planned reconnect: not live again until the new watch delivers.
+        status = 'connecting'
+        update({ status })
+      }
       const ctl = new AbortController()
       controller = ctl
+      arm(current, CONNECT_TIMEOUT_MS)
       api.get<unknown>(gw, ROUTES_PATH, { workspace: ws }, { signal: ctl.signal }).then(
         (body) => {
           if (!current()) return
