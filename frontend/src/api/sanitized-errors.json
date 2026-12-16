@@ -12,5 +12,9 @@
   "unsupported": "not supported by this gateway",
   "other": "gateway request failed",
   "invalidBody": "invalid request body",
-  "readOnly": "the WebUI runs in read-only mode"
+  "readOnly": "the WebUI runs in read-only mode",
+  "secretStale": "secret changed since it was read",
+  "secretInUse": "secret is referenced by a provider refresh configuration",
+  "noStorage": "gateway has no credential storage",
+  "namedOnly": "pick one workspace: secrets are per workspace"
 }

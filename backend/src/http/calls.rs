@@ -61,6 +61,9 @@ async fn call(
     if access == Access::Write && s.read_only {
         return Err(ApiError::read_only());
     }
+    if rpcs::named_workspace_only(&method_name) && Workspace::parse(q.workspace.as_deref())? == Workspace::All {
+        return Err(ApiError::bad_request(super::reads::NAMED_WORKSPACE_ONLY));
+    }
     let method = reflect::method(&method_name)?;
     let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
         json!({})

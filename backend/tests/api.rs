@@ -55,6 +55,10 @@ struct FakeGateway {
     stdin_chunks: Arc<Mutex<Vec<usize>>>,
     /// `ListSecrets` requests received.
     secret_lists: Arc<Mutex<Vec<ListSecretsRequest>>>,
+    secret_creates: Arc<Mutex<Vec<CreateSecretRequest>>>,
+    secret_updates: Arc<Mutex<Vec<UpdateSecretRequest>>>,
+    secret_deletes: Arc<Mutex<Vec<DeleteSecretRequest>>>,
+    refresh_configs: Arc<Mutex<Vec<ConfigureProviderRefreshRequest>>>,
 }
 
 fn secret(name: &str) -> Secret {
@@ -208,19 +212,75 @@ impl OpenShell for FakeGateway {
         Ok(Response::new(DeleteSandboxResponse::default()))
     }
 
-    /// Fails with a message, an unknown reason and metadata that all echo a
-    /// value, as a gateway error about refresh material could.
+    /// Provider `p` fails with a message, an unknown reason and metadata that
+    /// all echo a value, as a gateway error about refresh material could;
+    /// `echo` fails with the material in the message; others succeed.
     async fn configure_provider_refresh(
         &self,
-        _: tonic::Request<ConfigureProviderRefreshRequest>,
+        req: tonic::Request<ConfigureProviderRefreshRequest>,
     ) -> Result<Response<ConfigureProviderRefreshResponse>, Status> {
-        Err(status_with_error_info(
-            tonic::Code::InvalidArgument,
-            &format!("bad material {SENTINEL}"),
-            SENTINEL,
-            "openshell.nvidia.com",
-            &[("hint", SENTINEL)],
-        ))
+        let req = req.into_inner();
+        match req.provider.as_str() {
+            "p" => {
+                return Err(status_with_error_info(
+                    tonic::Code::InvalidArgument,
+                    &format!("bad material {SENTINEL}"),
+                    SENTINEL,
+                    "openshell.nvidia.com",
+                    &[("hint", SENTINEL)],
+                ));
+            }
+            "echo" => return Err(Status::invalid_argument(format!("bad material {:?}", req.material))),
+            _ => {}
+        }
+        self.refresh_configs.lock().unwrap().push(req);
+        Ok(Response::new(ConfigureProviderRefreshResponse::default()))
+    }
+
+    async fn create_secret(
+        &self,
+        req: tonic::Request<CreateSecretRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let req = req.into_inner();
+        if req.name == "echo" {
+            return Err(Status::invalid_argument(format!("bad value {}", req.value)));
+        }
+        let res = SecretResponse { secret: Some(secret(&req.name)) };
+        self.secret_creates.lock().unwrap().push(req);
+        Ok(Response::new(res))
+    }
+
+    async fn update_secret(
+        &self,
+        req: tonic::Request<UpdateSecretRequest>,
+    ) -> Result<Response<SecretResponse>, Status> {
+        let req = req.into_inner();
+        match req.name.as_str() {
+            "echo" => return Err(Status::invalid_argument(format!("bad value {}", req.value.unwrap_or_default()))),
+            "stale" => return Err(Status::failed_precondition("secret resource version is 5, not 4")),
+            _ => {}
+        }
+        let res = SecretResponse { secret: Some(secret(&req.name)) };
+        self.secret_updates.lock().unwrap().push(req);
+        Ok(Response::new(res))
+    }
+
+    async fn delete_secret(
+        &self,
+        req: tonic::Request<DeleteSecretRequest>,
+    ) -> Result<Response<DeleteSecretResponse>, Status> {
+        let req = req.into_inner();
+        match req.name.as_str() {
+            "in-use" => {
+                return Err(Status::failed_precondition(
+                    "secret 'in-use' is referenced by provider refresh configuration: gh/TOKEN",
+                ));
+            }
+            "forbidden" => return Err(Status::permission_denied("not yours")),
+            _ => {}
+        }
+        self.secret_deletes.lock().unwrap().push(req);
+        Ok(Response::new(DeleteSecretResponse::default()))
     }
 
     async fn delete_provider_profile(
@@ -650,10 +710,6 @@ const NEW_AT_A1EFBB38_NOT_ALLOWLISTED: &[&str] = &[
     "WatchServiceRoutes",
     "GetSecret",
     "ListSecrets",
-    // PR 4 allowlists these and removes them here:
-    "CreateSecret",
-    "UpdateSecret",
-    "DeleteSecret",
 ];
 
 #[tokio::test]
@@ -735,6 +791,22 @@ async fn malformed_bodies_of_sanitized_methods_get_a_fixed_message() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid request body"}));
+
+    // The secret writes (PR 4): a wrong type, an unknown field, not JSON at all.
+    for raw in
+        [r#"{"name":"db","value":12345678}"#, r#"{"name":"db","valu":"x"}"#, "not json not-a-real-secret-value-7f3a"]
+    {
+        let req = Request::post("/api/gw/fake/call/CreateSecret?workspace=team")
+            .header("host", HOST)
+            .header("origin", format!("http://{HOST}"))
+            .header("x-csrf-token", CSRF)
+            .body(Body::from(raw))
+            .unwrap();
+        let (s, b) = send(&h.app, req).await;
+        assert_eq!((s, b["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid request body")), "{raw}");
+        assert!(!b.to_string().contains("12345678") && !b.to_string().contains("not-a-real"));
+    }
+    assert!(h.fake.secret_creates.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -758,4 +830,157 @@ async fn secret_reads_need_a_named_workspace() {
     assert_eq!(send(&h.app, get("/api/gw/fake/secrets/bad%20name")).await.0, StatusCode::BAD_REQUEST);
     let (s, b) = send(&h.app, get("/api/gw/fake/secrets?workspace=legacy")).await;
     assert_eq!((s, b["code"].as_str()), (StatusCode::NOT_IMPLEMENTED, Some("Unimplemented")));
+}
+
+/// A fake secret value; it must never reach a response or the audit log.
+const VALUE: &str = "not-a-real-secret-value-7f3a";
+
+#[tokio::test]
+async fn secret_writes_reach_the_gateway_and_are_audited_without_values() {
+    let h = harness(false).await;
+    let body = json!({"name": "db", "value": VALUE, "description": "d", "labels": {"k": "v"},
+                      "refresh_use": {"allowed_endpoints": ["https://auth.example.test/token"]}});
+    let (s, b) = send(&h.app, post("/api/gw/fake/call/CreateSecret?workspace=team", body)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!b.to_string().contains(VALUE));
+    let req = h.fake.secret_creates.lock().unwrap().pop().unwrap();
+    assert_eq!(req.value, VALUE);
+    assert_eq!(
+        req.workspace_scope.and_then(|w| w.selection),
+        Some(workspace_selector::Selection::Workspace("team".into()))
+    );
+    let audit = std::fs::read_to_string(h.audit.path()).unwrap();
+    assert!(!audit.contains(VALUE));
+    let entry = &h.audit.tail(1)[0];
+    assert_eq!((entry["method"].as_str(), entry["result"].as_str()), (Some("CreateSecret"), Some("ok")));
+    assert_eq!(entry["target"], json!({"name": "db"}));
+}
+
+#[tokio::test]
+async fn gateway_errors_echoing_values_are_sanitized() {
+    let h = harness(false).await;
+    for (method, body) in [
+        ("CreateSecret", json!({"name": "echo", "value": VALUE})),
+        ("UpdateSecret", json!({"name": "echo", "value": VALUE, "expected_resource_version": "4"})),
+        (
+            "ConfigureProviderRefresh",
+            json!({"provider": "echo", "credential_key": "T", "material": {"client_secret": VALUE}, "secret_material_keys": ["client_secret"]}),
+        ),
+    ] {
+        let (s, b) = send(&h.app, post(&format!("/api/gw/fake/call/{method}?workspace=team"), body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(b, json!({"error": "gateway rejected a field", "code": "InvalidArgument"}), "{method}");
+    }
+    let audit = std::fs::read_to_string(h.audit.path()).unwrap();
+    assert!(!audit.contains(VALUE));
+    assert!(audit.contains("gateway rejected a field"));
+}
+
+#[tokio::test]
+async fn secret_writes_need_a_named_workspace() {
+    let h = harness(false).await;
+    for (m, b) in [
+        ("CreateSecret", json!({"name": "db", "value": VALUE})),
+        ("UpdateSecret", json!({"name": "db", "description": "x"})),
+        ("DeleteSecret", json!({"name": "db"})),
+    ] {
+        let (s, body) = send(&h.app, post(&format!("/api/gw/fake/call/{m}?workspace=*"), b)).await;
+        assert_eq!(
+            (s, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("pick one workspace: secrets are per workspace")),
+            "{m}"
+        );
+    }
+    assert!(
+        h.fake.secret_creates.lock().unwrap().is_empty()
+            && h.fake.secret_updates.lock().unwrap().is_empty()
+            && h.fake.secret_deletes.lock().unwrap().is_empty()
+    );
+    assert!(h.audit.tail(1).is_empty(), "refused before the gateway call");
+}
+
+#[tokio::test]
+async fn update_secret_keeps_field_presence() {
+    let h = harness(false).await;
+    let body = json!({"name": "db", "description": "", "labels": {"labels": {}}, "expected_resource_version": "4"});
+    let (s, _) = send(&h.app, post("/api/gw/fake/call/UpdateSecret?workspace=team", body)).await;
+    assert_eq!(s, StatusCode::OK);
+    let req = h.fake.secret_updates.lock().unwrap().pop().unwrap();
+    assert_eq!(req.value, None);
+    assert_eq!(req.description.as_deref(), Some(""));
+    assert_eq!(req.labels.map(|l| l.labels.len()), Some(0));
+    assert_eq!(req.expected_resource_version, Some(4));
+
+    // Absent fields stay absent.
+    let (s, _) = send(&h.app, post("/api/gw/fake/call/UpdateSecret?workspace=team", json!({"name": "db"}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let req = h.fake.secret_updates.lock().unwrap().pop().unwrap();
+    assert_eq!((req.description, req.labels, req.expected_resource_version), (None, None, None));
+}
+
+#[tokio::test]
+async fn secret_write_categories() {
+    let h = harness(false).await;
+    let call = |m: &str, b: Value| post(&format!("/api/gw/fake/call/{m}?workspace=team"), b);
+    let (s, b) = send(
+        &h.app,
+        call("UpdateSecret", json!({"name": "stale", "description": "x", "expected_resource_version": "4"})),
+    )
+    .await;
+    assert_eq!(
+        (s, b),
+        (StatusCode::BAD_REQUEST, json!({"error": "secret changed since it was read", "code": "FailedPrecondition"}))
+    );
+    let (s, b) = send(&h.app, call("DeleteSecret", json!({"name": "in-use"}))).await;
+    assert_eq!(
+        (s, b),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "secret is referenced by a provider refresh configuration", "code": "FailedPrecondition"})
+        )
+    );
+    let (s, b) = send(&h.app, call("DeleteSecret", json!({"name": "forbidden"}))).await;
+    assert_eq!((s, b), (StatusCode::FORBIDDEN, json!({"error": "permission denied", "code": "PermissionDenied"})));
+    let (s, _) = send(&h.app, call("CreateSecret", json!({"name": "db", "value": "[redacted]"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(h.fake.secret_creates.lock().unwrap().is_empty(), "a masked value never reaches the gateway");
+    for m in ["RevealSecret", "SetSecretRefreshUse"] {
+        assert_eq!(send(&h.app, call(m, json!({"name": "db"}))).await.0, StatusCode::NOT_FOUND, "{m}");
+    }
+}
+
+#[tokio::test]
+async fn secret_writes_are_refused_in_read_only_mode() {
+    let h = harness(true).await;
+    for (m, b) in [
+        ("CreateSecret", json!({"name": "db", "value": VALUE})),
+        ("UpdateSecret", json!({"name": "db", "description": "x"})),
+        ("DeleteSecret", json!({"name": "db"})),
+    ] {
+        assert_eq!(
+            send(&h.app, post(&format!("/api/gw/fake/call/{m}?workspace=team"), b)).await.0,
+            StatusCode::FORBIDDEN,
+            "{m}"
+        );
+    }
+    assert!(
+        h.fake.secret_creates.lock().unwrap().is_empty()
+            && h.fake.secret_updates.lock().unwrap().is_empty()
+            && h.fake.secret_deletes.lock().unwrap().is_empty()
+    );
+    assert_eq!(send(&h.app, get("/api/gw/fake/secrets?workspace=team")).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn refresh_material_from_a_secret_reaches_the_gateway() {
+    let h = harness(false).await;
+    let body = json!({"provider": "gh", "credential_key": "T", "material": {"client_id": "abc"},
+                      "material_secrets": {"client_secret": "oauth-client"},
+                      "secret_material_keys": ["client_id", "client_secret"]});
+    let (s, _) = send(&h.app, post("/api/gw/fake/call/ConfigureProviderRefresh?workspace=team", body)).await;
+    assert_eq!(s, StatusCode::OK);
+    let req = h.fake.refresh_configs.lock().unwrap().pop().unwrap();
+    assert_eq!(req.material, [("client_id".to_owned(), "abc".to_owned())].into());
+    assert_eq!(req.material_secrets, [("client_secret".to_owned(), "oauth-client".to_owned())].into());
+    assert_eq!(req.secret_material_keys, ["client_id", "client_secret"]);
 }

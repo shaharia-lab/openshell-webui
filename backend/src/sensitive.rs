@@ -16,6 +16,9 @@ const SANITIZED: &[&str] = &[
     "ConfigureProviderRefresh",
     // Sandbox lifecycle writes (PR 3):
     // Value-carrying secret writes (PR 4):
+    "CreateSecret",
+    "UpdateSecret",
+    "DeleteSecret",
 ];
 
 /// Not a gateway method: lets unit tests sanitize without depending on which
@@ -43,6 +46,11 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("other", "gateway request failed"),
     ("invalidBody", INVALID_BODY),
     ("readOnly", "the WebUI runs in read-only mode"),
+    // Workspace secrets (PR 4).
+    ("secretStale", "secret changed since it was read"),
+    ("secretInUse", "secret is referenced by a provider refresh configuration"),
+    ("noStorage", "gateway has no credential storage"),
+    ("namedOnly", crate::http::reads::NAMED_WORKSPACE_ONLY),
 ];
 
 /// Whether `method`'s gateway errors are replaced by fixed texts.
@@ -68,11 +76,30 @@ pub fn sanitize(method: &str, err: ApiError) -> ApiError {
 /// Method-specific texts: the extension point for later changes. An arm checks
 /// `err.reason` first and may fall back to matching `err.message` (server side
 /// only: the message is discarded afterwards).
-fn method_text(method: &str, _err: &ApiError) -> Option<&'static str> {
-    #[allow(clippy::match_single_binding)]
+fn method_text(method: &str, err: &ApiError) -> Option<&'static str> {
     match method {
+        "CreateSecret" | "UpdateSecret" | "DeleteSecret" => secret_text(err),
         _ => None,
     }
+}
+
+/// Secret writes. `secret.rs` at a1efbb38 sets no ErrorInfo reason for
+/// in-use or missing storage, so those match the message (server side only).
+fn secret_text(err: &ApiError) -> Option<&'static str> {
+    let precondition = |needle: &str| err.grpc_code == Some("FailedPrecondition") && err.message.contains(needle);
+    let key = if err.reason.as_deref() == Some("RESOURCE_VERSION_CONFLICT")
+        || err.grpc_code == Some("Aborted")
+        || precondition("resource version")
+    {
+        "secretStale"
+    } else if precondition("referenced by provider refresh") {
+        "secretInUse"
+    } else if precondition("credential storage") {
+        "noStorage"
+    } else {
+        return None;
+    };
+    Some(text(key))
 }
 
 /// The generic text: by reason first, then by gRPC code.
@@ -181,6 +208,67 @@ mod tests {
             ApiError::bad_request(INVALID_BODY)
         );
         assert_eq!(body_error("DeleteSandbox", "x").message, "invalid DeleteSandbox request: x");
+    }
+
+    #[test]
+    fn secret_writes_use_secret_texts() {
+        for m in ["CreateSecret", "UpdateSecret", "DeleteSecret", "ConfigureProviderRefresh"] {
+            assert!(sanitizes_errors(m), "{m}");
+        }
+        let stale = || ApiError::from(Status::failed_precondition("secret resource version is 5, not 4"));
+        let cases = [
+            ("UpdateSecret", stale(), text("secretStale")),
+            (
+                "UpdateSecret",
+                ApiError::from(status_with_reason(
+                    Code::FailedPrecondition,
+                    "x",
+                    "RESOURCE_VERSION_CONFLICT",
+                    "openshell.nvidia.com",
+                )),
+                text("secretStale"),
+            ),
+            ("CreateSecret", ApiError::from(Status::aborted(format!("conflict {SECRET}"))), text("secretStale")),
+            (
+                "DeleteSecret",
+                ApiError::from(Status::failed_precondition(format!(
+                    "secret 'db' is referenced by provider refresh configuration: gh/TOKEN {SECRET}"
+                ))),
+                text("secretInUse"),
+            ),
+            (
+                "CreateSecret",
+                ApiError::from(Status::failed_precondition(format!(
+                    "workspace secrets require configured credential storage {SECRET}"
+                ))),
+                text("noStorage"),
+            ),
+            (
+                "CreateSecret",
+                ApiError::from(Status::invalid_argument(format!("bad value {SECRET}"))),
+                "gateway rejected a field",
+            ),
+            (
+                "UpdateSecret",
+                ApiError::internal(format!("connect error to 10.0.0.1 {SECRET}")),
+                "gateway request failed",
+            ),
+            ("ConfigureProviderRefresh", stale(), text("precondition")),
+            (
+                "DeleteSecret",
+                ApiError::from(Status::failed_precondition(format!("other {SECRET}"))),
+                text("precondition"),
+            ),
+        ];
+        for (m, err, want) in cases {
+            let out = sanitize(m, err.clone());
+            assert_eq!(out.message, want, "{m} {err:?}");
+            assert_eq!((out.status, out.grpc_code, &out.reason), (err.status, err.grpc_code, &err.reason));
+            assert!(!out.message.contains(SECRET));
+        }
+        // Secret texts apply only to the secret methods (DeleteSandbox is not sanitized at all).
+        assert_eq!(sanitize(TEST_METHOD, stale()).message, text("precondition"));
+        assert_eq!(text("namedOnly"), crate::http::reads::NAMED_WORKSPACE_ONLY);
     }
 
     #[test]

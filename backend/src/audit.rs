@@ -214,6 +214,22 @@ mod tests {
     }
 
     #[test]
+    fn secret_writes_record_the_name_only() {
+        let r = req(
+            "CreateSecret",
+            json!({"name": "db", "value": "not-a-real-secret", "description": "d", "labels": {"k": "v"},
+                   "refresh_use": {"allowed_endpoints": ["https://auth.example.test/token"]}}),
+        );
+        assert_eq!(target(&r), BTreeMap::from([("name".into(), "db".into())]));
+        let r = req(
+            "UpdateSecret",
+            json!({"name": "db", "value": "not-a-real-secret", "description": "d", "labels": {"labels": {"k": "v"}},
+                   "expected_resource_version": "4"}),
+        );
+        assert_eq!(target(&r), BTreeMap::from([("name".into(), "db".into())]));
+    }
+
+    #[test]
     fn records_and_tails_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let log = AuditLog::new(tmp.path().join("a/audit.jsonl"));
