@@ -109,8 +109,16 @@ mod tests {
             "ExchangeProviderSubjectToken",
             "GetSandboxProviderEnvironment",
             "GetProviderCredentials",
+            "RevealSecret",
+            "GetSandboxProviderAccessToken",
+            "InlineProviderRefreshSecrets",
         ] {
             assert_eq!(lookup(name), None, "{name}");
+        }
+        // Gateway methods that reveal or copy secret material; they must exist
+        // so a typo cannot make the check above vacuous.
+        for name in ["RevealSecret", "GetSandboxProviderAccessToken", "InlineProviderRefreshSecrets"] {
+            assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
         }
         assert_eq!(lookup("DeleteSandbox"), Some(Write));
         for name in PLATFORM_SCOPED {

@@ -88,10 +88,16 @@ The browser can reach only the methods in `ALLOWED` in `backend/src/rpcs.rs`. Th
 | `ConnectSupervisor`, `RelayStream`, `Report*`, `PushSandboxLogs`, `SubmitPolicyAnalysis`, `ReportMainProcessExit`, `FinalizeMainProcessExit` | Supervisor-side RPCs that sandboxes call, not operators. |
 | `PeerRelay`, `Peer*` | Gateway-to-gateway RPCs. |
 | `CreateSshSession`, `RevokeSshSession`, `ForwardTcp`, `BeginRootfsTarStaging` | Session and transport plumbing for the CLI. The WebUI has its own terminal and file browser. |
+| `RevealSecret` | Returns a workspace secret's plaintext. |
+| `GetSandboxProviderAccessToken` | Returns a provider access token. |
+| `InlineProviderRefreshSecrets` | Copies secret material into a provider's refresh config. |
+| `SetSecretRefreshUse` | Changes where secret material may be sent. Out of scope for the WebUI for now. |
 
 The generic endpoint also accepts only unary methods; the test `every_allowlisted_method_exists_and_is_unary` enforces it. Streaming features (watch, terminal) get their own route with their own guards.
 
-`sensitive_methods_are_not_allowlisted` in `rpcs.rs` asserts a subset of the first two rows. Extend it when you notice a new sensitive method upstream.
+`sensitive_methods_are_not_allowlisted` in `rpcs.rs` asserts a subset of these rows. Extend it when you notice a new sensitive method upstream.
+
+`the_generic_endpoint_refuses_every_method_off_the_allowlist` in `backend/tests/api.rs` sends every non-allowlisted method of every service in `proto::SERVICES` to the call endpoint and expects a 404 with nothing audited. Its `NEW_AT_A1EFBB38_NOT_ALLOWLISTED` list names the methods new at `a1efbb38` that stay blocked; a change that allowlists one removes it from that list in the same commit.
 
 ## After an upstream release
 

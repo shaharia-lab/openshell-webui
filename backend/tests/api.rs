@@ -18,6 +18,7 @@ use openshell_webui::{
     gateway::{Gateways, Registry},
     http::router,
     local::gateway_log::LogSource,
+    proto::{POOL, SERVICES},
     proto::{
         api::{
             open_shell_server::{OpenShell, OpenShellServer},
@@ -27,7 +28,7 @@ use openshell_webui::{
         },
         openshell::datamodel::v1::{ObjectMeta, Provider, workspace_selector},
     },
-    reflect,
+    reflect, rpcs,
     state::{self, AppState, Inner},
 };
 use serde_json::{Value, json};
@@ -557,4 +558,48 @@ async fn server_streaming_methods_of_other_services_stream() {
         revisions.push(reflect::to_json(&ev)["snapshot"]["revision"].clone());
     }
     assert_eq!(revisions, [json!("r1"), json!("r2")]);
+}
+
+/// RPCs added between d22394370 and a1efbb38 that PR 1 does not allowlist
+/// (from `git diff d22394370 a1efbb38 -- proto/openshell.proto`).
+/// One name per line, grouped by the branch that may remove it, so PRs 3 and 4 merge cleanly.
+const NEW_AT_A1EFBB38_NOT_ALLOWLISTED: &[&str] = &[
+    // PR 3 allowlists these and removes them here:
+    "UpdateSandbox",
+    "SuspendSandbox",
+    "ResumeSandbox",
+    // Never allowlisted (operator-only or secret-revealing):
+    "RevealSecret",
+    "GetSandboxProviderAccessToken",
+    "InlineProviderRefreshSecrets",
+    "SetSecretRefreshUse",
+    // Read through dedicated GET routes only (PR 5 service routes, PR 4 secret reads):
+    "GetServiceRouteSnapshot",
+    "WatchServiceRoutes",
+    "GetSecret",
+    "ListSecrets",
+    // PR 4 allowlists these and removes them here:
+    "CreateSecret",
+    "UpdateSecret",
+    "DeleteSecret",
+];
+
+#[tokio::test]
+async fn the_generic_endpoint_refuses_every_method_off_the_allowlist() {
+    let h = harness(false).await;
+    // Derived: every method of every resolvable service that is not allowlisted.
+    let blocked: Vec<String> = SERVICES
+        .iter()
+        .flat_map(|s| POOL.get_service_by_name(s).unwrap().methods().map(|m| m.name().to_owned()).collect::<Vec<_>>())
+        .filter(|n| rpcs::lookup(n).is_none())
+        .collect();
+    for n in NEW_AT_A1EFBB38_NOT_ALLOWLISTED {
+        assert!(blocked.iter().any(|b| b == n), "{n} must exist and be off the allowlist");
+    }
+    for n in &blocked {
+        let (status, body) = send(&h.app, post(&format!("/api/gw/fake/call/{n}"), json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{n}");
+        assert!(body["error"].as_str().unwrap().contains("method not available in the WebUI"), "{n}");
+    }
+    assert!(h.audit.tail(1).is_empty(), "refused before the gateway call, so nothing is audited");
 }
