@@ -7,6 +7,7 @@
 //! an audit record or an error text. Errors are fixed texts.
 
 mod discovery;
+mod flows;
 mod pkce;
 mod token;
 
@@ -17,6 +18,11 @@ use serde::Deserialize;
 
 use crate::error::ApiError;
 pub use discovery::discover;
+pub use flows::{
+    CANCELLED_TEXT, COMPLETION_FAILED_TEXT, COMPLETION_TIMEOUT_TEXT, CallbackOutcome, EXPIRED_TEXT, FlowSpec,
+    FlowState, FlowStatus, FlowTimeouts, Flows, IDP_REJECTED, KEY_BUSY_TEXT, LIMIT_TEXT, MAX_ACTIVE, NO_CODE,
+    NO_REDIRECT_TEXT, REGISTERED_IDP_ERRORS, SWEEP_EVERY, StartedFlow,
+};
 
 /// The endpoints the issuer publishes.
 #[derive(Debug, Clone)]

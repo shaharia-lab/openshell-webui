@@ -4,14 +4,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
 /// A verifier and its challenge. No `Debug`: the verifier is a secret.
-#[allow(dead_code)] // used by the flow store (next change)
 pub(crate) struct Pkce {
     pub verifier: String,
     pub challenge: String,
 }
 
 /// A fresh verifier (32 random bytes, unpadded base64url) and its challenge.
-#[allow(dead_code)]
 pub(crate) fn pkce() -> Pkce {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
