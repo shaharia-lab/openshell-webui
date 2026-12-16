@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { envRowsSchema, nameSchema, rowsToMap } from '../validation'
+import { credentialRowsSchema, envRowsSchema, nameSchema, rowsToMap } from '../validation'
 
 describe('validation', () => {
   it('checks names', () => {
@@ -51,5 +51,37 @@ describe('rowsToMap', () => {
         { key: 'A', value: 'z' },
       ]),
     ).toEqual({ A: 'z' })
+  })
+})
+
+describe('credentialRowsSchema', () => {
+  const subjects = new Set(['user-token'])
+  it('accepts a declared subject key', () => {
+    expect(
+      credentialRowsSchema(subjects).safeParse([{ key: 'user-token', value: 'v' }]).success,
+    ).toBe(true)
+  })
+  it('accepts a declared subject key with surrounding spaces', () => {
+    expect(
+      credentialRowsSchema(subjects).safeParse([{ key: ' user-token ', value: '' }]).success,
+    ).toBe(true)
+  })
+  it('refuses a key that is neither an env var nor a declared subject', () => {
+    const r = credentialRowsSchema(subjects).safeParse([{ key: 'other-token', value: 'v' }])
+    expect(r.success).toBe(false)
+    expect(r.error!.issues).toEqual([
+      expect.objectContaining({
+        path: [0, 'key'],
+        message: expect.stringMatching(
+          /^other-token is not an environment variable name or a subject credential of the profile \(user-token\)/,
+        ),
+      }),
+    ])
+  })
+  it('falls back to env-var names without subjects', () => {
+    const r = credentialRowsSchema(new Set()).safeParse([{ key: 'user-token', value: 'v' }])
+    expect(r.success).toBe(false)
+    expect(r.error!.issues[0].message).toMatch(/must start with a letter/)
+    expect(credentialRowsSchema(new Set())).toBe(envRowsSchema)
   })
 })

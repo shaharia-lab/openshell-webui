@@ -46,15 +46,18 @@ export interface KeyValue {
   value: string
 }
 
-/** Validates key/value rows: keys follow `keyRe`, are unique, and values need a key. */
-export function keyValueRowsSchema(keyRe: RegExp, rule: string) {
+/**
+ * Validates key/value rows: keys follow `keyRe` (or are in `allow`), are
+ * unique, and values need a key.
+ */
+export function keyValueRowsSchema(keyRe: RegExp, rule: string, allow?: ReadonlySet<string>) {
   return z.array(z.object({ key: z.string(), value: z.string() })).superRefine((rows, ctx) => {
     const seen = new Set<string>()
     rows.forEach((r, i) => {
       const k = r.key.trim()
       let msg = ''
       if (!k && r.value) msg = 'Enter a key for this value.'
-      else if (k && !keyRe.test(k)) msg = `${k} ${rule}.`
+      else if (k && !keyRe.test(k) && !allow?.has(k)) msg = `${k} ${rule}.`
       else if (k && seen.has(k)) msg = `${k} is used twice.`
       if (k) seen.add(k)
       if (msg) ctx.addIssue({ code: 'custom', message: msg, path: [i, 'key'] })
@@ -66,6 +69,19 @@ export const envRowsSchema = keyValueRowsSchema(
   ENV_KEY_RE,
   "must start with a letter or '_' and use only letters, digits and '_'",
 )
+/**
+ * Provider credential rows: environment variable names, or one of the
+ * broker-only subject credentials the provider's profile declares.
+ */
+export function credentialRowsSchema(subjects: ReadonlySet<string>) {
+  if (subjects.size === 0) return envRowsSchema
+  return keyValueRowsSchema(
+    ENV_KEY_RE,
+    `is not an environment variable name or a subject credential of the profile (${[...subjects].sort().join(', ')})`,
+    subjects,
+  )
+}
+
 export const configRowsSchema = keyValueRowsSchema(
   CONFIG_KEY_RE,
   "may use only letters, digits, '.', '_' and '-'",
