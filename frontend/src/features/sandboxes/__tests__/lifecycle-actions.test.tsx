@@ -151,6 +151,7 @@ describe('SandboxLifecycleButtons', () => {
     setup(lifecycleSandbox('SANDBOX_PHASE_STOPPED', { pending: true }))
     expect(await screen.findByText(/still pending/)).toBeInTheDocument()
     await waitFor(() => expect(button('Start')).toBeDisabled())
+    expect(button('Edit')).toBeDisabled()
   })
 
   it('lifecycle buttons are disabled while an action is in flight', async () => {
@@ -207,6 +208,26 @@ describe('SandboxLifecycleButtons', () => {
     await user.click(button('Suspend'))
     expect(await screen.findByText(/keep sandbox state/)).toBeInTheDocument()
     await enabled('Suspend')
+  })
+
+  it('offers Edit only on a stopped sandbox without a pending operation', async () => {
+    const { unmount } = setup(lifecycleSandbox('SANDBOX_PHASE_STOPPED'))
+    await enabled('Edit')
+    unmount()
+    const ready = setup(lifecycleSandbox('SANDBOX_PHASE_READY'))
+    await enabled('Suspend')
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    ready.unmount()
+    setup(lifecycleSandbox('SANDBOX_PHASE_STOPPED', { pending: true }))
+    expect(await screen.findByText(/still pending/)).toBeInTheDocument()
+    await waitFor(() => expect(button('Edit')).toBeDisabled())
+  })
+
+  it('edit is disabled in read-only mode', async () => {
+    setSession({ read_only: true })
+    setup(lifecycleSandbox('SANDBOX_PHASE_STOPPED'))
+    await screen.findByRole('button', { name: 'Edit' })
+    await waitFor(() => expect(button('Edit')).toBeDisabled())
   })
 
   it('lifecycle buttons are disabled in read-only mode', async () => {

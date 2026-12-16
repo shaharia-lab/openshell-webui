@@ -1,6 +1,7 @@
-import { ClockIcon, PauseIcon, PlayIcon, SquareIcon } from 'lucide-react'
+import { ClockIcon, PauseIcon, PencilIcon, PlayIcon, SquareIcon } from 'lucide-react'
 import { useState } from 'react'
 
+import { EditSandboxDialog } from './edit/edit-sandbox-dialog'
 import { ResumeSandboxDialog } from './resume-dialog'
 import {
   BUSY_REASON,
@@ -11,6 +12,7 @@ import {
 import { WriteButton } from '@/components/common/write-button'
 import type { Sandbox } from '@/gen/openshell'
 import {
+  canEdit,
   canStop,
   hasPendingOperation,
   PENDING_OPERATION_REASON,
@@ -25,6 +27,8 @@ export function SandboxLifecycleButtons({ gw, sandbox }: { gw: string; sandbox: 
   const [resuming, setResuming] = useState(false)
   const suspendUnsupported = useUnsupported(gw, 'suspend')
   const resumeUnsupported = useUnsupported(gw, 'resume')
+  const updateUnsupported = useUnsupported(gw, 'update')
+  const [editing, setEditing] = useState(false)
   const ref = { ...refOf(sandbox), id: sandbox.metadata?.id }
   const phase = sandboxPhase(sandbox)
   const pending = hasPendingOperation(sandbox)
@@ -91,7 +95,23 @@ export function SandboxLifecycleButtons({ gw, sandbox }: { gw: string; sandbox: 
           />
         </>
       ) : STARTABLE_PHASES.includes(phase) ? (
-        startButton
+        <>
+          {startButton}
+          <WriteButton
+            variant="outline"
+            disabledReason={
+              (updateUnsupported ? UNSUPPORTED_REASON.update : undefined) ??
+              blocked ??
+              (canEdit(sandbox) ? undefined : 'The sandbox must be stopped to edit it.')
+            }
+            onClick={() => setEditing(true)}
+          >
+            <PencilIcon /> Edit
+          </WriteButton>
+          {editing && (
+            <EditSandboxDialog gw={gw} sandbox={sandbox} open onOpenChange={setEditing} />
+          )}
+        </>
       ) : (
         stopButton
       )}

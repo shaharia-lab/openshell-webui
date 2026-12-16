@@ -1,6 +1,7 @@
 import {
   EllipsisIcon,
   PauseIcon,
+  PencilIcon,
   PlayIcon,
   ScrollTextIcon,
   SquareIcon,
@@ -10,6 +11,7 @@ import {
 import { useState } from 'react'
 import { useNavigate } from 'react-router'
 
+import { EditSandboxDialog } from './edit/edit-sandbox-dialog'
 import { ResumeSandboxDialog } from './resume-dialog'
 import { STARTABLE_PHASES, SUSPEND_DESCRIPTION, useSandboxActions } from './use-sandbox-actions'
 import { Button } from '@/components/ui/button'
@@ -23,6 +25,7 @@ import {
 import type { Sandbox } from '@/gen/openshell'
 import { useCanWrite } from '@/hooks/use-scope'
 import {
+  canEdit,
   canStop,
   hasPendingOperation,
   isReady,
@@ -30,7 +33,7 @@ import {
   sandboxHref,
   sandboxPhase,
 } from '@/lib/sandbox'
-import { useUnsupported } from '@/lib/unsupported'
+import { UNSUPPORTED_REASON, useUnsupported } from '@/lib/unsupported'
 
 export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandbox }) {
   const navigate = useNavigate()
@@ -40,6 +43,8 @@ export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandb
   const [resuming, setResuming] = useState(false)
   const suspendUnsupported = useUnsupported(gw, 'suspend')
   const resumeUnsupported = useUnsupported(gw, 'resume')
+  const updateUnsupported = useUnsupported(gw, 'update')
+  const [editing, setEditing] = useState(false)
   const phase = sandboxPhase(sandbox)
   // Mirrors SandboxLifecycleButtons: nothing while pending or while an action runs.
   const blocked = !canWrite || hasPendingOperation(sandbox) || actions.busy(ref)
@@ -96,7 +101,16 @@ export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandb
               {startItem}
             </>
           ) : STARTABLE_PHASES.includes(phase) ? (
-            startItem
+            <>
+              {startItem}
+              <DropdownMenuItem
+                disabled={blocked || updateUnsupported || !canEdit(sandbox)}
+                title={updateUnsupported ? UNSUPPORTED_REASON.update : undefined}
+                onClick={() => setEditing(true)}
+              >
+                <PencilIcon /> Edit
+              </DropdownMenuItem>
+            </>
           ) : (
             stopItem
           )}
@@ -110,6 +124,7 @@ export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandb
         </DropdownMenuContent>
       </DropdownMenu>
       <ResumeSandboxDialog gw={gw} sandboxRef={ref} open={resuming} onOpenChange={setResuming} />
+      {editing && <EditSandboxDialog gw={gw} sandbox={sandbox} open onOpenChange={setEditing} />}
     </>
   )
 }
