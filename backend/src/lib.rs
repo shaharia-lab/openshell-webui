@@ -12,6 +12,7 @@ pub mod convert;
 pub mod error;
 pub mod exec;
 pub mod files;
+pub mod forward;
 pub mod gateway;
 pub mod http;
 pub mod local;

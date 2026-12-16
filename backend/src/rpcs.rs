@@ -127,4 +127,12 @@ mod tests {
         assert!(!platform_scoped("CreateSandbox"));
         assert_eq!(lookup("GetDraftPolicy"), Some(Read));
     }
+
+    #[test]
+    fn session_and_forward_methods_are_not_allowlisted() {
+        for name in ["ForwardTcp", "CreateSshSession", "RevokeSshSession", "Health"] {
+            assert!(reflect::method(name).is_ok(), "{name} must exist so this check is not vacuous");
+            assert_eq!(lookup(name), None, "{name} must never be in rpcs.rs");
+        }
+    }
 }

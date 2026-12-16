@@ -40,6 +40,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "process", "signal", "sync", "time", "io-util"] }
 tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { version = "0.14", features = ["transport", "tls-ring", "tls-native-roots"] }
 tonic-prost = "0.14"
 tower = "0.5"
