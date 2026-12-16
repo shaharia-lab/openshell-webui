@@ -34,6 +34,7 @@ use crate::{
     about::Updates,
     audit::AuditLog,
     config::Config,
+    forward::Forwards,
     gateway::{Gateways, Registry},
     local::{docker::Docker, gateway_log::LogSource},
     state::{AppState, Inner},
@@ -61,6 +62,7 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         allowed_hosts: state::allowed_hosts(addr, &config.allowed_host),
         write_timeout: WRITE_TIMEOUT.max(config.timeout()),
         updates: Updates::new((!config.no_update_check).then(|| about::LATEST_RELEASE_URL.to_owned())),
+        forwards: Forwards::new(forward::HEALTH_INTERVAL),
     });
     Ok((listener, state))
 }

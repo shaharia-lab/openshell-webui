@@ -5,6 +5,7 @@ use std::{collections::HashSet, net::SocketAddr, ops::Deref, sync::Arc, time::Du
 use crate::{
     about::Updates,
     audit::AuditLog,
+    forward::Forwards,
     gateway::Gateways,
     local::{docker::Docker, gateway_log::LogSource},
 };
@@ -23,6 +24,8 @@ pub struct Inner {
     pub write_timeout: Duration,
     /// The latest-release lookup behind the sidebar's update notice.
     pub updates: Updates,
+    /// Port forwards to sandboxes.
+    pub forwards: Forwards,
 }
 
 #[derive(Clone)]

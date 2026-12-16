@@ -2,12 +2,11 @@
 //! connections reach a loopback TCP port inside a sandbox over `ForwardTcp`,
 //! as the CLI's `openshell forward service` does.
 
-// Used by the registry (next change); the allow goes with it.
-#[allow(dead_code)]
 mod conn;
 mod registry;
 
-pub use conn::ForwardError;
+pub use conn::{ConnCtx, ForwardError};
+pub use registry::Forwards;
 
 use std::time::Duration;
 

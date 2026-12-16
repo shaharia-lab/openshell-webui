@@ -1,9 +1,13 @@
 //! End-to-end tests of the HTTP API against an in-process fake gateway.
 
 use std::{
+    collections::HashSet,
     net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -16,6 +20,7 @@ use openshell_webui::{
     about::Updates,
     audit::AuditLog,
     error::{status_with_error_info, status_with_reason},
+    forward::{Forwards, StartForward, Target, texts},
     gateway::{Gateways, Registry},
     http::router,
     local::gateway_log::LogSource,
@@ -31,6 +36,7 @@ use openshell_webui::{
     },
     reflect, rpcs,
     state::{self, AppState, Inner},
+    workspace::Workspace,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -53,6 +59,25 @@ struct FakeGateway {
     /// every stdin chunk received.
     files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     stdin_chunks: Arc<Mutex<Vec<usize>>>,
+    /// Port forwarding (PR 7; PR 13 extends these): every `ForwardTcp` init
+    /// frame, the echo streams still open, `CreateSshSession` calls, sandboxes
+    /// deleted by a test, and `GetSandbox` calls.
+    forward_inits: Arc<Mutex<Vec<TcpForwardInit>>>,
+    forward_streams: Arc<AtomicUsize>,
+    ssh_sessions: Arc<AtomicUsize>,
+    deleted: Arc<Mutex<HashSet<String>>>,
+    get_sandbox_calls: Arc<AtomicUsize>,
+}
+
+type FrameStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<TcpForwardFrame, Status>> + Send>>;
+
+/// Decrements an open-stream counter when the echo task ends.
+struct StreamGuard(Arc<AtomicUsize>);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 type EventStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<ExecSandboxEvent, Status>> + Send>>;
@@ -91,6 +116,73 @@ impl OpenShell for FakeGateway {
             other => return Err(Status::invalid_argument(format!("bad token {other}"))),
         };
         Ok(Response::new(page))
+    }
+
+    /// By name: deleted names and `gone` are not found, `starting` is
+    /// provisioning, every other name is ready.
+    async fn get_sandbox(&self, req: tonic::Request<GetSandboxRequest>) -> Result<Response<SandboxResponse>, Status> {
+        self.get_sandbox_calls.fetch_add(1, Ordering::SeqCst);
+        let name = req.into_inner().name;
+        if name == "gone" || self.deleted.lock().unwrap().contains(&name) {
+            return Err(Status::not_found(format!("sandbox {SENTINEL} not found")));
+        }
+        let phase = if name == "starting" { SandboxPhase::Provisioning } else { SandboxPhase::Ready };
+        let mut sb = sandbox(&name);
+        sb.status = Some(SandboxStatus { phase: phase.into(), ..Default::default() });
+        Ok(Response::new(SandboxResponse { sandbox: Some(sb), ..Default::default() }))
+    }
+
+    /// Only counts calls: the WebUI must never create an SSH session for a tcp forward.
+    async fn create_ssh_session(
+        &self,
+        _: tonic::Request<CreateSshSessionRequest>,
+    ) -> Result<Response<CreateSshSessionResponse>, Status> {
+        self.ssh_sessions.fetch_add(1, Ordering::SeqCst);
+        Err(Status::unimplemented("not in the fake"))
+    }
+
+    /// Records the init frame, then behaves by target port: 9000 old gateway,
+    /// 9001 not found, 9002 failed precondition, 9003 unavailable; any other
+    /// port echoes every data frame until the inbound stream ends.
+    async fn forward_tcp(
+        &self,
+        req: tonic::Request<tonic::Streaming<TcpForwardFrame>>,
+    ) -> Result<Response<FrameStream>, Status> {
+        use futures::StreamExt;
+        let mut input = req.into_inner();
+        let Some(Ok(TcpForwardFrame { payload: Some(tcp_forward_frame::Payload::Init(init)) })) = input.next().await
+        else {
+            return Err(Status::invalid_argument("expected init"));
+        };
+        let port = match &init.target {
+            Some(tcp_forward_init::Target::Tcp(t)) => t.port,
+            _ => 0,
+        };
+        self.forward_inits.lock().unwrap().push(init);
+        match port {
+            9000 => return Err(Status::unauthenticated("authorization_token is required")),
+            9001 => return Err(Status::not_found(format!("sandbox {SENTINEL} not found"))),
+            9002 => return Err(Status::failed_precondition(SENTINEL)),
+            9003 => return Err(Status::unavailable(SENTINEL)),
+            _ => {}
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        self.forward_streams.fetch_add(1, Ordering::SeqCst);
+        let guard = StreamGuard(self.forward_streams.clone());
+        tokio::spawn(async move {
+            let _guard = guard;
+            while let Some(Ok(frame)) = input.next().await {
+                if let Some(tcp_forward_frame::Payload::Data(d)) = frame.payload
+                    && tx
+                        .send(Ok(TcpForwardFrame { payload: Some(tcp_forward_frame::Payload::Data(d)) }))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
     }
 
     async fn get_provider(&self, _: tonic::Request<GetProviderRequest>) -> Result<Response<ProviderResponse>, Status> {
@@ -231,6 +323,7 @@ struct Harness {
     fake: FakeGateway,
     audit: AuditLog,
     dir: TempDir,
+    state: AppState,
 }
 
 async fn harness(read_only: bool) -> Harness {
@@ -261,7 +354,7 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
         .unwrap();
 
     let audit = AuditLog::new(dir.path().join("audit.jsonl"));
-    let app = router(AppState::new(Inner {
+    let state = AppState::new(Inner {
         gateways: Gateways::new(Registry::new(dir.path()), Duration::from_secs(5)),
         audit: audit.clone(),
         docker: None,
@@ -271,8 +364,10 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
         allowed_hosts: state::allowed_hosts(HOST.parse::<SocketAddr>().unwrap(), &[]),
         write_timeout: Duration::from_secs(5),
         updates,
-    }));
-    Harness { app, fake, audit, dir }
+        forwards: Forwards::new(Duration::from_millis(100)),
+    });
+    let app = router(state.clone());
+    Harness { app, fake, audit, dir, state }
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -699,4 +794,198 @@ async fn malformed_bodies_of_sanitized_methods_get_a_fixed_message() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid request body"}));
+}
+
+// ---- Port forwarding ----
+
+fn tcp_req(sandbox: &str, port: u16, local: u16) -> StartForward {
+    StartForward {
+        gw: "fake".into(),
+        workspace: Workspace::Named("default".into()),
+        sandbox: sandbox.into(),
+        target: Target::Tcp { host: "127.0.0.1".into(), port },
+        local_port: local,
+    }
+}
+
+/// Polls `f` every 20 ms for at most 2 s.
+async fn eventually(f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !f() {
+        assert!(Instant::now() < deadline, "condition not met within 2 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn refused(addr: &str) -> bool {
+    tokio::net::TcpStream::connect(addr).await.is_err()
+}
+
+/// Polls until `addr` refuses connections; panics after 2 s.
+async fn eventually_refused(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !refused(addr).await {
+        assert!(Instant::now() < deadline, "{addr} still accepts connections");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Writes `data`, half-closes, and reads everything back concurrently.
+async fn round_trip(addr: &str, data: Vec<u8>) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut r, mut w) = sock.into_split();
+    let writer = tokio::spawn(async move {
+        w.write_all(&data).await.unwrap();
+        w.shutdown().await.unwrap();
+    });
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), r.read_to_end(&mut got)).await.unwrap().unwrap();
+    writer.await.unwrap();
+    got
+}
+
+/// Sends `msg` on an open connection and reads the same number of bytes back.
+async fn echo(sock: &mut tokio::net::TcpStream, msg: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    sock.write_all(msg).await.unwrap();
+    let mut buf = vec![0u8; msg.len()];
+    tokio::time::timeout(Duration::from_secs(2), sock.read_exact(&mut buf)).await.unwrap().unwrap();
+    buf
+}
+
+/// Whether the socket reaches EOF (or an error) within `within`.
+async fn reads_eof(sock: &mut tokio::net::TcpStream, within: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 1024];
+    let deadline = Instant::now() + within;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, sock.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return true,
+            Ok(Ok(_)) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_forward_relays_bytes_both_ways_and_half_closes() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let data: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+    assert_eq!(round_trip(&f.local_addr, data.clone()).await, data);
+    let inits = h.fake.forward_inits.lock().unwrap().clone();
+    assert_eq!(
+        inits,
+        vec![TcpForwardInit {
+            sandbox: "sb".into(),
+            workspace: "default".into(),
+            service_id: "webui-forward:sb:127.0.0.1:8080".into(),
+            target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget { host: "127.0.0.1".into(), port: 8080 })),
+            authorization_token: String::new(),
+        }]
+    );
+    round_trip(&f.local_addr, b"x".to_vec()).await;
+    assert_eq!(h.fake.forward_inits.lock().unwrap().len(), 2, "one init per connection");
+    assert_eq!(h.fake.ssh_sessions.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn forward_info_has_the_contract_shape() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let v = serde_json::to_value(&f).unwrap();
+    let keys: HashSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["id", "gw", "workspace", "sandbox", "target", "local_addr", "created_at", "connections"].into());
+    assert_eq!(v["target"], json!({"kind":"tcp","target_host":"127.0.0.1","target_port":8080}));
+    assert!(f.local_addr.starts_with("127.0.0.1:"), "{}", f.local_addr);
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert_eq!(echo(&mut sock, b"hi").await, b"hi");
+    assert_eq!(h.state.forwards.list()[0].connections, 1);
+}
+
+#[tokio::test]
+async fn local_port_zero_or_absent_binds_a_free_port() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let addr: SocketAddr = f.local_addr.parse().unwrap();
+    assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(addr.port(), 0);
+    assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_busy_local_port_is_409() {
+    let h = harness(false).await;
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let e = h.state.forwards.start(h.state.clone(), tcp_req("sb", 8080, port)).await.unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (StatusCode::CONFLICT, texts::LOCAL_PORT_IN_USE));
+    assert!(h.state.forwards.list().is_empty());
+}
+
+#[tokio::test]
+async fn the_33rd_forward_is_refused() {
+    let h = harness(false).await;
+    // A long health interval keeps the GetSandbox count exact.
+    let fw = Forwards::new(Duration::from_secs(3600));
+    let mut ids = Vec::new();
+    for _ in 0..32 {
+        ids.push(fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap().id);
+    }
+    let e = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (StatusCode::TOO_MANY_REQUESTS, texts::LIMIT));
+    assert_eq!(fw.list().len(), 32);
+    assert_eq!(h.fake.get_sandbox_calls.load(Ordering::SeqCst), 32, "no RPC for the refusal");
+    fw.stop(&ids[0]).unwrap();
+    assert!(fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_sandbox_that_is_missing_not_ready_or_all_workspaces_is_refused() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let e = fw.start(h.state.clone(), tcp_req("gone", 8080, 0)).await.unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (StatusCode::NOT_FOUND, "not found"));
+    let e = fw.start(h.state.clone(), tcp_req("starting", 8080, 0)).await.unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (StatusCode::CONFLICT, texts::NOT_READY));
+    let mut all = tcp_req("sb", 8080, 0);
+    all.workspace = Workspace::All;
+    let e = fw.start(h.state.clone(), all).await.unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (StatusCode::BAD_REQUEST, texts::ONE_WORKSPACE));
+    assert!(fw.list().is_empty());
+}
+
+#[tokio::test]
+async fn a_client_closing_mid_transfer_leaks_nothing() {
+    use tokio::io::AsyncWriteExt;
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    let big = vec![7u8; 1 << 20];
+    let _ = tokio::time::timeout(Duration::from_secs(1), sock.write_all(&big)).await;
+    drop(sock);
+    let fw = &h.state.forwards;
+    let streams = h.fake.forward_streams.clone();
+    eventually(|| fw.list()[0].connections == 0 && streams.load(Ordering::SeqCst) == 0).await;
+    assert_eq!(round_trip(&f.local_addr, b"again".to_vec()).await, b"again");
+    assert_eq!(fw.list()[0].last_error, None);
+}
+
+#[tokio::test]
+async fn stop_closes_the_listener_and_its_connections() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert_eq!(echo(&mut sock, b"a").await, b"a");
+    fw.stop(&f.id).unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually_refused(&f.local_addr).await;
+    assert!(fw.list().is_empty());
+    let streams = h.fake.forward_streams.clone();
+    eventually(|| streams.load(Ordering::SeqCst) == 0).await;
+    let e = fw.stop(&f.id).unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (StatusCode::NOT_FOUND, texts::NO_SUCH_FORWARD));
 }

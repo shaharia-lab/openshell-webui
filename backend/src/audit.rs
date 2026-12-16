@@ -182,7 +182,7 @@ fn scalar(v: &Value) -> String {
     }
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let ts = prost_types::Timestamp { seconds: secs as i64, nanos: 0 };
     ts.to_string()
