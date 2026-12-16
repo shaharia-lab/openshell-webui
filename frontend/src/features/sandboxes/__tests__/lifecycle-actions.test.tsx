@@ -344,6 +344,30 @@ describe('SandboxLifecycleButtons', () => {
     })
   })
 
+  it('the Edit dialog stays open, with its values, when the phase changes', async () => {
+    const stopped = lifecycleSandbox('SANDBOX_PHASE_STOPPED')
+    server.use(
+      http.get('/api/gw/:gw/sandboxes/:name', () => HttpResponse.json({ sandbox: stopped })),
+    )
+    let show: (s: Sandbox) => void = () => {}
+    function Switcher() {
+      const [s, setS] = useState(stopped)
+      show = setS
+      return <SandboxLifecycleButtons gw={GW} sandbox={s} />
+    }
+    renderApp(<Switcher />)
+    const user = userEvent.setup()
+    await enabled('Edit')
+    await user.click(button('Edit'))
+    const image = await screen.findByLabelText('Image')
+    await user.clear(image)
+    await user.type(image, 'img:typed')
+    act(() => show(lifecycleSandbox('SANDBOX_PHASE_STARTING')))
+    expect(screen.getByRole('dialog', { name: 'Edit web' })).toBeInTheDocument()
+    act(() => show(stopped))
+    expect(screen.getByLabelText('Image')).toHaveValue('img:typed')
+  })
+
   describe('an environment key named __proto__ survives a refetch', () => {
     /** Raw JSON, so the key is an own property exactly as the gateway sends it. */
     const raw = (a: string) =>

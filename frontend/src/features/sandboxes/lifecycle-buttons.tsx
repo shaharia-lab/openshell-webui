@@ -93,13 +93,6 @@ export function SandboxLifecycleButtons({ gw, sandbox }: { gw: string; sandbox: 
             <PlayIcon /> Resume
           </WriteButton>
           {startButton}
-          <ResumeSandboxDialog
-            gw={gw}
-            key={target}
-            sandboxRef={ref}
-            open={resuming}
-            onOpenChange={show('resume')}
-          />
         </>
       ) : STARTABLE_PHASES.includes(phase) ? (
         <>
@@ -119,18 +112,26 @@ export function SandboxLifecycleButtons({ gw, sandbox }: { gw: string; sandbox: 
           >
             <PencilIcon /> Edit
           </WriteButton>
-          {editing && (
-            <EditSandboxDialog
-              key={target}
-              gw={gw}
-              sandbox={sandbox}
-              open
-              onOpenChange={show('edit')}
-            />
-          )}
         </>
       ) : (
         stopButton
+      )}
+      {/* Outside the phase branches: a phase change must not unmount an open dialog. */}
+      <ResumeSandboxDialog
+        key={`resume ${target}`}
+        gw={gw}
+        sandboxRef={ref}
+        open={resuming}
+        onOpenChange={show('resume')}
+      />
+      {editing && (
+        <EditSandboxDialog
+          key={`edit ${target}`}
+          gw={gw}
+          sandbox={sandbox}
+          open
+          onOpenChange={show('edit')}
+        />
       )}
     </>
   )
