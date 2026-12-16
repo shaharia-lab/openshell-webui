@@ -88,9 +88,15 @@ export function GatewaySwitcher() {
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
-        {/* Outside the menu content: closing the menu keeps the dialog and its sign-in. */}
+        {/* Outside the menu content: closing the menu keeps the dialog and its sign-in.
+            Keyed by gateway, so another gateway's dialog starts fresh. */}
         {gateway && (
-          <GatewayLoginDialog gateway={gateway} open={loginOpen} onOpenChange={setLoginOpen} />
+          <GatewayLoginDialog
+            key={gateway.name}
+            gateway={gateway}
+            open={loginOpen}
+            onOpenChange={setLoginOpen}
+          />
         )}
       </SidebarMenuItem>
     </SidebarMenu>

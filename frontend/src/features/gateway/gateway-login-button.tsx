@@ -86,15 +86,18 @@ export function GatewayLoginButton({ gateway }: { gateway: Gateway }) {
     return <CliHint action="login" gateway={gateway} registryReadOnly={!ctx.registryWritable} />
   }
   if (mode === 'read-only') {
+    // The wrapper stops clicks a disabled button cannot catch (it has no pointer events).
     return (
-      <WriteButton size="sm" variant="outline" onClick={stop}>
-        Log in
-      </WriteButton>
+      <div className="inline-flex" onClick={stop}>
+        <WriteButton size="sm" variant="outline">
+          Log in
+        </WriteButton>
+      </div>
     )
   }
   const retry = flowRetryable(status)
   return (
-    <div className="space-y-2">
+    <div className="space-y-2" onClick={stop}>
       <WriteButton
         size="sm"
         variant="outline"
@@ -128,25 +131,27 @@ export function GatewayLogoutButton({ gateway }: { gateway: Gateway }) {
     return <CliHint action="logout" gateway={gateway} registryReadOnly={!ctx.registryWritable} />
   }
   return (
-    <WriteButton
-      size="sm"
-      variant="outline"
-      onClick={(e) => {
-        e.stopPropagation()
-        if (mode !== 'browser') return
-        confirm({
-          title: `Log out of ${gateway.name}?`,
-          description:
-            'The WebUI and the CLI both lose access until you log in again. ' +
-            'Open terminals and port forwards keep running until they end.',
-          confirmLabel: 'Log out',
-          destructive: true,
-          onConfirm: () => logout.mutateAsync(gateway.name),
-        })
-      }}
-    >
-      Log out
-    </WriteButton>
+    <div className="inline-flex" onClick={stop}>
+      <WriteButton
+        size="sm"
+        variant="outline"
+        onClick={(e) => {
+          e.stopPropagation()
+          if (mode !== 'browser') return
+          confirm({
+            title: `Log out of ${gateway.name}?`,
+            description:
+              'The WebUI and the CLI both lose access until you log in again. ' +
+              'Open terminals and port forwards keep running until they end.',
+            confirmLabel: 'Log out',
+            destructive: true,
+            onConfirm: () => logout.mutateAsync(gateway.name),
+          })
+        }}
+      >
+        Log out
+      </WriteButton>
+    </div>
   )
 }
 
