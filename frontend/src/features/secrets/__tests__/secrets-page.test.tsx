@@ -508,6 +508,7 @@ describe('Edit, replace and delete', () => {
 
   it('explains why a referenced secret cannot be deleted', async () => {
     listSecrets([refreshSecret])
+    getSecret('3')
     capture('DeleteSecret', () =>
       HttpResponse.json(
         { error: SANITIZED_ERROR.secretInUse, code: 'FailedPrecondition' },
@@ -529,5 +530,71 @@ describe('Edit, replace and delete', () => {
       ),
     ).toBeInTheDocument()
     expect(failure).not.toHaveBeenCalled()
+  })
+
+  describe('delete checks the secret is still the one listed', () => {
+    const listed = { ...refreshSecret, metadata: { ...refreshSecret.metadata, id: 'id-1' } }
+    const fresh = (metadata: object) =>
+      server.use(
+        http.get('/api/gw/:gw/secrets/:name', () =>
+          HttpResponse.json({
+            secret: { ...listed, metadata: { ...listed.metadata, ...metadata } },
+          }),
+        ),
+      )
+    const CHANGED =
+      'This secret was changed or recreated since the list was loaded. Check it and delete again.'
+
+    it('deletes when id and version are unchanged', async () => {
+      listSecrets([listed])
+      fresh({})
+      const bodies = capture('DeleteSecret')
+      renderApp(<SecretsPage />, { route: '/secrets' })
+      const user = userEvent.setup()
+      await user.click(await rowButton('Delete secret db'))
+      const dialog = await screen.findByRole('alertdialog')
+      await user.click(within(dialog).getByRole('button', { name: 'Delete secret' }))
+      await waitFor(() => expect(bodies).toHaveLength(1))
+      expect(bodies[0]).toEqual({ name: 'db' })
+    })
+
+    for (const [what, metadata] of [
+      ['recreated (new id)', { id: 'id-2' }],
+      ['changed (new resource version)', { resource_version: '9' }],
+    ] as const) {
+      it(`refuses when the secret was ${what}`, async () => {
+        listSecrets([listed])
+        fresh(metadata)
+        const bodies = capture('DeleteSecret')
+        renderApp(<SecretsPage />, { route: '/secrets' })
+        const user = userEvent.setup()
+        await user.click(await rowButton('Delete secret db'))
+        const dialog = await screen.findByRole('alertdialog')
+        await user.click(within(dialog).getByRole('button', { name: 'Delete secret' }))
+        expect(await within(dialog).findByText(CHANGED)).toBeInTheDocument()
+        expect(bodies).toHaveLength(0)
+      })
+    }
+
+    it('refuses when the fresh read fails', async () => {
+      listSecrets([listed])
+      server.use(
+        http.get('/api/gw/:gw/secrets/:name', () =>
+          HttpResponse.json({ error: 'x', code: 'NotFound' }, { status: 404 }),
+        ),
+      )
+      const bodies = capture('DeleteSecret')
+      renderApp(<SecretsPage />, { route: '/secrets' })
+      const user = userEvent.setup()
+      await user.click(await rowButton('Delete secret db'))
+      const dialog = await screen.findByRole('alertdialog')
+      await user.click(within(dialog).getByRole('button', { name: 'Delete secret' }))
+      await waitFor(() =>
+        expect(within(dialog).getByRole('button', { name: 'Delete secret' })).toBeEnabled(),
+      )
+      await new Promise((r) => setTimeout(r, 100))
+      expect(bodies).toHaveLength(0)
+      expect(screen.getByRole('alertdialog')).toBeInTheDocument()
+    })
   })
 })

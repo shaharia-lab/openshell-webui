@@ -117,6 +117,13 @@ CLI equivalent: `openshell secret update <name> --value-file <path>`.
 
 Click the trash icon and confirm. The secret and its value are deleted; this cannot be undone.
 
+When you confirm, the WebUI first reads the secret's metadata again (never its value). If it was
+changed or recreated since the list was loaded (a different ID or resource version), nothing is
+deleted and the dialog says "This secret was changed or recreated since the list was loaded.
+Check it and delete again." The gateway's delete takes only a name, with no expected version, so
+this narrows the race but does not close it: a change between that read and the delete still
+deletes the newer secret.
+
 The gateway refuses to delete a secret that a provider refresh configuration still uses. The
 dialog then says "This secret is used by a provider refresh configuration. Remove or replace
 those references before deleting it."

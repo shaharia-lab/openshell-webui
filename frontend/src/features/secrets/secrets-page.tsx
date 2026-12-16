@@ -6,6 +6,7 @@ import { EditSecretDialog } from './edit-secret-dialog'
 import { secretErrorMessage } from './errors'
 import { ReplaceValueDialog } from './replace-value-dialog'
 import { allowedEndpoints, secretLabelChips } from './summary'
+import { api } from '@/api/client'
 import { isPermissionDenied, isUnimplemented } from '@/api/errors'
 import { useRpc } from '@/api/mutations'
 import { useSecrets } from '@/api/queries'
@@ -23,7 +24,7 @@ import { SearchInput } from '@/components/common/search-input'
 import { WriteButton } from '@/components/common/write-button'
 import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
-import type { Secret } from '@/gen/openshell'
+import type { Secret, SecretResponse } from '@/gen/openshell'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import { useScope } from '@/hooks/use-scope'
 
@@ -111,6 +112,7 @@ function SecretsBody({
   setCreating: (open: boolean) => void
 }) {
   const secrets = useSecrets(gw, ws)
+  const refetchList = secrets.refetch
   const confirm = useConfirm()
   const [filter, setFilter] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
@@ -164,6 +166,9 @@ function SecretsBody({
         meta: { className: 'w-28 text-right' },
         cell: ({ row }) => {
           const name = row.original.metadata?.name ?? ''
+          // The identity the user saw: DeleteSecret has no version precondition.
+          const listedId = row.original.metadata?.id ?? ''
+          const listedVersion = row.original.metadata?.resource_version ?? ''
           return (
             <div className="flex justify-end gap-1">
               <WriteButton
@@ -193,6 +198,30 @@ function SecretsBody({
                     confirmLabel: 'Delete secret',
                     destructive: true,
                     onConfirm: async () => {
+                      // Fresh metadata read (never the value) right before deleting:
+                      // refuse if the secret was changed or recreated since listing.
+                      // Narrows the race; a change between this read and the delete
+                      // is still possible.
+                      let current: SecretResponse
+                      try {
+                        current = await api.get<SecretResponse>(
+                          gw,
+                          `secrets/${encodeURIComponent(name)}`,
+                          { workspace: ws },
+                        )
+                      } catch (e) {
+                        throw new Error(secretErrorMessage(e), { cause: e })
+                      }
+                      const meta = current.secret?.metadata
+                      if (
+                        (meta?.id ?? '') !== listedId ||
+                        (meta?.resource_version ?? '') !== listedVersion
+                      ) {
+                        void refetchList()
+                        throw new Error(
+                          'This secret was changed or recreated since the list was loaded. Check it and delete again.',
+                        )
+                      }
                       try {
                         await deleteSecret({ ws, body: { name } })
                       } catch (e) {
@@ -210,7 +239,7 @@ function SecretsBody({
         },
       }),
     ],
-    [confirm, deleteSecret, ws],
+    [confirm, deleteSecret, gw, ws, refetchList],
   )
 
   let body: React.ReactNode
