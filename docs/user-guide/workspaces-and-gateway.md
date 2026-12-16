@@ -121,10 +121,11 @@ they end, and new calls fail until you log in again.
 
 The WebUI shows the CLI command to run, with a copy button, instead of the buttons when:
 
-- the WebUI runs with `--read-only` (the buttons are disabled and say why);
 - the CLI registry is read-only, as in the Docker image;
 - the WebUI does not listen on `127.0.0.1`, so the identity provider cannot redirect back to it
   (login only).
+
+With `--read-only` the buttons stay visible but are disabled, and their tooltip says why.
 
 Cloudflare edge gateways always need the CLI: `openshell gateway login <name>`.
 
