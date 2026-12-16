@@ -1,10 +1,14 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
+import { useState } from 'react'
+import { useParams } from 'react-router'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { SandboxLifecycleButtons } from '../lifecycle-buttons'
+import { SandboxActionsMenu } from '../sandbox-actions-menu'
+import { useSandbox } from '@/api/queries'
 import type { Sandbox } from '@/gen/openshell'
 import { renderApp } from '@/test/render'
 import { GW, server, setSession } from '@/test/server'
@@ -280,5 +284,60 @@ describe('SandboxLifecycleButtons', () => {
     // Read-only takes effect once the session loads.
     await waitFor(() => expect(button('Suspend')).toBeDisabled())
     expect(button('Stop')).toBeDisabled()
+  })
+
+  describe('lifecycle controls never act on a previous sandbox', () => {
+    it('sandbox_query_does_not_show_the_previous_sandbox_while_the_next_loads', async () => {
+      let release: () => void = () => {}
+      const held = new Promise<void>((r) => (release = r))
+      server.use(
+        http.get('/api/gw/:gw/sandboxes/:name', async ({ params }) => {
+          if (params.name === 'other') await held
+          return HttpResponse.json({
+            sandbox: lifecycleSandbox('SANDBOX_PHASE_STOPPED', { name: String(params.name) }),
+          })
+        }),
+      )
+      function Probe() {
+        const { name = '' } = useParams()
+        const q = useSandbox(GW, 'default', name)
+        return <p>{q.data?.sandbox?.metadata?.name ?? 'loading'}</p>
+      }
+      const { router } = renderApp(<Probe />, { route: '/s/web', path: '/s/:name' })
+      expect(await screen.findByText('web')).toBeInTheDocument()
+      await act(() => router.navigate('/s/other'))
+      expect(await screen.findByText('loading')).toBeInTheDocument()
+      release()
+      expect(await screen.findByText('other')).toBeInTheDocument()
+    })
+
+    it.each([
+      ['the detail buttons', SandboxLifecycleButtons],
+      ['the row menu', SandboxActionsMenu],
+    ])('lifecycle_dialogs_close_when_the_target_changes (%s)', async (label, Controls) => {
+      const web = lifecycleSandbox('SANDBOX_PHASE_STOPPED')
+      const job = lifecycleSandbox('SANDBOX_PHASE_STOPPED', { id: 'id-2', name: 'job' })
+      server.use(http.get('/api/gw/:gw/sandboxes/:name', () => HttpResponse.json({ sandbox: web })))
+      let show: (s: Sandbox) => void = () => {}
+      function Switcher() {
+        const [s, setS] = useState(web)
+        show = setS
+        return <Controls gw={GW} sandbox={s} />
+      }
+      renderApp(<Switcher />)
+      const user = userEvent.setup()
+      if (label === 'the row menu') {
+        await user.click(await screen.findByRole('button', { name: 'Actions for web' }))
+        const edit = await screen.findByRole('menuitem', { name: /Edit/ })
+        await waitFor(() => expect(edit).not.toHaveAttribute('data-disabled'))
+        await user.click(edit)
+      } else {
+        await enabled('Edit')
+        await user.click(button('Edit'))
+      }
+      expect(await screen.findByRole('dialog', { name: 'Edit web' })).toBeInTheDocument()
+      act(() => show(job))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    })
   })
 })

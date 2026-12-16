@@ -40,11 +40,17 @@ export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandb
   const actions = useSandboxActions(gw)
   const canWrite = useCanWrite()
   const ref = { ...refOf(sandbox), id: sandbox.metadata?.id }
-  const [resuming, setResuming] = useState(false)
+  // Dialogs remember which sandbox they were opened for, so they close (and
+  // never act on another sandbox) when this component is given a new one.
+  const target = `${gw}/${ref.workspace}/${ref.name}/${ref.id ?? ''}`
+  const [open, setOpen] = useState<{ dialog: 'edit' | 'resume'; target: string } | null>(null)
+  const editing = open?.dialog === 'edit' && open.target === target
+  const resuming = open?.dialog === 'resume' && open.target === target
+  const show = (dialog: 'edit' | 'resume') => (on: boolean) =>
+    setOpen(on ? { dialog, target } : null)
   const suspendUnsupported = useUnsupported(gw, 'suspend')
   const resumeUnsupported = useUnsupported(gw, 'resume')
   const updateUnsupported = useUnsupported(gw, 'update')
-  const [editing, setEditing] = useState(false)
   const phase = sandboxPhase(sandbox)
   // Mirrors SandboxLifecycleButtons: nothing while pending or while an action runs.
   const blocked = !canWrite || hasPendingOperation(sandbox) || actions.busy(ref)
@@ -94,7 +100,7 @@ export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandb
             <>
               <DropdownMenuItem
                 disabled={blocked || resumeUnsupported}
-                onClick={() => setResuming(true)}
+                onClick={() => show('resume')(true)}
               >
                 <PlayIcon /> Resume
               </DropdownMenuItem>
@@ -108,7 +114,7 @@ export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandb
                   !canWrite || actions.busy(ref, false) || updateUnsupported || !canEdit(sandbox)
                 }
                 title={updateUnsupported ? UNSUPPORTED_REASON.update : undefined}
-                onClick={() => setEditing(true)}
+                onClick={() => show('edit')(true)}
               >
                 <PencilIcon /> Edit
               </DropdownMenuItem>
@@ -125,8 +131,22 @@ export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandb
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      <ResumeSandboxDialog gw={gw} sandboxRef={ref} open={resuming} onOpenChange={setResuming} />
-      {editing && <EditSandboxDialog gw={gw} sandbox={sandbox} open onOpenChange={setEditing} />}
+      <ResumeSandboxDialog
+        key={target}
+        gw={gw}
+        sandboxRef={ref}
+        open={resuming}
+        onOpenChange={show('resume')}
+      />
+      {editing && (
+        <EditSandboxDialog
+          key={target}
+          gw={gw}
+          sandbox={sandbox}
+          open
+          onOpenChange={show('edit')}
+        />
+      )}
     </>
   )
 }

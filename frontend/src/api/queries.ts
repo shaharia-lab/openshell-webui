@@ -102,6 +102,10 @@ const TRANSITION_POLL_MS = 2_000
 
 const changing = (s?: pb.Sandbox) => isTransitional(sandboxPhase(s))
 
+// The sandbox queries drive lifecycle actions, so they have no placeholder
+// data: a previous gateway's, workspace's or sandbox's data must never stand
+// in for the next one's while it loads (an action would target the wrong one).
+
 export function useSandboxes(gw: string, ws: string) {
   const base = useRefetchInterval()
   return useGwGet<pb.ListSandboxesResponse>(
@@ -109,6 +113,7 @@ export function useSandboxes(gw: string, ws: string) {
     'sandboxes',
     { workspace: ws },
     {
+      placeholderData: undefined,
       refetchInterval: (q) => (q.state.data?.sandboxes?.some(changing) ? TRANSITION_POLL_MS : base),
     },
   )
@@ -120,7 +125,10 @@ export function useSandbox(gw: string, ws: string, name: string) {
     gw,
     sandboxPath(name),
     { workspace: ws },
-    { refetchInterval: (q) => (changing(q.state.data?.sandbox) ? TRANSITION_POLL_MS : base) },
+    {
+      placeholderData: undefined,
+      refetchInterval: (q) => (changing(q.state.data?.sandbox) ? TRANSITION_POLL_MS : base),
+    },
   )
 }
 // No placeholder data: a previous sandbox's YAML policy must never stand in

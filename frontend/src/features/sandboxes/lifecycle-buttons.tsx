@@ -24,12 +24,18 @@ import { UNSUPPORTED_REASON, useUnsupported } from '@/lib/unsupported'
 /** Suspend, Resume, Start and Stop for the sandbox detail header. */
 export function SandboxLifecycleButtons({ gw, sandbox }: { gw: string; sandbox: Sandbox }) {
   const actions = useSandboxActions(gw)
-  const [resuming, setResuming] = useState(false)
   const suspendUnsupported = useUnsupported(gw, 'suspend')
   const resumeUnsupported = useUnsupported(gw, 'resume')
   const updateUnsupported = useUnsupported(gw, 'update')
-  const [editing, setEditing] = useState(false)
   const ref = { ...refOf(sandbox), id: sandbox.metadata?.id }
+  // Dialogs remember which sandbox they were opened for, so they close (and
+  // never act on another sandbox) when this component is given a new one.
+  const target = `${gw}/${ref.workspace}/${ref.name}/${ref.id ?? ''}`
+  const [open, setOpen] = useState<{ dialog: 'edit' | 'resume'; target: string } | null>(null)
+  const editing = open?.dialog === 'edit' && open.target === target
+  const resuming = open?.dialog === 'resume' && open.target === target
+  const show = (dialog: 'edit' | 'resume') => (on: boolean) =>
+    setOpen(on ? { dialog, target } : null)
   const phase = sandboxPhase(sandbox)
   const pending = hasPendingOperation(sandbox)
   const busy = actions.busy(ref)
@@ -82,16 +88,17 @@ export function SandboxLifecycleButtons({ gw, sandbox }: { gw: string; sandbox: 
           <WriteButton
             variant="outline"
             disabledReason={(resumeUnsupported ? UNSUPPORTED_REASON.resume : undefined) ?? blocked}
-            onClick={() => setResuming(true)}
+            onClick={() => show('resume')(true)}
           >
             <PlayIcon /> Resume
           </WriteButton>
           {startButton}
           <ResumeSandboxDialog
             gw={gw}
+            key={target}
             sandboxRef={ref}
             open={resuming}
-            onOpenChange={setResuming}
+            onOpenChange={show('resume')}
           />
         </>
       ) : STARTABLE_PHASES.includes(phase) ? (
@@ -108,12 +115,18 @@ export function SandboxLifecycleButtons({ gw, sandbox }: { gw: string; sandbox: 
                   : undefined) ??
               (canEdit(sandbox) ? undefined : 'The sandbox must be stopped to edit it.')
             }
-            onClick={() => setEditing(true)}
+            onClick={() => show('edit')(true)}
           >
             <PencilIcon /> Edit
           </WriteButton>
           {editing && (
-            <EditSandboxDialog gw={gw} sandbox={sandbox} open onOpenChange={setEditing} />
+            <EditSandboxDialog
+              key={target}
+              gw={gw}
+              sandbox={sandbox}
+              open
+              onOpenChange={show('edit')}
+            />
           )}
         </>
       ) : (
