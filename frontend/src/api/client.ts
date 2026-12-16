@@ -2,6 +2,8 @@ import { ApiError } from './errors'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
 import type {
   About,
+  AddGatewayRequest,
+  AddGatewayResponse,
   AuditLog,
   Container,
   FileListing,
@@ -9,6 +11,7 @@ import type {
   GatewayLog,
   OAuthFlowState,
   Session,
+  SetDefaultGatewayResponse,
 } from './types'
 import type { SandboxPolicy } from '@/gen/sandbox'
 import type { ProviderProfile } from '@/gen/openshell'
@@ -26,6 +29,8 @@ function query(params: Params = {}): string {
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init)
+  // No Content (e.g. a DELETE) has no JSON body.
+  if (res.status === 204) return undefined as T
   let body: unknown
   try {
     body = await res.json()
@@ -83,6 +88,7 @@ async function send<T>(
 }
 
 const post = <T>(url: string, body: unknown) => send<T>('POST', url, body ?? {})
+const del = (url: string) => send<void>('DELETE', url)
 
 // ---------- OAuth flows ----------
 
@@ -135,6 +141,13 @@ export const api = {
   session: () => getSession(),
   oauthFlow,
   gateways: () => request<Gateway[]>('/api/gateways'),
+  /** Registers a gateway in the OpenShell CLI registry. */
+  addGateway: (req: AddGatewayRequest) => post<AddGatewayResponse>('/api/gateways', req),
+  /** Removes a gateway's CLI registration. */
+  removeGateway: (name: string) => del(`/api/gateways/${encodeURIComponent(name)}`),
+  /** Makes a gateway the CLI's active one (`openshell gateway select`). */
+  setDefaultGateway: (name: string) =>
+    post<SetDefaultGatewayResponse>(`/api/gateways/${encodeURIComponent(name)}/default`, {}),
   about: () => request<About>('/api/about'),
 
   /** GET a gateway read endpoint, e.g. get(gw, 'sandboxes', { workspace }). */

@@ -43,6 +43,28 @@ export interface Gateway {
   local: boolean
 }
 
+/** The body of `POST /api/gateways` (`openshell gateway add`). */
+export type AddGatewayRequest = { endpoint: string; name?: string; set_default: boolean } & (
+  | { mode: 'plaintext' }
+  | { mode: 'mtls' }
+  | { mode: 'oidc'; issuer: string; client_id?: string; audience?: string; scopes?: string }
+)
+
+/** The result of an add. An unreachable gateway is still added, with a warning. */
+export interface AddGatewayResponse {
+  gateway: Gateway
+  reachable: boolean
+  warning?: string
+  /** `OPENSHELL_GATEWAY` when it overrides the CLI default just written. */
+  env_override?: string
+}
+
+/** The result of `POST /api/gateways/{name}/default`. */
+export interface SetDefaultGatewayResponse {
+  active: string
+  env_override?: string
+}
+
 /** An OpenShell-managed container on the local Docker engine. */
 export interface Container {
   id: string
