@@ -147,6 +147,11 @@ A forward ends when:
 - the gateway refuses the forward in the sandbox's current state;
 - the WebUI stops. Forwards are not restored when it starts again.
 
+Otherwise it keeps listening. Removing its gateway from the registry (`openshell gateway remove`)
+does not end it: the WebUI can no longer check the sandbox, new connections are closed, and the
+local port stays in use until you stop the forward or the WebUI exits. Stop a gateway's forwards
+before you remove it.
+
 A forward that ends on its own stays in the list with an **Ended** badge, its reason and its
 address as plain text, until you click **Remove**. Other connection errors are shown under the
 forward, which keeps listening.
