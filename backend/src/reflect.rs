@@ -64,6 +64,11 @@ pub fn to_dynamic<M: prost::Message>(msg: &M, full_name: &str) -> DynamicMessage
         .expect("a generated message decodes as its own descriptor")
 }
 
+/// Converts a dynamic message into the generated type of the same message.
+pub fn from_dynamic<M: prost::Message + Default>(msg: &DynamicMessage) -> Result<M, ApiError> {
+    msg.transcode_to::<M>().map_err(|_| ApiError::internal("unexpected gateway response"))
+}
+
 /// A string field's value, or empty when unset or absent.
 pub fn string_field(msg: &DynamicMessage, name: &str) -> String {
     match msg.get_field_by_name(name).as_deref() {

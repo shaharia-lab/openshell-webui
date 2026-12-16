@@ -1,0 +1,322 @@
+//! Provider OAuth authorization: the WebUI's `openshell provider refresh
+//! authorize` (CLI `commands/provider.rs`, `oauth_refresh_target`).
+//!
+//! The backend checks the provider's profile credential like the CLI, runs the
+//! browser sign-in through [`crate::oauth::Flows`], saves the refresh token as
+//! refresh material and rotates the credential once. The refresh token exists
+//! only inside the completion handler: it never reaches a response, a log line
+//! or an audit record.
+
+use crate::{
+    error::ApiError,
+    proto::api::{ProviderCredentialRefreshStrategy, ProviderProfile, ProviderProfileCredential},
+};
+
+/// The credential a browser authorization configures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The key sent to the gateway: the single env alias, the alias given, or
+    /// the credential name for a broker-only subject.
+    pub credential_key: String,
+    pub scopes: Vec<String>,
+    /// The profile's `refresh.token_url`, normalized.
+    pub token_url: url::Url,
+}
+
+/// Mirrors the CLI's `oauth_refresh_target`: finds the credential `key` names
+/// (its name or one of its env vars), requires OAuth2 refresh-token refresh for
+/// a public client, and picks the key to configure.
+pub fn refresh_target(profile: &ProviderProfile, key: &str) -> Result<Target, ApiError> {
+    let resolve = |key: &str| -> Result<&ProviderProfileCredential, ApiError> {
+        let mut matches = profile.credentials.iter().filter(|c| c.name == key || c.env_vars.iter().any(|a| a == key));
+        let credential = matches.next().ok_or_else(|| {
+            ApiError::bad_request(format!("credential '{key}' is missing from profile '{}'", profile.id))
+        })?;
+        if let Some(other) = matches.next() {
+            return Err(ApiError::bad_request(format!(
+                "ambiguous credential '{key}' matches both '{}' and '{}' in profile '{}'",
+                credential.name, other.name, profile.id
+            )));
+        }
+        Ok(credential)
+    };
+    let credential = resolve(key)?;
+    let refresh = credential
+        .refresh
+        .as_ref()
+        .filter(|r| r.strategy == ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32)
+        .ok_or_else(|| {
+            ApiError::bad_request(format!("credential '{key}' must declare oauth2_refresh_token refresh"))
+        })?;
+    if let Some(m) =
+        refresh.material.iter().find(|m| m.required && !matches!(m.name.as_str(), "refresh_token" | "client_id"))
+    {
+        return Err(ApiError::bad_request(format!(
+            "browser authorization for a public client cannot supply required material '{}'",
+            m.name
+        )));
+    }
+    let credential_key = if credential.name == key && !credential.env_vars.iter().any(|a| a == key) {
+        match credential.env_vars.as_slice() {
+            [] => key,
+            [alias] => {
+                // Configure receives the env key, which can itself name another credential.
+                resolve(alias)?;
+                alias
+            }
+            aliases => {
+                return Err(ApiError::bad_request(format!(
+                    "select a credential environment key: {}",
+                    aliases.join(", ")
+                )));
+            }
+        }
+    } else {
+        key
+    };
+    let token_url = token_endpoint(&refresh.token_url, "profile refresh token endpoint")?;
+    Ok(Target { credential_key: credential_key.to_owned(), scopes: refresh.scopes.clone(), token_url })
+}
+
+/// Parses and checks a token endpoint (or issuer) like upstream's
+/// `token_endpoint.rs`: trimmed; `https`, or `http` for a loopback host; no
+/// user information, query or fragment; no literal caret in the path. The
+/// result compares normalized (lowercase scheme and host, no default port).
+pub fn token_endpoint(raw: &str, field: &str) -> Result<url::Url, ApiError> {
+    parse_endpoint(raw.trim()).map_err(|reason| ApiError::bad_request(format!("OIDC {field} {reason}")))
+}
+
+fn parse_endpoint(raw: &str) -> Result<url::Url, &'static str> {
+    let parse = |s: &str| url::Url::parse(s).map_err(|_| "must be an absolute URL");
+    let url = parse(raw)?;
+    if raw.contains('^') && parse(&raw.replace('^', "_"))?.path() != url.path() {
+        return Err(
+            "contains a literal caret (^) in its path. Confirm the intended destination and reconfigure the URL",
+        );
+    }
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return Err("must include a host");
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") => {}
+        _ => return Err("must use https, or http for a loopback host"),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not include user information");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("must not include a query or fragment");
+    }
+    Ok(url)
+}
+
+/// Whether `id` is a valid profile id: `-`-separated non-empty segments of
+/// `[a-z0-9]`.
+fn is_profile_id(id: &str) -> bool {
+    id.split('-').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// The provider's profile, by the rule shared with the frontend
+/// (`oauth-authorize.ts`) and the gateway. `list` is every profile visible in
+/// the provider's own workspace `provider_ws` (`None`: unavailable).
+/// - `profile_workspace` empty: a `platform`, then `""` scoped profile;
+/// - `profile_workspace` = `provider_ws`: `workspace`, then `platform`, then `""`;
+/// - anything else: none.
+pub fn resolve_profile<'a>(
+    list: Option<&'a [ProviderProfile]>,
+    provider_type: &str,
+    profile_workspace: &str,
+    provider_ws: &str,
+) -> Option<&'a ProviderProfile> {
+    let list = list?;
+    let id = provider_type.trim().to_ascii_lowercase();
+    if !is_profile_id(&id) {
+        return None;
+    }
+    let order: &[&str] = match profile_workspace {
+        "" => &["platform", ""],
+        pw if pw == provider_ws => &["workspace", "platform", ""],
+        _ => return None,
+    };
+    let candidates: Vec<&ProviderProfile> = list.iter().filter(|p| p.id.trim().to_ascii_lowercase() == id).collect();
+    order.iter().find_map(|scope| candidates.iter().find(|p| p.scope == *scope).copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::api::{
+        ProviderCredentialRefresh, ProviderCredentialRefreshMaterial, ProviderCredentialRefreshStrategy,
+        ProviderProfile, ProviderProfileCredential,
+    };
+
+    fn material(name: &str, required: bool) -> ProviderCredentialRefreshMaterial {
+        ProviderCredentialRefreshMaterial { name: name.into(), required, ..Default::default() }
+    }
+
+    fn oauth(materials: Vec<ProviderCredentialRefreshMaterial>) -> Option<ProviderCredentialRefresh> {
+        Some(ProviderCredentialRefresh {
+            strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+            token_url: "https://sso.example.test/token".into(),
+            scopes: vec!["openid".into(), "offline_access".into()],
+            material: materials,
+            ..Default::default()
+        })
+    }
+
+    fn cred(name: &str, env_vars: &[&str], refresh: Option<ProviderCredentialRefresh>) -> ProviderProfileCredential {
+        ProviderProfileCredential {
+            name: name.into(),
+            env_vars: env_vars.iter().map(|s| (*s).to_owned()).collect(),
+            refresh,
+            ..Default::default()
+        }
+    }
+
+    fn profile(credentials: Vec<ProviderProfileCredential>) -> ProviderProfile {
+        ProviderProfile { id: "corp-sso".into(), credentials, ..Default::default() }
+    }
+
+    fn key(p: &ProviderProfile, k: &str) -> Result<String, String> {
+        refresh_target(p, k).map(|t| t.credential_key).map_err(|e| e.message)
+    }
+
+    #[test]
+    fn target_resolves_name_to_its_single_env_alias() {
+        let p = profile(vec![cred("access_token", &["SSO_TOKEN"], oauth(vec![]))]);
+        let t = refresh_target(&p, "access_token").unwrap();
+        assert_eq!(t.credential_key, "SSO_TOKEN");
+        assert_eq!(t.scopes, ["openid", "offline_access"]);
+        assert_eq!(t.token_url.as_str(), "https://sso.example.test/token");
+    }
+
+    #[test]
+    fn target_accepts_an_env_alias() {
+        let p = profile(vec![cred("access_token", &["SSO_TOKEN"], oauth(vec![]))]);
+        assert_eq!(key(&p, "SSO_TOKEN"), Ok("SSO_TOKEN".into()));
+    }
+
+    #[test]
+    fn broker_only_credential_sends_its_name() {
+        let p = profile(vec![cred("user-token", &[], oauth(vec![]))]);
+        assert_eq!(key(&p, "user-token"), Ok("user-token".into()));
+    }
+
+    #[test]
+    fn several_aliases_ask_to_pick_one() {
+        let p = profile(vec![cred("multi", &["A_TOKEN", "B_TOKEN"], oauth(vec![]))]);
+        assert_eq!(key(&p, "multi"), Err("select a credential environment key: A_TOKEN, B_TOKEN".into()));
+        assert_eq!(key(&p, "B_TOKEN"), Ok("B_TOKEN".into()));
+    }
+
+    #[test]
+    fn ambiguous_key_is_refused() {
+        let p = profile(vec![cred("shared_a", &["SHARED"], oauth(vec![])), cred("SHARED", &[], oauth(vec![]))]);
+        assert_eq!(
+            key(&p, "SHARED"),
+            Err("ambiguous credential 'SHARED' matches both 'shared_a' and 'SHARED' in profile 'corp-sso'".into())
+        );
+    }
+
+    #[test]
+    fn alias_that_matches_another_credential_is_ambiguous() {
+        let p = profile(vec![cred("x", &["Y"], oauth(vec![])), cred("Y", &[], None)]);
+        assert_eq!(key(&p, "x"), Err("ambiguous credential 'Y' matches both 'x' and 'Y' in profile 'corp-sso'".into()));
+    }
+
+    #[test]
+    fn missing_and_non_oauth_credentials_are_refused() {
+        let client_credentials = Some(ProviderCredentialRefresh {
+            strategy: ProviderCredentialRefreshStrategy::Oauth2ClientCredentials as i32,
+            ..Default::default()
+        });
+        let p = profile(vec![cred("static", &[], None), cred("cc", &[], client_credentials)]);
+        assert_eq!(key(&p, "nope"), Err("credential 'nope' is missing from profile 'corp-sso'".into()));
+        assert_eq!(key(&p, "static"), Err("credential 'static' must declare oauth2_refresh_token refresh".into()));
+        assert_eq!(key(&p, "cc"), Err("credential 'cc' must declare oauth2_refresh_token refresh".into()));
+    }
+
+    #[test]
+    fn public_client_material_only() {
+        let p = profile(vec![
+            cred("conf", &[], oauth(vec![material("client_secret", true)])),
+            cred(
+                "pub",
+                &[],
+                oauth(vec![
+                    material("client_secret", false),
+                    material("refresh_token", true),
+                    material("client_id", true),
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            key(&p, "conf"),
+            Err("browser authorization for a public client cannot supply required material 'client_secret'".into())
+        );
+        assert_eq!(key(&p, "pub"), Ok("pub".into()));
+    }
+
+    #[test]
+    fn token_endpoints_compare_normalized() {
+        let ep = |s: &str| token_endpoint(s, "x").map_err(|e| e.message);
+        assert_eq!(ep(" HTTPS://SSO.Example.TEST:443/token "), ep("https://sso.example.test/token"));
+        assert!(ep("https://sso.example.test/token").is_ok());
+        assert_ne!(ep("https://sso.example.test/a"), ep("https://sso.example.test/b"));
+        assert!(ep("http://127.0.0.1:9/t").is_ok());
+        assert!(ep("http://localhost:9/t").is_ok());
+        assert!(ep("http://[::1]:9/t").is_ok());
+        for bad in [
+            "http://sso.example.test/t",
+            "https://u:p@h/t",
+            "https://h/t?a",
+            "https://h/t#f",
+            "https://h/a^b",
+            "not a url",
+        ] {
+            let e = ep(bad).unwrap_err();
+            assert!(e.starts_with("OIDC x "), "{bad}: {e}");
+        }
+        assert_eq!(ep("not a url").unwrap_err(), "OIDC x must be an absolute URL");
+        assert_eq!(ep("http://sso.example.test/t").unwrap_err(), "OIDC x must use https, or http for a loopback host");
+    }
+
+    #[test]
+    fn profile_resolution_table() {
+        type Row = (
+            &'static str,
+            &'static str,
+            Option<Vec<(&'static str, Option<&'static str>)>>,
+            Option<(&'static str, &'static str)>,
+        );
+        let rows: [Row; 13] = [
+            ("kc", "", Some(vec![("kc", Some("platform"))]), Some(("kc", "platform"))),
+            ("kc", "", Some(vec![("kc", Some("workspace")), ("kc", Some("platform"))]), Some(("kc", "platform"))),
+            ("kc", "", Some(vec![("kc", Some("workspace"))]), None),
+            ("kc", "team", Some(vec![("kc", Some("workspace")), ("kc", Some("platform"))]), Some(("kc", "workspace"))),
+            ("kc", "team", Some(vec![("kc", Some("platform"))]), Some(("kc", "platform"))),
+            ("kc", "", Some(vec![("kc", Some(""))]), Some(("kc", ""))),
+            ("kc", "team", Some(vec![("kc", None)]), Some(("kc", ""))),
+            (" KC ", "", Some(vec![("kc", Some("platform"))]), Some(("kc", "platform"))),
+            ("kc_x", "", Some(vec![("kc", Some("platform"))]), None),
+            ("kc", "other", Some(vec![("kc", Some("workspace")), ("kc", Some("platform"))]), None),
+            ("nope", "", Some(vec![("kc", Some("platform"))]), None),
+            ("kc", "", None, None),
+            ("kc", "team", Some(vec![("kc", Some("static-ish"))]), None),
+        ];
+        for (i, (ty, pw, list, want)) in rows.into_iter().enumerate() {
+            let list: Option<Vec<ProviderProfile>> = list.map(|l| {
+                l.into_iter()
+                    .map(|(id, scope)| ProviderProfile {
+                        id: id.into(),
+                        scope: scope.unwrap_or_default().into(),
+                        ..Default::default()
+                    })
+                    .collect()
+            });
+            let got = resolve_profile(list.as_deref(), ty, pw, "team").map(|p| (p.id.as_str(), p.scope.as_str()));
+            assert_eq!(got, want, "row {}", i + 1);
+        }
+    }
+}

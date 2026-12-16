@@ -17,6 +17,7 @@ pub mod http;
 pub mod local;
 pub mod oauth;
 pub mod proto;
+pub mod provider_oauth;
 pub mod redact;
 pub mod reflect;
 pub mod rpcs;
