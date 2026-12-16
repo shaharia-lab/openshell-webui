@@ -21,7 +21,7 @@ use openshell_webui::{
     error::{status_with_error_info, status_with_reason},
     gateway::{Gateways, Registry, registry_write::RegistryWriter},
     http::router,
-    local::gateway_log::LogSource,
+    local::{docker::Docker, gateway_log::LogSource},
     oauth,
     proto::{POOL, SERVICES},
     proto::{
@@ -343,6 +343,15 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
 }
 
 async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: Option<&str>) -> Harness {
+    harness_with_docker(read_only, updates, oauth_redirect, None).await
+}
+
+async fn harness_with_docker(
+    read_only: bool,
+    updates: Updates,
+    oauth_redirect: Option<&str>,
+    docker: Option<Docker>,
+) -> Harness {
     let fake = FakeGateway::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -369,7 +378,7 @@ async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: O
     let state = AppState::new(Inner {
         gateways: Gateways::new(Registry::new(dir.path()), Duration::from_secs(5)),
         audit: audit.clone(),
-        docker: None,
+        docker,
         gateway_logs: LogSource::Files(dir.path().join("logs")),
         read_only,
         csrf_token: CSRF.into(),
@@ -1129,6 +1138,50 @@ async fn diagnostics_never_returns_token_strings() {
     let (_, body) = send(&h.app, get("/api/diagnostics")).await;
     assert_eq!(row(&body, "oidc-gw")["oidc_token"], json!({"state": "no_access_token"}));
     assert!(h.audit.tail(10).is_empty(), "diagnostics is a read and is not audited");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn diagnostics_never_returns_docker_host_secrets() {
+    const PARTS: [&str; 4] = ["SENTINEL-user", "SENTINEL-pass", "SENTINEL-query", "SENTINEL-fragment"];
+    // A docker CLI that fails and repeats its DOCKER_HOST, as the real one
+    // does. A child `sh` writes it, so no write handle can be inherited by
+    // another test's fork ("Text file busy").
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("docker");
+    let body = "#!/bin/sh\necho \"$DOCKER_HOST\"\necho \"cannot connect to $DOCKER_HOST\" >&2\nexit 1\n";
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh", body])
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let hidden = "(set to a value the WebUI does not show)";
+    for (host, shown) in [
+        (
+            "tcp://SENTINEL-user:SENTINEL-pass@docker.test:2376/?t=SENTINEL-query#SENTINEL-fragment",
+            "tcp://docker.test:2376",
+        ),
+        ("ssh://SENTINEL-user:SENTINEL-pass@docker.test?t=SENTINEL-query#SENTINEL-fragment", "ssh://docker.test"),
+        ("unix:///run/docker.sock?t=SENTINEL-query#SENTINEL-fragment", "unix:///run/docker.sock"),
+        ("https://SENTINEL-user:SENTINEL-pass@docker.test?t=SENTINEL-query#SENTINEL-fragment", hidden),
+        ("SENTINEL-user SENTINEL-pass ?SENTINEL-query#SENTINEL-fragment", hidden),
+    ] {
+        let docker = Docker::with_bin(bin.to_str().unwrap(), Some(host.into()));
+        let h = harness_with_docker(false, Updates::new(None), None, Some(docker)).await;
+        let res = h.app.clone().oneshot(get("/api/diagnostics")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let text = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        for part in PARTS {
+            assert!(!text.contains(part), "{part} in {text}");
+        }
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            body["docker"],
+            json!({"available": false, "docker_host": shown, "error": "docker info failed (exit status 1)"})
+        );
+    }
 }
 
 #[tokio::test]

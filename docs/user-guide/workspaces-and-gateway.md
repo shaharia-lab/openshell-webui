@@ -142,7 +142,7 @@ the command palette (Ctrl+K or ⌘K). It runs when the page opens and when you c
 
 | Section | Shows |
 |---|---|
-| **Docker** | **Docker**: **ok** and the engine version, or the reason Docker cannot be used. **DOCKER_HOST**: the engine the WebUI's `docker` CLI talks to, or **(not set, using default socket)** |
+| **Docker** | **Docker**: **ok** and the engine version, or the reason Docker cannot be used. **DOCKER_HOST**: the engine the WebUI's `docker` CLI talks to, or **(not set, using default socket)**. Only the scheme, host and port, or the socket path, are shown; any other form shows as **(set to a value the WebUI does not show)** |
 | **Gateways** | For each gateway: **Name**, **Auth mode**, **Health** (**ok**, or **error** and why), **Latency** and **OIDC token** |
 
 Each check has its own 5 second limit, so a gateway that hangs shows **timed out** without

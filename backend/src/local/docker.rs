@@ -8,6 +8,9 @@ use super::command::{self, RunFailure};
 
 const MANAGED_FILTER: &str = "label=openshell.ai/managed-by=openshell";
 
+/// Shown for a `DOCKER_HOST` that is not a plain socket or network address.
+const HOST_NOT_SHOWN: &str = "(set to a value the WebUI does not show)";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Container {
     pub id: String,
@@ -79,11 +82,11 @@ impl Docker {
             Ok(h) if !h.is_empty() => None,
             _ => std::fs::read_to_string(config_dir.join("gateway.env")).ok().and_then(|env| docker_host(&env)),
         };
-        Some(Self { bin: "docker".into(), host })
+        Some(Self::with_bin("docker", host))
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_bin(bin: impl Into<String>, host: Option<String>) -> Self {
+    /// Runs `bin` as the docker CLI, with `host` as its `DOCKER_HOST`.
+    pub fn with_bin(bin: impl Into<String>, host: Option<String>) -> Self {
         Self { bin: bin.into(), host }
     }
 
@@ -101,24 +104,15 @@ impl Docker {
         Ok(out.trim().to_owned())
     }
 
-    /// The `DOCKER_HOST` the CLI uses, without any `user[:password]@`.
+    /// The `DOCKER_HOST` the CLI uses, as `plain_address` shows it, or a
+    /// fixed text when it has another form.
     pub fn display_host(&self) -> Option<String> {
         self.display_host_from(std::env::var("DOCKER_HOST").ok())
     }
 
     fn display_host_from(&self, env: Option<String>) -> Option<String> {
-        let host = env.filter(|h| !h.is_empty()).or_else(|| self.host.clone())?;
-        match url::Url::parse(&host) {
-            Ok(mut u) => {
-                if u.has_authority() {
-                    let _ = u.set_username("");
-                    let _ = u.set_password(None);
-                }
-                Some(u.to_string())
-            }
-            Err(_) if host.contains('@') => None,
-            Err(_) => Some(host),
-        }
+        let host = self.host.clone().or_else(|| env.filter(|h| !h.is_empty()))?;
+        Some(plain_address(&host).unwrap_or_else(|| HOST_NOT_SHOWN.to_owned()))
     }
 
     /// Lists managed containers and adds stats for the running ones.
@@ -134,6 +128,32 @@ impl Docker {
             }
         }
         Ok(list)
+    }
+}
+
+/// A Docker address rebuilt from the parts that hold no credentials: scheme
+/// and path of a socket, or scheme, host and port of a network address.
+/// `None` for anything else.
+fn plain_address(host: &str) -> Option<String> {
+    let (scheme, rest) = host.split_once("://")?;
+    match scheme {
+        // Not parsed as a URL: that would turn `//./pipe/x` into `//pipe/x`.
+        "unix" | "npipe" => {
+            let path = rest.split(['?', '#']).next().filter(|p| p.starts_with('/'))?;
+            Some(format!("{scheme}://{path}"))
+        }
+        "tcp" | "ssh" => {
+            let u = url::Url::parse(host).ok()?;
+            let name = u.host_str().filter(|h| !h.is_empty())?;
+            // An unescaped `/`, `?` or `#` in the user info ends the host
+            // early: `name` would then be the user name, and the `@` is left over.
+            if u[url::Position::AfterPort..].contains('@') {
+                return None;
+            }
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            Some(format!("{scheme}://{name}{port}"))
+        }
+        _ => None,
     }
 }
 
@@ -274,17 +294,70 @@ mod run_tests {
         assert_eq!(d.server_version(Duration::from_secs(5)).await.unwrap_err(), RunFailure::NotStarted);
     }
 
+    fn shown(host: &str) -> String {
+        Docker::with_bin("docker", Some(host.into())).display_host_from(None).unwrap()
+    }
+
     #[test]
-    fn display_host_strips_userinfo() {
-        let d = Docker::with_bin("docker", Some("ssh://me:pw@box".into()));
-        assert_eq!(d.display_host_from(None), Some("ssh://box".into()));
-        let d = Docker::with_bin("docker", Some("unix:///run/docker.sock".into()));
-        assert_eq!(d.display_host_from(None), Some("unix:///run/docker.sock".into()));
+    fn display_host_source() {
         let d = Docker::with_bin("docker", None);
         assert_eq!(d.display_host_from(None), None);
         assert_eq!(d.display_host_from(Some(String::new())), None, "empty env is unset");
-        assert_eq!(d.display_host_from(Some("tcp://u@h:2376".into())), Some("tcp://h:2376".into()));
-        assert_eq!(d.display_host_from(Some("not a url".into())), Some("not a url".into()));
-        assert_eq!(d.display_host_from(Some("weird u@h".into())), None, "unparsable with @ is dropped");
+        assert_eq!(d.display_host_from(Some("tcp://h:2376".into())), Some("tcp://h:2376".into()));
+        // The CLI gets `host` as its DOCKER_HOST, over the inherited one.
+        let d = Docker::with_bin("docker", Some("unix:///run/docker.sock".into()));
+        assert_eq!(d.display_host_from(Some("tcp://h:2376".into())), Some("unix:///run/docker.sock".into()));
+    }
+
+    #[test]
+    fn display_host_keeps_plain_addresses() {
+        for host in [
+            "unix:///var/run/docker.sock",
+            "unix:///home/a@b/docker.sock",
+            "npipe:////./pipe/docker_engine",
+            "tcp://host:2375",
+            "tcp://[::1]:2375",
+            "ssh://box",
+        ] {
+            assert_eq!(shown(host), host);
+        }
+    }
+
+    #[test]
+    fn display_host_keeps_only_scheme_host_port_and_socket_path() {
+        assert_eq!(shown("ssh://me:pw@box"), "ssh://box");
+        assert_eq!(shown("tcp://u:p@h:2376/path?q=1#f"), "tcp://h:2376");
+        assert_eq!(shown("ssh://me@box:22?q=1"), "ssh://box:22");
+        assert_eq!(shown("tcp://h:2376#f"), "tcp://h:2376");
+        assert_eq!(shown("unix:///run/docker.sock?q=1#f"), "unix:///run/docker.sock");
+        assert_eq!(shown("unix:///run/docker.sock#f"), "unix:///run/docker.sock");
+        assert_eq!(shown("npipe:////./pipe/docker_engine?q=1"), "npipe:////./pipe/docker_engine");
+    }
+
+    #[test]
+    fn display_host_never_returns_other_values() {
+        for host in [
+            "not a url",
+            "weird u@h",
+            "SECRET",
+            "host:2375",
+            "http://u:p@h/",
+            "fd://SECRET",
+            "data:SECRET",
+            "tcp:SECRET",
+            "tcp://",
+            "tcp://h:SECRET",
+            "unix:SECRET",
+            "unix://u:p@/run/docker.sock",
+            "unix://u:p@h/run/docker.sock",
+            // An unescaped `/`, `?` or `#` in the password ends the host early,
+            // so the parsed "host" is the user name.
+            "tcp://SECRET/pw@h:2375",
+            "tcp://SECRET:1/pw@h:2375",
+            "ssh://SECRET?pw@h",
+            "ssh://SECRET#pw@h",
+        ] {
+            assert_eq!(shown(host), HOST_NOT_SHOWN, "{host}");
+        }
     }
 }

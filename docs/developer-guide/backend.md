@@ -95,7 +95,7 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/audit?n=` | `calls.rs` | Last audit entries |
 | `GET /api/local/containers` | `local.rs` | Docker containers and stats |
 | `GET /api/local/gateway-log?n=` | `local.rs` | Local gateway log lines |
-| `GET /api/diagnostics` | `local.rs` | `{docker: {available, version?, docker_host?, error?}, gateways: [{name, auth_mode, health: ok\|error, error?, latency_ms?, oidc_token: {state, expires_at?} \| null, login_prompt_required}]}`. Not audited; allowed in read-only mode |
+| `GET /api/diagnostics` | `local.rs` | `{docker: {available, version?, docker_host?, error?}, gateways: [{name, auth_mode, health: ok\|error, error?, latency_ms?, oidc_token: {state, expires_at?} \| null, login_prompt_required}]}`. `docker_host` holds only scheme, host and port, or a socket path, else a fixed text. Not audited; allowed in read-only mode |
 
 Anything else under `/api/` is a JSON 404 from `assets.rs`.
 
