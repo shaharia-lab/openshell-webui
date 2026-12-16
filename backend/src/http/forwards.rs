@@ -94,14 +94,14 @@ async fn stop(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Js
     if s.read_only {
         return Err(ApiError::read_only());
     }
-    let info = s.forwards.get(&id).ok_or_else(|| ApiError::not_found(texts::NO_SUCH_FORWARD))?;
-    let result = s.forwards.stop(&id);
+    // An unknown id has nothing to audit.
+    let info = s.forwards.stop(&id)?;
     s.audit.record(&Entry::with_target(
         &info.gw,
         &info.workspace,
         "ForwardStop",
         audit_target(&info.sandbox, &info.target, port_of(&info)),
-        result.as_ref().map(|_| ()),
+        Ok(()),
     ));
-    result.map(|()| Json(json!({})))
+    Ok(Json(json!({})))
 }

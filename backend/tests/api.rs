@@ -1393,6 +1393,37 @@ async fn forward_audit_records_target_only() {
     }
 }
 
+/// Removal and the audited info are one registry step: of several concurrent
+/// DELETEs one wins, and the others are plain unknown ids with no audit entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_stops_remove_and_audit_once() {
+    let h = harness(false).await;
+    for _ in 0..200 {
+        let f = h.state.forwards.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+        let start = Arc::new(tokio::sync::Barrier::new(4));
+        let stops: Vec<_> = (0..4)
+            .map(|_| {
+                let (app, start, path) = (h.app.clone(), start.clone(), format!("/api/forwards/{}", f.id));
+                tokio::spawn(async move {
+                    start.wait().await;
+                    send(&app, delete(&path)).await
+                })
+            })
+            .collect();
+        let mut removed = 0;
+        for stop in stops {
+            match stop.await.unwrap() {
+                (StatusCode::OK, _) => removed += 1,
+                other => assert_eq!(other, (StatusCode::NOT_FOUND, json!({"error": texts::NO_SUCH_FORWARD}))),
+            }
+        }
+        assert_eq!(removed, 1);
+    }
+    let entries = h.audit.tail(1000);
+    assert_eq!(entries.len(), 200, "one ForwardStop per forward");
+    assert!(entries.iter().all(|e| e["method"] == "ForwardStop" && e["result"] == "ok"), "{entries:?}");
+}
+
 #[tokio::test]
 async fn forward_tcp_is_refused_on_the_call_endpoint() {
     let h = harness(false).await;

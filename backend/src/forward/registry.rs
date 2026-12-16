@@ -298,12 +298,13 @@ impl Forwards {
         self.slots.lock().expect("forwards lock poisoned").get(id).map(Slot::snapshot)
     }
 
-    /// Stops a forward (or removes an ended one).
-    pub fn stop(&self, id: &str) -> Result<(), ApiError> {
+    /// Stops a forward (or removes an ended one) and returns what was removed.
+    /// Of concurrent calls for one id, only one succeeds.
+    pub fn stop(&self, id: &str) -> Result<ForwardInfo, ApiError> {
         let slot = self.slots.lock().expect("forwards lock poisoned").remove(id);
         let slot = slot.ok_or_else(|| ApiError::not_found(texts::NO_SUCH_FORWARD))?;
         slot.cancel();
-        Ok(())
+        Ok(slot.snapshot())
     }
 
     /// Ends every forward without recording `ended_at`, then waits at most
