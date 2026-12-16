@@ -43,6 +43,36 @@ Type in **Filter services** to filter the list.
 
 CLI equivalent: `openshell service list`.
 
+## Service routes
+
+Below the services table, the **Routes** section lists the service routes the gateway reports as installed by sandbox supervisors. It is shown in every workspace mode, including **All workspaces**.
+
+| Column | Shows |
+|---|---|
+| **Workspace** | The route's workspace |
+| **Sandbox** | Click to open the sandbox |
+| **Name** | The service name, or **(unnamed)** |
+| **Hostname** | The hostname the supervisor serves the route under |
+| **Endpoint** | The supervisor endpoint, as `host:port` |
+| **Fresh until** | A refresh hint from the gateway, not the route's lifetime. Marked **(expired)** once it has passed. Hidden when no route has one |
+
+- Endpoints are supervisor TLS endpoints, not browser URLs, so hostnames and endpoints are plain text, never links.
+- A listed route means a sandbox supervisor installed it. It does not mean the application behind it is healthy.
+
+The list updates live: every update from the gateway replaces the whole list. While the connection is up, the section shows a **Live** badge.
+
+If the connection drops, the routes stay on screen, dimmed, with **Disconnected, data may be stale.** and **Last updated** with the time of the last update. The WebUI reconnects on its own, waiting 1 second and then up to 30 seconds between attempts, and fetches the routes again each time. A watch that stays open for more than 90 seconds without the gateway ending it is treated as stalled and reconnected.
+
+Some errors stop the section instead. The routes are cleared and it does not retry:
+
+| Message | Cause | What to do |
+|---|---|---|
+| This gateway does not report service routes. | The gateway is older than service discovery | Upgrade the gateway to see routes; the rest of the page works as before |
+| Service discovery is not enabled on this gateway. | The gateway runs without the supervisor app listener | Enable the supervisor app listener on the gateway |
+| You don't have permission to view service routes here. | Your identity has no access to routes in this workspace. **All workspaces** needs a platform grant on the gateway | Pick a single workspace, or ask a gateway admin for access |
+| The gateway did not accept the WebUI's credentials. | The CLI credentials the WebUI uses were refused | Sign in again with the OpenShell CLI, then reload the page |
+| The gateway rejected the route request. | The gateway refused the request | Reload the page; pick another workspace |
+
 ## Expose a service when you create a sandbox
 
 1. In the **New sandbox** dialog, under **Runtime**, expand **Expose services**.

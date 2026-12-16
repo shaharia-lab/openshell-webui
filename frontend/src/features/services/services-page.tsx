@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import { Link } from 'react-router'
 
 import { ExposeServiceDialog } from './expose-service-dialog'
+import { RoutesSection } from './routes-section'
 import { ServiceUrls } from './service-url'
 import { useDeleteService } from './use-delete-service'
 import { useSandboxes, useServices } from '@/api/queries'
@@ -142,6 +143,7 @@ export default function ServicesPage() {
           )
         }
       </QueryView>
+      <RoutesSection gw={gw} ws={ws} />
       <ExposeServiceDialog
         gw={gw}
         open={exposing}
