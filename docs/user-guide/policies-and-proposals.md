@@ -36,6 +36,21 @@ problem** alert shows the error.
 
 CLI equivalent: `openshell policy get <sandbox> --full`.
 
+**Edit YAML** and **Add rules** are available once the WebUI has confirmed the sandbox has a
+YAML policy. While it checks, they are disabled with **Checking the sandbox policy…**; if the
+effective policy cannot be loaded, they stay disabled until a reload succeeds. An older gateway
+that does not serve the effective policy still allows edits.
+
+### Cedar policies
+
+Sandboxes created with a Cedar policy show this notice instead of the rules table:
+
+> This sandbox uses a Cedar policy; view and edit it with the OpenShell CLI
+
+For these sandboxes the WebUI disables YAML editing, adding and removing rules, and approving
+proposals. Runtime settings stay editable (read-only mode still applies). A sandbox cannot
+switch between Cedar and YAML after creation.
+
 ### Reading the rules table
 
 Each row is one rule. The **Endpoints** column shows each `host:port` with an access badge:
@@ -94,7 +109,8 @@ rule allowed is denied afterwards.
 
 ### Edit the whole policy as YAML
 
-1. Select **Edit YAML**. The editor opens with the sandbox's own policy. Provider rules are
+1. Select **Edit YAML**. The editor opens with the sandbox's own policy. Rules the gateway
+   derives for attached providers (`_provider_*` rules and `provider_credential_rules`) are
    left out, because the gateway adds them.
 2. Edit the document. Select **Check** to parse it without applying. The result summarizes the
    rules and paths it found.

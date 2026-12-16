@@ -123,12 +123,22 @@ export function useSandbox(gw: string, ws: string, name: string) {
     { refetchInterval: (q) => (changing(q.state.data?.sandbox) ? TRANSITION_POLL_MS : base) },
   )
 }
+// No placeholder data: a previous sandbox's YAML policy must never stand in
+// for the next one's while it loads (it could unlock edits on a Cedar sandbox).
 export const useSandboxPolicy = (gw: string, ws: string, name: string) =>
-  useGwGet<pb.GetSandboxPolicyStatusResponse>(gw, sandboxPath(name, '/policy'), { workspace: ws })
+  useGwGet<pb.GetSandboxPolicyStatusResponse>(
+    gw,
+    sandboxPath(name, '/policy'),
+    { workspace: ws },
+    { placeholderData: undefined },
+  )
 export const useEffectivePolicy = (gw: string, ws: string, name: string) =>
-  useGwGet<sb.GetSandboxConfigResponse>(gw, sandboxPath(name, '/effective-policy'), {
-    workspace: ws,
-  })
+  useGwGet<sb.GetSandboxConfigResponse>(
+    gw,
+    sandboxPath(name, '/effective-policy'),
+    { workspace: ws },
+    { placeholderData: undefined },
+  )
 export const usePolicyHistory = (gw: string, ws: string, name: string) =>
   useGwGet<pb.ListSandboxPoliciesResponse>(gw, sandboxPath(name, '/policy-history'), {
     workspace: ws,
