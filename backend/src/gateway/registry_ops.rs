@@ -82,6 +82,16 @@ pub struct Validated {
     pub meta: CliMetadata,
 }
 
+/// What the audit log records of an add: the auth mode and the canonical
+/// endpoint, never the OIDC settings.
+pub fn audit_target(v: &Validated) -> std::collections::BTreeMap<String, String> {
+    [
+        ("auth_mode".to_owned(), v.meta.auth_mode.clone().unwrap_or_default()),
+        ("endpoint".to_owned(), v.endpoint.canonical.clone()),
+    ]
+    .into()
+}
+
 /// Parses the add body. Serde's messages can quote input, so every error is a
 /// fixed text: [`EDGE_UNSUPPORTED`] for an unknown `mode`, else [`INVALID_BODY`].
 pub fn parse_add_request(body: &[u8]) -> Result<AddRequest, ApiError> {

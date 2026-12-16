@@ -18,7 +18,10 @@ use openshell_webui::{
     about::Updates,
     audit::AuditLog,
     error::{status_with_error_info, status_with_reason},
-    gateway::{Gateways, Registry, registry_write::RegistryWriter},
+    gateway::{
+        Gateways, Registry, endpoint, registry_ops,
+        registry_write::{RegistryWriteError, RegistryWriter},
+    },
     http::router,
     local::gateway_log::LogSource,
     oauth,
@@ -50,6 +53,8 @@ const SENTINEL: &str = "SENTINEL-not-a-real-secret-7";
 /// the write requests it receives.
 #[derive(Default, Clone)]
 struct FakeGateway {
+    /// The version `Health` reports.
+    version: String,
     deletes: Arc<Mutex<Vec<DeleteSandboxRequest>>>,
     profile_deletes: Arc<Mutex<Vec<DeleteProviderProfileRequest>>>,
     /// Files written through the fake `cat > "$1"`, by path, plus the size of
@@ -95,7 +100,7 @@ fn sandbox(name: &str) -> Sandbox {
 #[tonic::async_trait]
 impl OpenShell for FakeGateway {
     async fn health(&self, _: tonic::Request<HealthRequest>) -> Result<Response<HealthResponse>, Status> {
-        Ok(Response::new(HealthResponse { status: ServiceStatus::Healthy.into(), version: "test".into() }))
+        Ok(Response::new(HealthResponse { status: ServiceStatus::Healthy.into(), version: self.version.clone() }))
     }
 
     async fn list_sandboxes(
@@ -341,13 +346,13 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
     harness_with_oauth(read_only, updates, Some("http://127.0.0.1:8787/callback")).await
 }
 
-async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: Option<&str>) -> Harness {
-    let fake = FakeGateway::default();
+/// Serves `fake` on an ephemeral loopback port.
+async fn serve_fake(fake: FakeGateway) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = OpenShellServer::new(fake.clone());
     let updates_server = SandboxUpdatesServer::new(fake.clone());
-    let discovery_server = ServiceDiscoveryServer::new(fake.clone());
+    let discovery_server = ServiceDiscoveryServer::new(fake);
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(server)
@@ -357,6 +362,17 @@ async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: O
             .await
             .unwrap();
     });
+    addr
+}
+
+/// A second fake gateway whose `Health` reports `version`.
+async fn spawn_fake(version: &str) -> SocketAddr {
+    serve_fake(FakeGateway { version: version.into(), ..Default::default() }).await
+}
+
+async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: Option<&str>) -> Harness {
+    let fake = FakeGateway { version: "test".into(), ..Default::default() };
+    let addr = serve_fake(fake.clone()).await;
 
     let dir = tempfile::tempdir().unwrap();
     let gw_dir = dir.path().join("gateways/fake");
@@ -392,6 +408,15 @@ async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
 
 fn get(path: &str) -> Request<Body> {
     Request::get(path).header("host", HOST).body(Body::empty()).unwrap()
+}
+
+fn delete(path: &str) -> Request<Body> {
+    Request::delete(path)
+        .header("host", HOST)
+        .header("origin", format!("http://{HOST}"))
+        .header("x-csrf-token", CSRF)
+        .body(Body::empty())
+        .unwrap()
 }
 
 fn post(path: &str, body: Value) -> Request<Body> {
@@ -1031,4 +1056,374 @@ async fn refresh_material_from_a_secret_reaches_the_gateway() {
     assert_eq!(req.material, [("client_id".to_owned(), "abc".to_owned())].into());
     assert_eq!(req.material_secrets, [("client_secret".to_owned(), "oauth-client".to_owned())].into());
     assert_eq!(req.secret_material_keys, ["client_id", "client_secret"]);
+}
+
+// ---- Gateway registry (add, remove, set as CLI default) ----
+
+fn audit_text(h: &Harness) -> String {
+    std::fs::read_to_string(h.dir.path().join("audit.jsonl")).unwrap_or_default()
+}
+
+fn audit_lines(h: &Harness) -> Vec<Value> {
+    audit_text(h).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// Every file under `dir`, concatenated (lossy), for leak checks.
+fn all_file_text(dir: &std::path::Path) -> String {
+    let mut out = String::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push_str(&p.display().to_string());
+                out.push_str(&String::from_utf8_lossy(&std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    out
+}
+
+fn gw_path(h: &Harness, name: &str) -> std::path::PathBuf {
+    h.dir.path().join("gateways").join(name)
+}
+
+fn active(h: &Harness) -> Option<String> {
+    std::fs::read_to_string(h.dir.path().join("active_gateway")).ok().map(|s| s.trim().to_owned())
+}
+
+const UNREACHABLE: &str = registry_ops::UNREACHABLE;
+
+#[tokio::test]
+async fn add_plaintext_gateway_lists_it_and_is_reachable() {
+    let h = harness(false).await;
+    let second = spawn_fake("second").await;
+    let (status, body) = send(
+        &h.app,
+        post("/api/gateways", json!({"mode": "plaintext", "endpoint": format!("http://{second}"), "name": "second"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["reachable"], true);
+    assert!(body.get("warning").is_none());
+    assert_eq!(body["gateway"]["name"], "second");
+    assert_eq!(body["gateway"]["auth_mode"], "plaintext");
+    let (_, list) = send(&h.app, get("/api/gateways")).await;
+    assert!(list.as_array().unwrap().iter().any(|g| g["name"] == "second"));
+    let (status, health) = send(&h.app, get("/api/gw/second/health")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["version"], "second");
+    assert_eq!(active(&h).as_deref(), Some("second"));
+}
+
+#[tokio::test]
+async fn unreachable_gateway_is_added_with_a_warning() {
+    let h = harness(false).await;
+    let (status, body) = send(
+        &h.app,
+        post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "down"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["reachable"], false);
+    assert_eq!(body["warning"], UNREACHABLE);
+    let (_, list) = send(&h.app, get("/api/gateways")).await;
+    assert!(list.as_array().unwrap().iter().any(|g| g["name"] == "down"));
+    let line = audit_lines(&h).pop().unwrap();
+    assert_eq!(line["method"], "GatewayAdd");
+    assert_eq!(line["result"], "ok");
+}
+
+#[tokio::test]
+async fn add_existing_name_is_conflict() {
+    let h = harness(false).await;
+    let before = std::fs::read(gw_path(&h, "fake").join("metadata.json")).unwrap();
+    let (status, body) = send(
+        &h.app,
+        post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "fake"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], RegistryWriteError::Exists.text());
+    assert_eq!(std::fs::read(gw_path(&h, "fake").join("metadata.json")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn ssh_and_edge_are_refused_with_cli_text() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post("/api/gateways", json!({"mode": "mtls", "endpoint": "ssh://u@h:22"}))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some(endpoint::SSH_UNSUPPORTED)));
+    let (status, body) =
+        send(&h.app, post("/api/gateways", json!({"mode": "cloudflare_jwt", "endpoint": "https://gw.test"}))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some(registry_ops::EDGE_UNSUPPORTED)));
+    let (status, body) = send(&h.app, post("/api/gateways", json!({"mode": "plaintext", "endpoint": 7}))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some(registry_ops::INVALID_BODY)));
+}
+
+#[tokio::test]
+async fn endpoint_credentials_never_reach_response_disk_or_audit() {
+    let h = harness(false).await;
+    for endpoint in ["https://alice:hunter2@gw.test", "alice:hunter2@gw.test"] {
+        let (status, body) = send(&h.app, post("/api/gateways", json!({"mode": "mtls", "endpoint": endpoint}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], endpoint::CREDENTIALS_IN_URL);
+        let text = body.to_string();
+        assert!(!text.contains("hunter2") && !text.contains("alice"), "{text}");
+    }
+    let disk = all_file_text(h.dir.path());
+    assert!(!disk.contains("hunter2") && !disk.contains("alice"));
+    assert!(!gw_path(&h, "gw.test").exists());
+}
+
+#[tokio::test]
+async fn endpoint_with_path_or_query_is_refused() {
+    let h = harness(false).await;
+    for endpoint in ["https://gw.test/x", "https://gw.test?token=SENTINEL"] {
+        let (status, body) = send(&h.app, post("/api/gateways", json!({"mode": "mtls", "endpoint": endpoint}))).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some(endpoint::PATH_IN_URL)));
+        assert!(!body.to_string().contains("SENTINEL"));
+    }
+    assert!(!audit_text(&h).contains("SENTINEL"));
+    assert!(!gw_path(&h, "gw.test").exists());
+}
+
+#[tokio::test]
+async fn ipv6_loopback_is_named_openshell() {
+    let h = harness(false).await;
+    let (status, body) =
+        send(&h.app, post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://[::1]:1"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["gateway"]["name"], "openshell");
+    assert_eq!(body["gateway"]["local"], true);
+    assert_eq!(body["gateway"]["endpoint"], "http://[::1]:1");
+}
+
+#[tokio::test]
+async fn traversal_names_are_refused_before_io() {
+    let h = harness(false).await;
+    std::fs::write(h.dir.path().join("root.txt"), "sentinel").unwrap();
+    for name in ["../evil", "a/b", "..", "."] {
+        let (status, body) = send(
+            &h.app,
+            post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": name})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(body["error"], RegistryWriteError::InvalidName.text(), "{name}");
+    }
+    for path in ["/api/gateways/%2E%2E", "/api/gateways/..%2Fx", "/api/gateways/..%2F..%2Froot.txt"] {
+        let (status, body) = send(&h.app, delete(path)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(body["error"], RegistryWriteError::InvalidName.text(), "{path}");
+        let (status, _) = send(&h.app, post(&format!("{path}/default"), json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}/default");
+    }
+    assert!(h.dir.path().join("root.txt").is_file());
+    assert!(gw_path(&h, "fake").join("metadata.json").is_file());
+    assert!(!h.dir.path().join("evil").exists());
+    assert!(audit_text(&h).is_empty(), "refused requests are not audited");
+}
+
+#[tokio::test]
+async fn mtls_local_bundle_missing_key_leaves_no_entry() {
+    let h = harness(false).await;
+    let local = h.dir.path().join("local-tls");
+    std::fs::create_dir_all(local.join("client")).unwrap();
+    std::fs::write(local.join("ca.crt"), "fake-ca").unwrap();
+    std::fs::write(local.join("client/tls.crt"), "fake-cert").unwrap();
+    let (status, body) =
+        send(&h.app, post("/api/gateways", json!({"mode": "mtls", "endpoint": "https://127.0.0.1:17670"}))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some(registry_ops::NO_TLS)));
+    assert!(!gw_path(&h, "openshell").exists());
+    assert_eq!(active(&h), None);
+}
+
+#[tokio::test]
+async fn remove_and_set_default_round_trip() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post("/api/gateways/fake/default", json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active"], "fake");
+    assert_eq!(active(&h).as_deref(), Some("fake"));
+    let (status, _) = send(&h.app, delete("/api/gateways/fake")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(active(&h), None);
+    assert!(!gw_path(&h, "fake").exists());
+    let (_, list) = send(&h.app, get("/api/gateways")).await;
+    assert_eq!(list, json!([]));
+    let (status, body) = send(&h.app, delete("/api/gateways/fake")).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::NOT_FOUND, Some(RegistryWriteError::NotFound.text())));
+    let (status, _) = send(&h.app, post("/api/gateways/fake/default", json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn remove_then_readd_redials() {
+    let h = harness(false).await;
+    let (_, health) = send(&h.app, get("/api/gw/fake/health")).await;
+    assert_eq!(health["version"], "test");
+    let (status, _) = send(&h.app, delete("/api/gateways/fake")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let second = spawn_fake("v2").await;
+    let (status, _) = send(
+        &h.app,
+        post("/api/gateways", json!({"mode": "plaintext", "endpoint": format!("http://{second}"), "name": "fake"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, health) = send(&h.app, get("/api/gw/fake/health")).await;
+    assert_eq!(health["version"], "v2");
+}
+
+#[tokio::test]
+async fn concurrent_add_and_remove_leave_no_half_entry() {
+    let h = harness(false).await;
+    for _ in 0..20 {
+        let add = send(
+            &h.app,
+            post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "race"})),
+        );
+        let remove = send(&h.app, delete("/api/gateways/race"));
+        let ((a, _), (r, _)) = tokio::join!(add, remove);
+        assert!(matches!(a, StatusCode::CREATED | StatusCode::CONFLICT), "{a}");
+        assert!(matches!(r, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND), "{r}");
+        let dir = gw_path(&h, "race");
+        assert!(!dir.exists() || dir.join("metadata.json").is_file(), "half entry");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_registry_mount_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness(false).await;
+    let (root, gws) = (h.dir.path().to_path_buf(), h.dir.path().join("gateways"));
+    let set = |mode| {
+        std::fs::set_permissions(&gws, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(0o555);
+    if std::fs::write(gws.join(".root-probe"), b"x").is_ok() {
+        set(0o755);
+        eprintln!("skipped: running with permission overrides (root)");
+        return;
+    }
+    let add = send(
+        &h.app,
+        post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "new"})),
+    )
+    .await;
+    let remove = send(&h.app, delete("/api/gateways/fake")).await;
+    let select = send(&h.app, post("/api/gateways/fake/default", json!({}))).await;
+    let (_, session) = send(&h.app, get("/api/session")).await;
+    set(0o755);
+    for (status, body) in [add, remove, select] {
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], RegistryWriteError::NotWritable.text());
+    }
+    assert_eq!(session["registry_writable"], false);
+    assert!(gw_path(&h, "fake").join("metadata.json").is_file());
+    assert!(!gw_path(&h, "new").exists());
+}
+
+#[tokio::test]
+async fn registry_writes_are_refused_in_read_only_mode() {
+    let h = harness(true).await;
+    let before = all_file_text(h.dir.path());
+    let add = send(
+        &h.app,
+        post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "new"})),
+    )
+    .await;
+    let remove = send(&h.app, delete("/api/gateways/fake")).await;
+    let select = send(&h.app, post("/api/gateways/fake/default", json!({}))).await;
+    for (status, body) in [add, remove, select] {
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], openshell_webui::error::ApiError::read_only().message);
+    }
+    assert_eq!(all_file_text(h.dir.path()), before);
+}
+
+#[tokio::test]
+async fn removing_a_gateway_cancels_its_pending_login() {
+    let h = harness(false).await;
+    let issuer = common::fake_issuer::FakeIssuer::start().await;
+    let discovery = oauth::discover(h.state.oauth.http(), &issuer.issuer).await.unwrap();
+    let started = h
+        .state
+        .oauth
+        .start(oauth::FlowSpec {
+            discovery,
+            client_id: "webui-client".into(),
+            scopes: vec!["openid".into()],
+            extra_params: vec![],
+            key: Some("gateway-login:fake".into()),
+            on_tokens: Box::new(|_| Box::pin(async { Ok(()) })),
+            on_failure: None,
+        })
+        .unwrap();
+    let (_, body) = send(&h.app, get(&format!("/api/oauth/flows/{}", started.flow_id))).await;
+    assert_eq!(body["status"], "pending");
+    let (status, _) = send(&h.app, delete("/api/gateways/fake")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = send(&h.app, get(&format!("/api/oauth/flows/{}", started.flow_id))).await;
+    assert_eq!(body["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn registry_writes_need_origin_and_csrf() {
+    let h = harness(false).await;
+    let body = json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "new"}).to_string();
+    let no_csrf = Request::post("/api/gateways")
+        .header("host", HOST)
+        .header("origin", format!("http://{HOST}"))
+        .body(Body::from(body.clone()))
+        .unwrap();
+    assert_eq!(send(&h.app, no_csrf).await.0, StatusCode::FORBIDDEN);
+    let cross = Request::delete("/api/gateways/fake")
+        .header("host", HOST)
+        .header("origin", "http://evil.example")
+        .header("x-csrf-token", CSRF)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&h.app, cross).await.0, StatusCode::FORBIDDEN);
+    assert!(!gw_path(&h, "new").exists());
+    assert!(gw_path(&h, "fake").exists());
+}
+
+#[tokio::test]
+async fn registry_writes_are_audited_without_credentials() {
+    let h = harness(false).await;
+    send(&h.app, post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "p"})))
+        .await;
+    let (status, _) = send(
+        &h.app,
+        post(
+            "/api/gateways",
+            json!({"mode": "oidc", "endpoint": "https://127.0.0.1:1", "name": "o", "issuer": "https://idp.example.test/r",
+                "client_id": "fake-client-SENTINEL", "audience": "fake-aud", "scopes": "fake:scope"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    send(&h.app, post("/api/gateways/p/default", json!({}))).await;
+    send(&h.app, delete("/api/gateways/p")).await;
+    let lines = audit_lines(&h);
+    let methods: Vec<_> = lines.iter().map(|l| l["method"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(methods, ["GatewayAdd", "GatewayAdd", "GatewaySelect", "GatewayRemove"]);
+    assert_eq!(lines[0]["gateway"], "p");
+    assert_eq!(lines[0]["target"], json!({"auth_mode": "plaintext", "endpoint": "http://127.0.0.1:1"}));
+    assert_eq!(lines[1]["target"], json!({"auth_mode": "oidc", "endpoint": "https://127.0.0.1:1"}));
+    assert!(lines[2].get("target").is_none() && lines[3].get("target").is_none());
+    let text = audit_text(&h);
+    for leak in ["issuer", "client_id", "scopes", "SENTINEL", "idp.example.test", "fake-aud"] {
+        assert!(!text.contains(leak), "{leak}");
+    }
+    // A failed add is audited with the fixed text.
+    send(&h.app, post("/api/gateways", json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "fake"})))
+        .await;
+    let last = audit_lines(&h).pop().unwrap();
+    assert_eq!(last["error"], RegistryWriteError::Exists.text());
 }
