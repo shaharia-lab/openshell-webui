@@ -5,6 +5,7 @@ import {
   KeyRoundIcon,
   LayoutDashboardIcon,
   LayoutTemplateIcon,
+  LockKeyholeIcon,
   ScrollTextIcon,
   ServerIcon,
   UsersIcon,
@@ -35,6 +36,7 @@ export const NAV: { label: string; items: NavItem[] }[] = [
       { to: '/providers', label: 'Providers', icon: KeyRoundIcon },
       { to: '/profiles', label: 'Provider profiles', icon: FileBadgeIcon },
       { to: '/templates', label: 'Templates', icon: LayoutTemplateIcon },
+      { to: '/secrets', label: 'Secrets', icon: LockKeyholeIcon },
     ],
   },
   {

@@ -51,6 +51,7 @@ The CSRF token is 32 random bytes made at startup (`state::random_token`). The b
 | Cross-site WebSocket hijacking | Upgrades need the same Origin and the token in the `csrf` query parameter. |
 | Cross-site reads of gateway data | `Sec-Fetch-Site` refusal for `/api/*`; no CORS headers; `connect-src 'self'`. |
 | Secret exfiltration through the UI | Secret fields are masked in every response; credential-export RPCs are not allowlisted. |
+| A gateway error echoes request values (for example secret material) | Methods in `sensitive::SANITIZED` (`ConfigureProviderRefresh`, `CreateSecret`, `UpdateSecret`, `DeleteSecret`) return and audit a fixed text instead of the gateway's message (secret writes add `secretStale`, `secretInUse`, `noStorage`, classified on the server); the frontend submits values through `submitValueSafe` / `useValueSafeSubmit`, never `useMutation`, so they stay out of the TanStack caches; ErrorInfo reasons pass only from `openshell.nvidia.com` and `KNOWN_REASONS`, metadata never; the frontend shows them with `safeErrorMessage`. |
 | Secret echo-back: the UI sends `[redacted]` back and overwrites a real credential | `has_mask` refuses the request with 400 before it reaches the gateway. |
 | Script injection or a compromised CDN | `script-src 'self'`, no inline scripts, no third-party origins. |
 | Clickjacking | `frame-ancestors 'none'` and `X-Frame-Options: DENY`. |

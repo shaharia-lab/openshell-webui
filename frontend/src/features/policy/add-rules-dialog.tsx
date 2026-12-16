@@ -27,6 +27,8 @@ interface AddRulesDialogProps {
   /** Rules the sandbox has now (effective policy), and its policy version. */
   existing: Record<string, NetworkPolicyRule>
   version?: number
+  /** Runs right before the write; throwing refuses it (the error is shown). */
+  beforeSubmit: () => Promise<void>
 }
 
 export function AddRulesDialog({ open, onOpenChange, sandboxRef, ...rest }: AddRulesDialogProps) {
@@ -50,6 +52,7 @@ function AddRulesForm({
   sandboxRef,
   existing,
   version,
+  beforeSubmit,
   onDone,
 }: Omit<AddRulesDialogProps, 'open' | 'onOpenChange'> & { onDone: () => void }) {
   const [error, setError] = useState<unknown>(null)
@@ -66,6 +69,7 @@ function AddRulesForm({
       if (!rules.length) throw new Error('Fill in at least one row.')
       const conflict = conflictsWithExisting(rules, existing)
       if (conflict) throw new Error(conflict)
+      await beforeSubmit()
       const r = await merge.mutateAsync({
         ws: sandboxRef.workspace,
         body: { sandbox: sandboxRef.name, merge_operations: addRuleOps(rules) },

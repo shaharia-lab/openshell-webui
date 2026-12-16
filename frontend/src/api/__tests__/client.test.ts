@@ -2,7 +2,7 @@ import { http, HttpResponse } from 'msw'
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import { api, getSession } from '../client'
-import { ApiError } from '../errors'
+import { ApiError, SANITIZED_ERROR, isSecretInUse, isStaleVersion } from '../errors'
 import { server, setSession } from '@/test/server'
 
 describe('api client', () => {
@@ -57,5 +57,51 @@ describe('api client', () => {
   it('reports a non-JSON response clearly', async () => {
     server.use(http.get('/api/gateways', () => new HttpResponse('<html>', { status: 502 })))
     await expect(api.gateways()).rejects.toThrow(/Unexpected response \(502/)
+  })
+
+  it('the client keeps the reason', async () => {
+    server.use(
+      http.get('/api/gw/:gw/conflicted', () =>
+        HttpResponse.json(
+          { error: 'm', code: 'Aborted', reason: 'RESOURCE_VERSION_CONFLICT' },
+          { status: 409 },
+        ),
+      ),
+      http.get('/api/gw/:gw/missing', () => HttpResponse.json({ error: 'x' }, { status: 404 })),
+    )
+    const err = await api.get('gw', 'conflicted').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).reason).toBe('RESOURCE_VERSION_CONFLICT')
+    expect((err as ApiError).code).toBe('Aborted')
+    const err2 = await api.get('gw', 'missing').catch((e: unknown) => e)
+    expect(err2).toBeInstanceOf(ApiError)
+    expect((err2 as ApiError).reason).toBeUndefined()
+  })
+
+  it('classifies stale versions and in-use deletes', () => {
+    expect(
+      isStaleVersion(new ApiError(SANITIZED_ERROR.secretStale, 400, 'FailedPrecondition')),
+    ).toBe(true)
+    expect(
+      isStaleVersion(new ApiError('x', 400, 'FailedPrecondition', 'RESOURCE_VERSION_CONFLICT')),
+    ).toBe(true)
+    expect(isStaleVersion(new ApiError('conflict', 409, 'Aborted'))).toBe(true)
+    // raw gateway text is never classified in the browser
+    expect(
+      isStaleVersion(
+        new ApiError('secret resource version is 5, not 4', 400, 'FailedPrecondition'),
+      ),
+    ).toBe(false)
+    expect(
+      isStaleVersion(new ApiError(SANITIZED_ERROR.secretInUse, 400, 'FailedPrecondition')),
+    ).toBe(false)
+    expect(isStaleVersion(new TypeError('Failed to fetch'))).toBe(false)
+    expect(
+      isSecretInUse(new ApiError(SANITIZED_ERROR.secretInUse, 400, 'FailedPrecondition')),
+    ).toBe(true)
+    expect(
+      isSecretInUse(new ApiError(SANITIZED_ERROR.secretStale, 400, 'FailedPrecondition')),
+    ).toBe(false)
+    expect(isSecretInUse(new ApiError(SANITIZED_ERROR.secretInUse, 400))).toBe(false)
   })
 })

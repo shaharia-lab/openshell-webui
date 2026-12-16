@@ -31,6 +31,12 @@ do. If your identity is a platform admin, so is everyone who can reach the WebUI
 - **Overwrite a secret with the mask.** A request that sends `[redacted]` back as a secret value
   is refused: "request contains a redacted value ([redacted]); enter the real secret or leave
   the field out".
+- **Read back secret values or refresh material.** [Workspace secret](secrets.md) values and
+  provider refresh material are write-only. The WebUI does not intentionally persist, cache or
+  log them: not in its query or mutation caches, the URL, `localStorage`, toasts, error text or
+  the audit log. Error texts for these writes are generic on purpose, because a gateway error
+  could quote the value. Revealing a secret and changing its allowed endpoints are
+  operator-only (CLI); the WebUI cannot do either.
 - **Change anything in read-only mode.** See below.
 
 ## No login

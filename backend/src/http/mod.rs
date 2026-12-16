@@ -6,7 +6,7 @@ mod files;
 pub mod guard;
 mod local;
 mod proto_json;
-mod reads;
+pub(crate) mod reads;
 mod terminal;
 mod watch;
 
