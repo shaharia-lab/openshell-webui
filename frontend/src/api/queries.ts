@@ -23,6 +23,7 @@ export const qk = {
     ['gw', gw, 'call', method, ws, body] as const,
   local: (what: string, params?: object) => ['local', what, params ?? {}] as const,
   audit: (n: number) => ['audit', n] as const,
+  forwards: ['forwards'] as const,
 }
 
 type QueryOpts<T> = Omit<UseQueryOptions<T, Error, T, readonly unknown[]>, 'queryKey' | 'queryFn'>
@@ -56,6 +57,16 @@ export function useAbout() {
 
 export function useGateways() {
   return useLiveQuery(qk.gateways, api.gateways, { placeholderData: undefined })
+}
+
+/** Every port forward; polls every 2 s whatever the refresh setting, so ended forwards show up. */
+export function useForwards() {
+  return useQuery({
+    queryKey: qk.forwards,
+    queryFn: api.forwards.list,
+    refetchInterval: 2000,
+    placeholderData: keepPreviousData,
+  })
 }
 
 // ---------- gateway reads ----------

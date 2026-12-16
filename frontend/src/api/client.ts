@@ -1,6 +1,16 @@
 import { ApiError } from './errors'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
-import type { About, AuditLog, Container, FileListing, Gateway, GatewayLog, Session } from './types'
+import type {
+  About,
+  AuditLog,
+  Container,
+  FileListing,
+  ForwardInfo,
+  Gateway,
+  GatewayLog,
+  Session,
+  StartForwardBody,
+} from './types'
 import type { SandboxPolicy } from '@/gen/sandbox'
 import type { ProviderProfile } from '@/gen/openshell'
 
@@ -139,6 +149,14 @@ export const api = {
       ),
     remove: (gw: string, ws: string, sandbox: string, path: string) =>
       send<object>('DELETE', `${sandboxBase(gw, sandbox)}/files${query({ workspace: ws, path })}`),
+  },
+
+  /** Port forwards from 127.0.0.1 on the WebUI's machine into sandboxes. */
+  forwards: {
+    list: () => request<ForwardInfo[]>('/api/forwards'),
+    start: (gw: string, ws: string, sandbox: string, body: StartForwardBody) =>
+      post<ForwardInfo>(`${sandboxBase(gw, sandbox)}/forwards${query({ workspace: ws })}`, body),
+    stop: (id: string) => send<object>('DELETE', `/api/forwards/${encodeURIComponent(id)}`),
   },
 
   /** WebSocket URL of the interactive terminal for a sandbox. */
