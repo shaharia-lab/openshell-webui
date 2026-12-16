@@ -59,6 +59,8 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/gw/{gw}/info` | `reads.rs` | `GetGatewayInfo` |
 | `GET /api/gw/{gw}/workspaces` | `reads.rs` | `ListWorkspaces` (all pages) |
 | `GET /api/gw/{gw}/{sandboxes,providers,profiles,services,templates}` | `reads.rs` | Paginated lists, workspace-scoped |
+| `GET /api/gw/{gw}/secrets?workspace=` | `reads.rs` | `ListSecrets` (all pages); one named workspace only, `*` is a 400 `pick one workspace: secrets are per workspace` |
+| `GET /api/gw/{gw}/secrets/{name}?workspace=` | `reads.rs` | `GetSecret`; one named workspace only |
 | `GET /api/gw/{gw}/sandboxes/{name}` | `reads.rs` | `GetSandbox` |
 | `GET /api/gw/{gw}/sandboxes/{name}/policy` | `reads.rs` | `GetSandboxPolicyStatus` |
 | `GET /api/gw/{gw}/sandboxes/{name}/effective-policy` | `reads.rs` | Policy fields of `GetSandboxConfig` |
@@ -114,6 +116,8 @@ Add one line to `ALLOWED` in `backend/src/rpcs.rs` as `Read` or `Write`. The gen
 The unit test `every_allowlisted_method_exists_and_is_unary` fails if you add a name that is not a unary gateway method.
 
 If the request carries values a gateway error could echo (secret material, argv, environment), add the method to `SANITIZED` in `backend/src/sensitive.rs` in the same change that allowlists it. A method-specific text goes into `TEXTS`, an arm of `method_text` and `frontend/src/api/sanitized-errors.json`; `fixed_texts_match_the_shared_fixture` fails until both sides match. The frontend shows such errors with `safeErrorMessage` from `src/api/errors.ts`, never `err.message`.
+
+The workspace secret writes (`CreateSecret`, `UpdateSecret`, `DeleteSecret`) are listed there and have their own arm: `secretStale` (reason `RESOURCE_VERSION_CONFLICT`, `Aborted`, or a `FailedPrecondition` about the resource version), `secretInUse` (referenced by a provider refresh configuration) and `noStorage` (no credential storage), matched on the server; `namedOnly` is the 400 that `call` returns for `?workspace=*` (`rpcs::named_workspace_only`). `RevealSecret` and `SetSecretRefreshUse` are never allowlisted.
 
 ## Tests
 

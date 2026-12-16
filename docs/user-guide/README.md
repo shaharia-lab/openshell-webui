@@ -23,6 +23,7 @@ browser. No coding needed; you only need the `openshell` CLI with a registered g
 | [Logs](logs.md) | Live sandbox and gateway logs, filters, denied connections |
 | [Providers and profiles](providers-and-profiles.md) | Credentials for sandboxes, rotation and refresh, provider profiles |
 | [Templates](templates.md) | Reusable sandbox workloads and creating sandboxes from them |
+| [Secrets](secrets.md) | Write-only workspace secrets for provider refresh material |
 | [Services](services.md) | Publish sandbox HTTP ports through the gateway |
 | [Workspaces and gateway](workspaces-and-gateway.md) | Workspaces, members and roles; gateway info, settings and audit log |
 | [Configuration](configuration.md) | Every flag and environment variable, reverse proxies, running in the background |

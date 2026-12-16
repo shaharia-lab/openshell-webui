@@ -96,8 +96,26 @@ Strategies offered: **OAuth2 refresh token**, **OAuth2 client credentials**, **G
 account JWT**, **AWS STS assume role**, **GitHub App installation**, **External updater** and
 **Static (no refresh)**.
 Material names depend on the strategy and profile, for example `refresh_token`, `client_id`
-or `role_arn`. Material values are stored as secrets. The WebUI does not keep them: after
-**Save**, successful or not, the value fields are emptied, so retype them to try again.
+or `role_arn`. Material values are stored as secrets. They are write-only: the form clears them
+after every attempt, and an error never quotes them.
+
+**Material from workspace secrets** takes material from a [workspace secret](secrets.md)
+instead of a typed value: add a row, enter the material key and pick a secret. The gateway then
+reads the value from the secret at each refresh, so replacing the secret's value updates the
+provider from its next refresh.
+
+- Only secrets of the provider's workspace that have allowed refresh endpoints are listed.
+  Reveal-only secrets are not. If none qualifies, the form links to the **Secrets** page.
+- When the WebUI knows the credential's token endpoint (from the provider's own profile, with a
+  concrete token URL and no `token_url` material), secrets whose allowed endpoints do not
+  include it are shown disabled: "Not allowed for <url>". Otherwise every listed secret can be
+  picked and the gateway decides.
+- Each material key comes from one source: "A material key comes from either a value or a
+  secret, not both" and "Each secret-backed material key can appear once" are refused in the
+  form.
+- On a gateway without workspace secrets the section says so; typed material still works.
+
+CLI equivalent: `openshell provider refresh configure … --material-secret KEY=SECRET`.
 
 If no credential refreshes, the panel says so. Static credentials stay as entered until you
 update them.

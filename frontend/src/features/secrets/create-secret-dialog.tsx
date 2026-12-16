@@ -188,7 +188,8 @@ function CreateSecretForm({ gw, ws, onDone }: { gw: string; ws: string; onDone: 
         {refreshUse === 'reveal-only' && (
           <FieldDescription>
             A reveal-only secret cannot be used for provider refresh, and the WebUI cannot show it.
-            An operator with the OpenShell CLI can reveal it or add allowed endpoints later.
+            Only an operator can reveal it (an operator-only gateway call) or add allowed endpoints
+            later with the OpenShell CLI.
           </FieldDescription>
         )}
         {refreshUse === 'refresh' && <EndpointRows control={control} endpoints={endpoints} />}
