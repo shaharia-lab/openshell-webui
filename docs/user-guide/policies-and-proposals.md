@@ -204,6 +204,11 @@ Filter with **Pending**, **Approved**, **Rejected** or **All**. Each card shows:
 > [!WARNING]
 > **Approve all** skips proposals with security notes. Review those one by one.
 
+**Approve**, **Approve all** and **Undo** are available only once the WebUI has confirmed the
+sandbox has a YAML policy. While it checks they are disabled; if the policy cannot be loaded, an
+alert offers **Retry**; for a Cedar sandbox they stay disabled. **Reject**, **Clear** and
+**Edit** always work.
+
 When you **Edit** a proposal, keep exactly one rule under `network_policies`. Only its
 endpoints and binaries matter. Use it to remove binaries, methods or paths before approving.
 
