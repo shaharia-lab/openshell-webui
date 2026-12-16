@@ -467,6 +467,29 @@ describe('update outcome', () => {
     expect(getAttempt(KEY)).toMatchObject({ requestId: 'req-b', outcome: 'uncertain' })
   })
 
+  it.each([
+    ['a conflict', fail(409, 'Aborted', 'RESOURCE_VERSION_CONFLICT')],
+    [
+      'a rejection before the gateway',
+      { fail: 403, body: { error: 'the WebUI runs in read-only mode' } },
+    ],
+  ])('%s after close and reopen keeps the submitted change in the form', async (_, answer) => {
+    let release: (r: Reply) => void = () => {}
+    const held = new Promise<Reply>((r) => (release = r))
+    serve([sb(), sb(), sb({ rv: '8', env: { A: '1', B: '2' } })], [{ hold: held }])
+    renderButtons()
+    const user = userEvent.setup()
+    await openEdit(user)
+    await changeImage(user, 'img:mine')
+    await screen.findByText('Waiting for the gateway…')
+    await closeDialog(user)
+    await openEdit(user)
+    release(answer as Reply)
+    await waitFor(() => expect(screen.getByLabelText('Image')).toBeVisible())
+    expect(screen.getByLabelText('Image')).toHaveValue('img:mine')
+    await waitFor(() => expect(save()).toBeEnabled())
+  })
+
   it('a rejection before the gateway during Check outcome keeps the attempt', async () => {
     const calls = serve(
       [sb()],

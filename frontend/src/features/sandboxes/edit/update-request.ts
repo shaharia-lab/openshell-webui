@@ -186,6 +186,18 @@ export function buildUpdateRequest(
   return changed.length ? { body, changed } : null
 }
 
+/** The form values that produced `body` against `base` (the inverse of buildUpdateRequest). */
+export function valuesWithBody(base: EditBaseline, body: UpdateBody): EditValues {
+  const v = valuesOf(base)
+  return {
+    image: body.image ?? v.image,
+    argv: body.command ? (body.command.argv ?? []).map((value) => ({ value })) : v.argv,
+    environment: body.environment ? toRows(toMap(body.environment.values)) : v.environment,
+    labels: body.labels ? toRows(toMap(body.labels.values)) : v.labels,
+    annotations: body.annotations ? toRows(toMap(body.annotations.values)) : v.annotations,
+  }
+}
+
 /** What sending `field` does, for the "Will replace" summary. */
 export function replacementNote(field: EditField, body: UpdateBody): string {
   if (field === 'command' && (body.command?.argv ?? []).length === 0)

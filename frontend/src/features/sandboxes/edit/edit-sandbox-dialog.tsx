@@ -5,7 +5,7 @@ import { useForm, useWatch, type Control } from 'react-hook-form'
 import { fetchSandboxFresh, useSandboxActions } from '../use-sandbox-actions'
 import { ArgvEditor } from './argv-editor'
 import { OutcomeView } from './outcome-view'
-import { useUpdateOutcome } from './use-update-outcome'
+import { useUpdateOutcome, type Submitted } from './use-update-outcome'
 import {
   baselineOf,
   buildUpdateRequest,
@@ -15,6 +15,7 @@ import {
   resolveConflict,
   saveBlocker,
   valuesOf,
+  valuesWithBody,
   type EditBaseline,
   type EditField,
   type EditValues,
@@ -90,21 +91,48 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
   const request = buildUpdateRequest(latest, watched)
   const blocker = saveBlocker(original, latest)
 
-  /** Takes in a newer gateway state: three-way merge unless the sandbox was replaced. */
-  const mergeWith = (fresh: EditBaseline, mine: EditValues) => {
+  /**
+   * Takes in a newer gateway state: three-way merge of `mine` (built on
+   * `base`) with `fresh`, unless the sandbox was replaced or cannot be edited.
+   */
+  const mergeWith = (fresh: EditBaseline, mine: EditValues, base: EditBaseline = original) => {
     setLatest(fresh)
-    if (saveBlocker(original, fresh)) return
-    const merged = mergeOnConflict(original, mine, fresh)
+    if (saveBlocker(base, fresh)) {
+      setOriginal(base)
+      form.reset(mine)
+      return
+    }
+    const merged = mergeOnConflict(base, mine, fresh)
     form.reset(merged.values)
     setConflicts(merged.conflicts)
     setOriginal(fresh)
     setNotice(MERGED_NOTICE)
   }
 
+  /** Shows the values an attempt sent, on the baseline it was built against. */
+  const restore = (s: Submitted) => {
+    const mine = valuesWithBody(s.original, s.body)
+    setOriginal(s.original)
+    setLatest(s.original)
+    setConflicts([])
+    form.reset(mine)
+    return mine
+  }
+
   const outcome = useUpdateOutcome(gw, sandbox, {
-    onConflict: (fresh) => {
-      if (fresh) mergeWith(fresh, form.getValues())
-      else setError('The WebUI could not reload the sandbox. Close this dialog and try again.')
+    // After a close and reopen this form holds the reopened baseline, so the
+    // user's change comes from the attempt itself, never from the form.
+    onConflict: (fresh, submitted) => {
+      const base = submitted?.original ?? original
+      const mine = submitted ? valuesWithBody(submitted.original, submitted.body) : form.getValues()
+      if (fresh) mergeWith(fresh, mine, base)
+      else {
+        if (submitted) restore(submitted)
+        setError('The WebUI could not reload the sandbox. Close this dialog and try again.')
+      }
+    },
+    onRejected: (submitted) => {
+      if (submitted) restore(submitted)
     },
     onFresh: (fresh) => {
       setOriginal(fresh)

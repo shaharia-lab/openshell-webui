@@ -52,9 +52,18 @@ export type OutcomeState =
     }
   | { kind: 'replaced' }
 
+/** What an attempt sent, and the baseline it was built against. */
+export type Submitted = { body: UpdateBody; original: EditBaseline }
+
 interface OutcomeCallbacks {
-  /** A version conflict: merge the user's values with `fresh` (undefined when it could not be read). */
-  onConflict: (fresh: EditBaseline | undefined) => void
+  /**
+   * A version conflict: merge the submitted values with `fresh` (undefined
+   * when it could not be read). `submitted` is absent only if the store no
+   * longer has it; the form then merges its own values.
+   */
+  onConflict: (fresh: EditBaseline | undefined, submitted?: Submitted) => void
+  /** The WebUI refused the first send: show the submitted values again. */
+  onRejected: (submitted?: Submitted) => void
   /** Start over from `fresh`: new baseline and form values. */
   onFresh: (fresh: EditBaseline) => void
 }
@@ -125,7 +134,7 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
       // Upstream recovery from a conflict is a new conditional write.
       dropAttempt(key)
       const fresh = await readFresh()
-      cb.current.onConflict(fresh ?? undefined)
+      cb.current.onConflict(fresh ?? undefined, e.payload)
       show({ kind: 'editing' })
       return
     }
@@ -133,6 +142,7 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
     // refused Check outcome leaves the first send as uncertain as before.
     if (e.outcome === 'rejected-before-gateway' && e.mode === 'submit') {
       dropAttempt(key)
+      cb.current.onRejected(e.payload)
       show({ kind: 'editing', error: e.errorText })
       return
     }
