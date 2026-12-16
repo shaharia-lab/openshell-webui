@@ -2,7 +2,14 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 
 import { fetchSandboxFresh } from '../use-sandbox-actions'
-import { attemptKey, dropAttempt, getAttempt, transmit, useAttempt } from './attempt-store'
+import {
+  attemptKey,
+  dropAttempt,
+  expireAttempt,
+  getAttempt,
+  transmit,
+  useAttempt,
+} from './attempt-store'
 import type { AttemptEntry } from './attempt-store'
 import {
   baselineOf,
@@ -15,6 +22,7 @@ import {
   type UpdateBody,
 } from './update-request'
 import type * as pb from '@/gen/openshell'
+import type { SandboxPhase } from '@/gen/openshell'
 import { refOf } from '@/lib/sandbox'
 import { markUnsupported, markWorkloadUnsupported } from '@/lib/unsupported'
 
@@ -24,7 +32,7 @@ export type OutcomeState =
   | { kind: 'submitting' }
   | { kind: 'checking' }
   | { kind: 'unsupported'; workload: boolean }
-  | { kind: 'confirmed'; sandbox: pb.Sandbox }
+  | { kind: 'confirmed'; id: string; phase: SandboxPhase; pending: boolean }
   | {
       kind: 'unresolved'
       observation: 'pending' | 'desired-observed' | 'not-observed'
@@ -36,7 +44,8 @@ export type OutcomeState =
       kind: 'unconfirmable'
       why: 'replay-unavailable' | 'window-expired'
       observation: Observation
-      submitted: UpdateBody
+      /** What was sent, when this dialog still knows it (the store keeps no body past replay). */
+      submitted?: UpdateBody
       current?: EditBaseline
     }
   | { kind: 'replaced' }
@@ -71,6 +80,8 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
     cb.current = callbacks
   })
   const seq = useRef(0)
+  /** The body this dialog sent last, kept only while it is mounted. */
+  const submitted = useRef<{ requestId: string; body: UpdateBody } | null>(null)
 
   useEffect(() => {
     if (entry?.status !== 'settled') return
@@ -93,10 +104,9 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
   }
 
   async function reconcile(e: AttemptEntry, show: (s: OutcomeState) => void) {
-    const { body } = e.attempt
-    if (e.response) {
+    if (e.confirmed) {
       dropAttempt(key)
-      show({ kind: 'confirmed', sandbox: e.response.sandbox ?? {} })
+      show({ kind: 'confirmed', ...e.confirmed })
       return
     }
     if (e.outcome === 'conflict') {
@@ -112,6 +122,9 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
       show({ kind: 'editing', error: e.errorText })
       return
     }
+    const body =
+      e.payload?.body ??
+      (submitted.current?.requestId === e.requestId ? submitted.current.body : undefined)
     const fresh = await readFresh()
     if (fresh === null) {
       // Deleted: the update cannot apply to anything any more.
@@ -119,7 +132,15 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
       show({ kind: 'replaced' })
       return
     }
-    const observation = fresh ? observeOutcome(body, fresh, e.original) : 'not-observed'
+    const observation: Observation = !fresh
+      ? 'not-observed'
+      : body
+        ? observeOutcome(body, fresh, e.target)
+        : fresh.id !== e.target.id
+          ? 'replaced'
+          : fresh.pending
+            ? 'pending'
+            : 'not-observed'
     if (observation === 'replaced') {
       dropAttempt(key)
       show({ kind: 'replaced' })
@@ -127,7 +148,7 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
     }
     // The gateway records the update intent before it calls the driver, so
     // UNIMPLEMENTED means "unsupported" only when nothing changed at all.
-    if (e.outcome === 'unsupported' && fresh && noVisibleChange(body, e.original, fresh)) {
+    if (e.outcome === 'unsupported' && body && fresh && noVisibleChange(body, e.target, fresh)) {
       dropAttempt(key)
       const workload = touchesWorkload(body)
       if (workload) markWorkloadUnsupported(gw, ref)
@@ -139,10 +160,11 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
     const why =
       e.outcome === 'replay-unavailable'
         ? 'replay-unavailable'
-        : !canCheckOutcome(e.attempt)
+        : !e.payload || !canCheckOutcome(e)
           ? 'window-expired'
           : null
     if (why) {
+      expireAttempt(key)
       show({ kind: 'unconfirmable', why, observation, submitted: body, current: fresh })
       return
     }
@@ -166,11 +188,15 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
     /** Sends a new attempt (new request ID) for `body`, built against `baseline`. */
     submit: async (body: UpdateBody, baseline: EditBaseline): Promise<void> => {
       setLocal({ kind: 'submitting' })
-      await transmit(qc, gw, key, {
+      const { requestId, submittedAt } = newAttempt(body)
+      submitted.current = { requestId, body }
+      await transmit(qc, key, {
         gw,
         workspace: ref.workspace,
-        attempt: newAttempt(body),
-        original: baseline,
+        target: { id: baseline.id, name: baseline.name, resourceVersion: baseline.resourceVersion },
+        requestId,
+        submittedAt,
+        payload: { body, original: baseline },
         status: 'in-flight',
         mode: 'submit',
       })
@@ -179,13 +205,13 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
     checkOutcome: async (): Promise<void> => {
       const e = getAttempt(key)
       if (!e || e.status !== 'settled') return
-      if (!canCheckOutcome(e.attempt)) {
+      if (!e.payload || !canCheckOutcome(e)) {
         seq.current++
         void reconcile(e, setLocal)
         return
       }
       setLocal({ kind: 'checking' })
-      await transmit(qc, gw, key, { ...e, mode: 'check' })
+      await transmit(qc, key, { ...e, payload: e.payload, mode: 'check' })
     },
     /** After the result became unconfirmable: drop the attempt and edit from a fresh read. */
     startNewEdit: async (): Promise<void> => {

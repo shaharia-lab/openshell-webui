@@ -6,8 +6,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { DialogClose, DialogFooter } from '@/components/ui/dialog'
 import { Spinner } from '@/components/ui/spinner'
-import type { Sandbox } from '@/gen/openshell'
-import { hasPendingOperation, phaseLabel, sandboxPhase } from '@/lib/sandbox'
+import { phaseLabel } from '@/lib/sandbox'
 import { UNSUPPORTED_REASON } from '@/lib/unsupported'
 
 const PENDING_TEXT =
@@ -25,7 +24,8 @@ interface OutcomeViewProps {
   state: Exclude<OutcomeState, { kind: 'editing' }>
   onCheckOutcome: () => void
   onStartNewEdit: () => void
-  onStartNow: (sandbox: Sandbox) => void
+  /** Start the sandbox with this id. */
+  onStartNow: (id: string) => void
 }
 
 /** Everything the Edit dialog shows after Save, other than the form itself. */
@@ -72,7 +72,7 @@ export function OutcomeView({
       body = (
         <div className="space-y-3">
           <Message>{UNCONFIRMABLE_TEXT}</Message>
-          <Comparison submitted={state.submitted} current={state.current} />
+          {state.submitted && <Comparison submitted={state.submitted} current={state.current} />}
         </div>
       )
       action = (
@@ -82,13 +82,12 @@ export function OutcomeView({
       )
       break
     case 'confirmed': {
-      const s = state.sandbox
-      const phase = sandboxPhase(s)
-      if (hasPendingOperation(s)) body = <Message>{`Saved. ${PENDING_TEXT}`}</Message>
+      const { phase } = state
+      if (state.pending) body = <Message>{`Saved. ${PENDING_TEXT}`}</Message>
       else if (phase === 'SANDBOX_PHASE_STOPPED') {
         body = <Message>Saved. The sandbox is still stopped.</Message>
         action = (
-          <Button type="button" onClick={() => onStartNow(s)}>
+          <Button type="button" onClick={() => onStartNow(state.id)}>
             Start now
           </Button>
         )

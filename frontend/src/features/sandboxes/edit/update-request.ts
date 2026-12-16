@@ -299,7 +299,7 @@ export type Observation = 'replaced' | 'pending' | 'desired-observed' | 'not-obs
 export function observeOutcome(
   body: UpdateBody,
   fresh: EditBaseline,
-  original: EditBaseline,
+  original: Pick<EditBaseline, 'id'>,
 ): Observation {
   if (fresh.id !== original.id) return 'replaced'
   if (fresh.pending) return 'pending'
@@ -313,7 +313,7 @@ export function observeOutcome(
  */
 export const noVisibleChange = (
   body: UpdateBody,
-  original: EditBaseline,
+  original: Pick<EditBaseline, 'id' | 'resourceVersion'>,
   fresh: EditBaseline,
 ): boolean =>
   fresh.id === original.id &&
@@ -321,30 +321,18 @@ export const noVisibleChange = (
   fresh.resourceVersion === original.resourceVersion &&
   !observed(body, fresh).some(Boolean)
 
+/** A new update attempt: the body and a fresh request ID, stamped with its submission time. */
 export interface Attempt {
   body: UpdateBody
   requestId: string
-  fingerprint: string
   submittedAt: number
-}
-
-/** Canonical JSON with sorted keys (built as text, so any key is kept). */
-export function fingerprint(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(fingerprint).join(',')}]`
-  if (value && typeof value === 'object') {
-    const entries = Object.entries(value)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${fingerprint(v)}`).join(',')}}`
-  }
-  return JSON.stringify(value) ?? 'null'
 }
 
 export const newAttempt = (
   body: UpdateBody,
   now = Date.now(),
   newId: () => string = () => crypto.randomUUID(),
-): Attempt => ({ body, requestId: newId(), fingerprint: fingerprint(body), submittedAt: now })
+): Attempt => ({ body, requestId: newId(), submittedAt: now })
 
 /**
  * Check outcome stays available for 23 h after submission: upstream replays
@@ -353,5 +341,5 @@ export const newAttempt = (
  */
 export const CHECK_OUTCOME_WINDOW_MS = 23 * 60 * 60 * 1000
 
-export const canCheckOutcome = (a: Attempt, now = Date.now()): boolean =>
+export const canCheckOutcome = (a: { submittedAt: number }, now = Date.now()): boolean =>
   now - a.submittedAt < CHECK_OUTCOME_WINDOW_MS

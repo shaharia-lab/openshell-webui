@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { attemptKey, getAttempt } from '../edit/attempt-store'
 import { EditSandboxDialog } from '../edit/edit-sandbox-dialog'
 import { SandboxLifecycleButtons } from '../lifecycle-buttons'
 import type { Sandbox } from '@/gen/openshell'
@@ -77,9 +78,15 @@ function serve(gets: Sandbox[], updates: Reply[] = []) {
   return calls
 }
 
-function renderDialog() {
-  return renderApp(<EditSandboxDialog gw={GW} sandbox={sb()} open onOpenChange={() => {}} />)
+function renderDialog(sandbox = sb()) {
+  return renderApp(<EditSandboxDialog gw={GW} sandbox={sandbox} open onOpenChange={() => {}} />)
 }
+
+const KEY = attemptKey(GW, 'default', 'id-1')
+
+/** Everything the attempt store holds for the sandbox, Maps included. */
+const stored = () =>
+  JSON.stringify(getAttempt(KEY) ?? null, (_, v: unknown) => (v instanceof Map ? [...v] : v))
 
 /** The lifecycle buttons of a stopped sandbox, to open and close Edit like a user. */
 function renderButtons() {
@@ -342,6 +349,47 @@ describe('update outcome', () => {
     expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull()
     release(timeout)
     expect(await checkOutcome()).toBeInTheDocument()
+  })
+
+  describe('the attempt store keeps no update body longer than needed', () => {
+    const SECRET = 'SENTINEL-env-value-42'
+
+    it('successful_submission_after_dialog_unmount_keeps_no_body', async () => {
+      let release: (r: Reply) => void = () => {}
+      const held = new Promise<Reply>((r) => (release = r))
+      const secret = sb({ env: { A: SECRET } })
+      const calls = serve([secret], [{ hold: held }])
+      const { unmount } = renderDialog(secret)
+      const user = userEvent.setup()
+      await changeImage(user, 'img:new-image')
+      await screen.findByText('Waiting for the gateway…')
+      unmount()
+      release(sb({ env: { A: SECRET }, image: 'img:new-image', rv: '8' }))
+      await waitFor(() => expect(getAttempt(KEY)?.status).toBe('settled'))
+      expect(stored()).not.toContain(SECRET)
+      expect(stored()).not.toContain('img:new-image')
+      expect(stored()).toContain(String(calls[0].request_id))
+      // Reopening still shows the confirmed result.
+      renderDialog(secret)
+      expect(await screen.findByText('Saved. The sandbox is still stopped.')).toBeInTheDocument()
+    })
+
+    it('unresolved_attempt_body_is_dropped_after_the_window', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+      const secret = sb({ env: { A: SECRET } })
+      serve([secret], [timeout])
+      const { unmount } = renderDialog(secret)
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+      await changeImage(user, 'img:new-image')
+      await checkOutcome()
+      unmount()
+      expect(stored()).toContain('img:new-image') // Check outcome still possible
+      act(() => vi.advanceTimersByTime(23 * 3600_000))
+      expect(stored()).not.toContain('img:new-image')
+      expect(stored()).not.toContain(SECRET)
+      renderDialog(secret)
+      expect(await screen.findByText(/can no longer confirm the result/)).toBeInTheDocument()
+    })
   })
 
   it('a rejection before the gateway returns to editing', async () => {

@@ -257,8 +257,10 @@ on the detail page and in the **⋯** menu). It changes:
   until the page is reloaded. Reloading is the way out of an attempt that stays unresolved; you are
   then responsible for checking the sandbox yourself.
 - When the gateway can no longer confirm the result (its replay window passed, or 23 hours did),
-  the dialog shows what you submitted next to the current values (environment values masked).
-  Start a new edit if you still want the change.
+  the dialog shows the current values, and what you submitted next to them (environment values
+  masked) if the dialog stayed open. Start a new edit if you still want the change.
+- The browser keeps the values you submitted only while it may still need them: never after the
+  gateway confirmed the update, and never longer than the 23 hours.
 - **Check outcome** relies on the gateway's replay protection, which keeps results for
   `mutation_replay_window_seconds` (24 hours by default).
 - While the gateway is applying or recovering an update, **Start**, **Stop** and **Edit** are

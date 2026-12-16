@@ -166,8 +166,8 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
           state={state}
           onCheckOutcome={() => void outcome.checkOutcome()}
           onStartNewEdit={() => void outcome.startNewEdit()}
-          onStartNow={(s) => {
-            void actions.startChecked({ ...ref, id: s.metadata?.id })
+          onStartNow={(id) => {
+            void actions.startChecked({ ...ref, id })
             onDone()
           }}
         />

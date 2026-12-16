@@ -8,7 +8,6 @@ import {
   canCheckOutcome,
   CHECK_OUTCOME_WINDOW_MS,
   editSchema,
-  fingerprint,
   isSystemMetadataKey,
   mergeOnConflict,
   newAttempt,
@@ -275,13 +274,6 @@ describe('save blockers and outcome observation', () => {
     expect(canCheckOutcome(a, 23 * 3600_000 - 1)).toBe(true)
     expect(canCheckOutcome(a, 23 * 3600_000)).toBe(false)
     expect(newAttempt(body).requestId).toMatch(/^[0-9a-f-]{36}$/)
-  })
-
-  it('fingerprint is independent of key order and keeps __proto__', () => {
-    const a = { name: 'sb', image: 'x', environment: { values: JSON.parse('{"__proto__":"1"}') } }
-    const b = { environment: { values: JSON.parse('{"__proto__":"1"}') }, image: 'x', name: 'sb' }
-    expect(fingerprint(a)).toBe(fingerprint(b))
-    expect(fingerprint(a)).toContain('__proto__')
   })
 })
 
