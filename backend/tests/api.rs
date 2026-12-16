@@ -407,7 +407,8 @@ impl OpenShell for FakeGateway {
         Ok(Response::new(ListProviderProfilesResponse { profiles, next_page_token: String::new() }))
     }
 
-    /// `sso-rotate-fails` reports an error status whose text echoes a value.
+    /// `sso-rotate-fails` reports an error status whose text echoes a value;
+    /// `sso-rotate-refused` and `sso-rotate-lost` fail the call itself.
     async fn rotate_provider_credential(
         &self,
         req: tonic::Request<RotateProviderCredentialRequest>,
@@ -415,6 +416,11 @@ impl OpenShell for FakeGateway {
         let req = req.into_inner();
         self.rotate_gate.0.acquire().await.unwrap().forget();
         self.events.lock().unwrap().push(("rotate", req.provider.clone()));
+        match req.provider.as_str() {
+            "sso-rotate-refused" => return Err(Status::failed_precondition(format!("refused {SENTINEL}"))),
+            "sso-rotate-lost" => return Err(Status::unavailable(format!("connection lost {SENTINEL}"))),
+            _ => {}
+        }
         let status = if req.provider == "sso-rotate-fails" {
             ProviderCredentialRefreshStatus {
                 status: "error".into(),
@@ -1480,6 +1486,24 @@ async fn rotate_failure_reports_saved_material() {
 }
 
 #[tokio::test]
+async fn a_refused_rotation_is_a_confirmed_failure() {
+    let (h, iss) = sso_harness(false).await;
+    let poll = failed_with(&h, &iss, "sso-rotate-refused", "access_token").await;
+    assert_eq!(poll["error"], sensitive::text("oauthSavedRotateFailed"));
+    assert!(!std::fs::read_to_string(h.audit.path()).unwrap().contains(SENTINEL));
+}
+
+/// The call failed without the gateway's verdict: it may still be rotating.
+#[tokio::test]
+async fn a_rotation_without_an_answer_is_unconfirmed() {
+    let (h, iss) = sso_harness(false).await;
+    let poll = failed_with(&h, &iss, "sso-rotate-lost", "access_token").await;
+    assert_eq!(poll["error"], sensitive::text("oauthSavedRotateUnconfirmed"));
+    assert_eq!(h.fake.refresh_configs.lock().unwrap().len(), 1);
+    assert!(!std::fs::read_to_string(h.audit.path()).unwrap().contains(SENTINEL));
+}
+
+#[tokio::test]
 async fn configure_failure_is_sanitized() {
     let (h, iss) = sso_harness(false).await;
     let poll = failed_with(&h, &iss, "sso-deny", "access_token").await;
@@ -1622,9 +1646,12 @@ async fn a_rotation_past_the_budget_reports_saved_material() {
     let (h, _iss) = sso_harness(false).await;
     h.fake.rotate_gate.close();
     let err = slow_completion(&h).await.unwrap_err();
-    assert_eq!(err.0, sensitive::text("oauthSavedRotateFailed"));
+    // Not a failed rotation: the write task is still rotating.
+    assert_eq!(err.0, sensitive::text("oauthSavedRotateUnconfirmed"));
+    assert!(h.fake.rotates.lock().unwrap().is_empty());
     h.fake.rotate_gate.release(1);
     wait_for_audit(&h, "RotateProviderCredential").await;
+    assert_eq!(h.fake.rotates.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

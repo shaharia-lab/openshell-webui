@@ -73,6 +73,9 @@ export function AuthorizeDialog({
 
   const savedNotRotated =
     flow.status === 'failed' && flow.error === SANITIZED_ERROR.oauthSavedRotateFailed
+  // The first rotation may still be running: never offer another one here.
+  const rotateUnconfirmed =
+    flow.status === 'failed' && flow.error === SANITIZED_ERROR.oauthSavedRotateUnconfirmed
 
   // useOAuthFlow has no success callback: react to each terminal state once.
   const handled = useRef<string>('')
@@ -84,10 +87,10 @@ export function AuthorizeDialog({
       toast.success(flowKey ? `Authorized ${flowKey}.` : 'Authorized.')
       void qc.invalidateQueries({ queryKey: qk.gw(gw) })
       onDone()
-    } else if (savedNotRotated) {
+    } else if (savedNotRotated || rotateUnconfirmed) {
       void qc.invalidateQueries({ queryKey: qk.gw(gw) })
     }
-  }, [flow.status, flow.error, savedNotRotated, flowKey, qc, gw, onDone])
+  }, [flow.status, flow.error, savedNotRotated, rotateUnconfirmed, flowKey, qc, gw, onDone])
 
   const onValid = (v: Values) => {
     if (BUSY.includes(flow.status)) return
@@ -155,12 +158,12 @@ export function AuthorizeDialog({
           <Input {...field} id={id} autoComplete="off" spellCheck={false} />
         )}
       />
-      {savedNotRotated ? (
+      {savedNotRotated || rotateUnconfirmed ? (
         <Alert>
           <TriangleAlertIcon />
           <AlertDescription className="space-y-2">
-            <p>{SANITIZED_ERROR.oauthSavedRotateFailed}</p>
-            {flowKey && (
+            <p>{flow.error}</p>
+            {savedNotRotated && flowKey && (
               <WriteButton
                 type="button"
                 size="sm"

@@ -316,6 +316,43 @@ describe('Authorize in browser', () => {
     expect(within(dialog).queryByRole('button', { name: /Rotate now/ })).toBeNull()
   })
 
+  it('offers no retry while the first rotation is unconfirmed, and refetches the status', async () => {
+    const seen = setup({
+      flows: [
+        { status: 'completing' },
+        { status: 'failed', error: SANITIZED_ERROR.oauthSavedRotateUnconfirmed },
+      ],
+    })
+    renderApp(<ProvidersPage />, { route: '/providers' })
+    const user = userEvent.setup()
+    await openAuthorize(user)
+    await fill(user)
+    await submitAndPoll(1)
+    const before = seen.statusCalls
+    await advance(1000)
+    const dialog = screen.getByRole('dialog', { name: 'Authorize in browser' })
+    expect(
+      within(dialog).getByText(SANITIZED_ERROR.oauthSavedRotateUnconfirmed),
+    ).toBeInTheDocument()
+    expect(within(dialog).queryByText('Sign-in failed')).toBeNull()
+    expect(within(dialog).queryByRole('button', { name: /Rotate now/ })).toBeNull()
+    vi.useRealTimers()
+    await waitFor(() => expect(seen.statusCalls).toBeGreaterThan(before))
+    expect(seen.rotates).toHaveLength(0)
+  })
+
+  it('offers no retry when the save itself is unconfirmed', async () => {
+    setup({ flows: [{ status: 'failed', error: SANITIZED_ERROR.outcomeUncertain }] })
+    renderApp(<ProvidersPage />, { route: '/providers' })
+    const user = userEvent.setup()
+    await openAuthorize(user)
+    await fill(user)
+    await submitAndPoll(1)
+    const dialog = screen.getByRole('dialog', { name: 'Authorize in browser' })
+    expect(within(dialog).getByText(SANITIZED_ERROR.outcomeUncertain)).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: /Rotate now/ })).toBeNull()
+  })
+
   it('shows the fixed text for other failures', async () => {
     setup({ flows: [{ status: 'failed', error: SANITIZED_ERROR.oauthNoRefreshToken }] })
     renderApp(<ProvidersPage />, { route: '/providers' })

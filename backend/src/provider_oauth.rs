@@ -313,7 +313,8 @@ impl Completion {
         match tokio::time::timeout_at(deadline, writes).await {
             Ok(Ok(result)) => result,
             Ok(Err(_panicked)) => Err(FlowError(oauth::COMPLETION_FAILED_TEXT)),
-            Err(_late) if saved.load(Ordering::SeqCst) => Err(FlowError(text("oauthSavedRotateFailed"))),
+            // Not a failed rotation: the write task is still rotating.
+            Err(_late) if saved.load(Ordering::SeqCst) => Err(FlowError(text("oauthSavedRotateUnconfirmed"))),
             Err(_late) => Err(FlowError(text("outcomeUncertain"))),
         }
     }
@@ -355,9 +356,15 @@ impl Completion {
             credential_key: key.clone(),
             ..Default::default()
         };
+        let mut failed = "oauthSavedRotateFailed";
         let refreshed = match self.write("RotateProviderCredential", reflect::to_dynamic(&rotate, ROTATE)).await {
             // Never the gateway's text: the audit gets the generic text for its code.
-            Err(e) => Err(ApiError { message: sensitive::fixed_text("RotateProviderCredential", &e).to_owned(), ..e }),
+            Err(e) => {
+                if unconfirmed(&e) {
+                    failed = "oauthSavedRotateUnconfirmed";
+                }
+                Err(ApiError { message: sensitive::fixed_text("RotateProviderCredential", &e).to_owned(), ..e })
+            }
             Ok(res) => match reflect::from_dynamic::<RotateProviderCredentialResponse>(&res) {
                 Ok(RotateProviderCredentialResponse { status: Some(st) })
                     if st.last_error.is_empty() && st.status == "refreshed" =>
@@ -368,7 +375,7 @@ impl Completion {
             },
         };
         self.audit("RotateProviderCredential", &key, refreshed.as_ref().map(|_| ()));
-        refreshed.map_err(|_| FlowError(text("oauthSavedRotateFailed")))
+        refreshed.map_err(|_| FlowError(text(failed)))
     }
 
     async fn write(
@@ -389,6 +396,16 @@ impl Completion {
         let snap = &self.snapshot;
         self.state.audit.record(&Entry::with_target(&snap.gw, snap.ws.label(), method, target, outcome));
     }
+}
+
+/// Whether a failed write may still have run, or be running, at the gateway:
+/// it timed out, or failed with a code a broken connection also gives.
+fn unconfirmed(e: &ApiError) -> bool {
+    e.reason.as_deref() == Some("REQUEST_OUTCOME_UNCERTAIN")
+        || matches!(
+            e.grpc_code,
+            Some("DeadlineExceeded" | "Unavailable" | "Canceled" | "Unknown" | "Internal" | "DataLoss")
+        )
 }
 
 const CONFIGURE: &str = "openshell.v1.ConfigureProviderRefreshRequest";

@@ -166,6 +166,12 @@ What can happen:
 - "Refresh material was saved, but the first rotation did not complete…": the refresh token is
   stored, but the first rotation failed. Check the refresh status and press **Rotate now** (in
   the dialog or on the card) to retry.
+- "Refresh material was saved, but the first rotation had not finished or was not confirmed…":
+  the refresh token is stored and the gateway may still be rotating, so the dialog offers no
+  retry. Check the credential's refresh status on its card before you rotate again.
+- "the gateway has not confirmed the outcome of the request": the gateway did not confirm in time
+  that it saved the refresh token; the save may still finish. Check the credential's refresh
+  status before you authorize again.
 - "The provider, its profile or the gateway registration changed during sign-in. Nothing was
   saved; authorize again.": the provider was deleted and created again, its profile's token URL
   changed, or the gateway was registered again while the tab was open.

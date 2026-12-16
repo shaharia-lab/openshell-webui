@@ -19,5 +19,6 @@
   "namedOnly": "pick one workspace: secrets are per workspace",
   "oauthNoRefreshToken": "the issuer returned no refresh token. Check the client's scopes and consent settings (some issuers need offline_access in the credential's refresh scopes) and authorize again",
   "oauthSavedRotateFailed": "Refresh material was saved, but the first rotation did not complete. Check the refresh status and press Rotate now.",
+  "oauthSavedRotateUnconfirmed": "Refresh material was saved, but the first rotation had not finished or was not confirmed. Check the credential's refresh status before rotating again.",
   "oauthChanged": "The provider, its profile or the gateway registration changed during sign-in. Nothing was saved; authorize again."
 }

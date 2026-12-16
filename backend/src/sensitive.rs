@@ -63,6 +63,11 @@ pub const TEXTS: &[(&str, &str)] = &[
          Rotate now.",
     ),
     (
+        "oauthSavedRotateUnconfirmed",
+        "Refresh material was saved, but the first rotation had not finished or was not confirmed. Check the \
+         credential's refresh status before rotating again.",
+    ),
+    (
         "oauthChanged",
         "The provider, its profile or the gateway registration changed during sign-in. Nothing was saved; authorize \
          again.",
