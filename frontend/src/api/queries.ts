@@ -173,6 +173,18 @@ export const useTemplates = (gw: string, ws: string) =>
 
 export const useContainers = (enabled: boolean) =>
   useLiveQuery(qk.local('containers'), api.containers, { enabled, retry: false })
+export const useMountRoots = () => useLiveQuery(qk.local('mount-roots'), api.mountRoots)
+/** One host folder listing; browsed on demand, so no polling and no stale placeholder. */
+export const useDirs = (path: string | null) =>
+  useQuery({
+    queryKey: qk.local('dirs', { path }),
+    queryFn: () => api.dirs(path!),
+    placeholderData: undefined,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    enabled: !!path,
+  })
 export const useGatewayLog = (n: number, enabled: boolean) =>
   useLiveQuery(qk.local('gateway-log', { n }), () => api.gatewayLog(n), { enabled })
 export const useAuditLog = (n: number) => useLiveQuery(qk.audit(n), () => api.audit(n))

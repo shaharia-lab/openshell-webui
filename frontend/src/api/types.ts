@@ -98,3 +98,28 @@ export interface FileListing {
   path: string
   entries: FileEntry[]
 }
+
+/** A host folder the WebUI may offer for mounting (`--mount-root`). */
+export interface MountRoot {
+  path: string
+  label: string
+}
+
+export interface MountRoots {
+  roots: MountRoot[]
+}
+
+export interface HostDirEntry {
+  name: string
+  path: string
+  readable: boolean
+  symlink: boolean
+  hidden: boolean
+}
+
+export interface HostDirListing {
+  path: string
+  parent: string | null
+  entries: HostDirEntry[]
+  truncated: boolean
+}

@@ -1,3 +1,4 @@
+import { mountsDriverConfig, type MountRow } from './mounts'
 import type { ServiceRow } from './services'
 import type { CreateSandboxRequest, SandboxRestartPolicy, SandboxSpec } from '@/gen/openshell'
 import type { SandboxPolicy } from '@/gen/sandbox'
@@ -18,6 +19,10 @@ export interface CreateSandboxInput {
   env: KeyValue[]
   labels: KeyValue[]
   services: ServiceRow[]
+  mounts: MountRow[]
+  /** The gateway's compute driver; keys the mounts in driver_config. */
+  driver: string
+  mountsAllowed: boolean
 }
 
 /**
@@ -40,6 +45,10 @@ export function createSandboxRequest(
     if (Object.keys(limits).length) spec.template.resources = { limits }
     const env = rowsToMap(v.env)
     if (Object.keys(env).length) spec.environment = env
+    if (v.mountsAllowed) {
+      const driverConfig = mountsDriverConfig(v.driver, v.mounts)
+      if (driverConfig) spec.template.driver_config = driverConfig
+    }
     if (v.gpu) spec.resource_requirements = { gpu: v.gpuCount ? { count: Number(v.gpuCount) } : {} }
   }
   if (v.command.trim()) spec.command = shellSplit(v.command)

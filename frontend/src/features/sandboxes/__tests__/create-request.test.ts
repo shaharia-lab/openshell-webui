@@ -16,6 +16,9 @@ const input = (over: Partial<CreateSandboxInput> = {}): CreateSandboxInput => ({
   env: [{ key: 'FOO', value: 'bar' }],
   labels: [{ key: 'team', value: 'ai' }],
   services: [],
+  mounts: [],
+  driver: 'vm',
+  mountsAllowed: true,
   ...over,
 })
 
@@ -47,5 +50,25 @@ describe('createSandboxRequest', () => {
       policy: { version: 1 },
     })
     expect(body.labels).toEqual({ team: 'ai' })
+  })
+
+  const mount = { source: '/h/a', target: '/sandbox/a', readOnly: true, autoTarget: false }
+  const config = {
+    vm: { mounts: [{ type: 'bind', source: '/h/a', target: '/sandbox/a', read_only: true }] },
+  }
+
+  it('mounts_sent_without_template', () => {
+    const body = createSandboxRequest(input({ mounts: [mount] }))
+    expect(body.spec?.template?.driver_config).toEqual(config)
+  })
+
+  it('mounts_dropped_with_template', () => {
+    const body = createSandboxRequest(input({ template: 't1', mounts: [mount] }))
+    expect(body.spec?.template).toBeUndefined()
+  })
+
+  it('mounts_dropped_unless_allowed', () => {
+    const body = createSandboxRequest(input({ mounts: [mount], mountsAllowed: false }))
+    expect(body.spec?.template?.driver_config).toBeUndefined()
   })
 })

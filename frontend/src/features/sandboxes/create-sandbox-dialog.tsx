@@ -221,7 +221,16 @@ function CreateSandboxForm({
         )
         return
       }
-      const body = createSandboxRequest({ ...v, services: v.services as ServiceRow[] }, pol.policy)
+      const body = createSandboxRequest(
+        {
+          ...v,
+          services: v.services as ServiceRow[],
+          mounts: [],
+          driver: '',
+          mountsAllowed: false,
+        },
+        pol.policy,
+      )
       await create.mutateAsync({ ws: v.workspace, body })
 
       if (pol.rules.length) {
