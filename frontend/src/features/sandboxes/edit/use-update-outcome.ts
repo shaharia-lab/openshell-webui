@@ -1,0 +1,199 @@
+import { useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
+
+import { fetchSandboxFresh } from '../use-sandbox-actions'
+import { attemptKey, dropAttempt, getAttempt, transmit, useAttempt } from './attempt-store'
+import type { AttemptEntry } from './attempt-store'
+import {
+  baselineOf,
+  canCheckOutcome,
+  newAttempt,
+  noVisibleChange,
+  observeOutcome,
+  type EditBaseline,
+  type Observation,
+  type UpdateBody,
+} from './update-request'
+import type * as pb from '@/gen/openshell'
+import { refOf } from '@/lib/sandbox'
+import { markUnsupported, markWorkloadUnsupported } from '@/lib/unsupported'
+
+export type OutcomeState =
+  /** `error`: fixed text of a refusal by the WebUI itself (nothing reached the gateway). */
+  | { kind: 'editing'; error?: string }
+  | { kind: 'submitting' }
+  | { kind: 'checking' }
+  | { kind: 'unsupported'; workload: boolean }
+  | { kind: 'confirmed'; sandbox: pb.Sandbox }
+  | {
+      kind: 'unresolved'
+      observation: 'pending' | 'desired-observed' | 'not-observed'
+      canCheck: boolean
+      /** Fixed text of the last failure. */
+      errorText?: string
+    }
+  | {
+      kind: 'unconfirmable'
+      why: 'replay-unavailable' | 'window-expired'
+      observation: Observation
+      submitted: UpdateBody
+      current?: EditBaseline
+    }
+  | { kind: 'replaced' }
+
+interface OutcomeCallbacks {
+  /** A version conflict: merge the user's values with `fresh` (undefined when it could not be read). */
+  onConflict: (fresh: EditBaseline | undefined) => void
+  /** Start over from `fresh`: new baseline and form values. */
+  onFresh: (fresh: EditBaseline) => void
+}
+
+const touchesWorkload = (b: UpdateBody) =>
+  b.image !== undefined || b.command !== undefined || b.environment !== undefined
+
+/**
+ * The update state machine of the Edit dialog. Every send goes through the
+ * attempt store; an uncertain result is reconciled against a fresh read and
+ * offers only Check outcome (the identical body and request ID) until it is
+ * confirmed, the sandbox is replaced, the gateway can no longer replay it, or
+ * 23 hours pass. Nothing is ever re-sent with a new ID on its own.
+ */
+export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: OutcomeCallbacks) {
+  const qc = useQueryClient()
+  const ref = refOf(sandbox)
+  const key = attemptKey(gw, ref.workspace, sandbox.metadata?.id ?? '')
+  const entry = useAttempt(key)
+  const [local, setLocal] = useState<OutcomeState>(() =>
+    entry ? { kind: 'submitting' } : { kind: 'editing' },
+  )
+  const cb = useRef(callbacks)
+  useEffect(() => {
+    cb.current = callbacks
+  })
+  const seq = useRef(0)
+
+  useEffect(() => {
+    if (entry?.status !== 'settled') return
+    const mine = ++seq.current
+    const show = (s: OutcomeState) => {
+      if (seq.current === mine) setLocal(s)
+    }
+    void reconcile(entry, show)
+    // `reconcile` reads only stable values and refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entry])
+
+  const readFresh = async (): Promise<EditBaseline | undefined | null> => {
+    try {
+      const s = await fetchSandboxFresh(qc, gw, ref)
+      return s ? baselineOf(s) : null
+    } catch {
+      return undefined // unreadable: nothing can be observed
+    }
+  }
+
+  async function reconcile(e: AttemptEntry, show: (s: OutcomeState) => void) {
+    const { body } = e.attempt
+    if (e.response) {
+      dropAttempt(key)
+      show({ kind: 'confirmed', sandbox: e.response.sandbox ?? {} })
+      return
+    }
+    if (e.outcome === 'conflict') {
+      // Upstream recovery from a conflict is a new conditional write.
+      dropAttempt(key)
+      const fresh = await readFresh()
+      cb.current.onConflict(fresh ?? undefined)
+      show({ kind: 'editing' })
+      return
+    }
+    if (e.outcome === 'rejected-before-gateway') {
+      dropAttempt(key)
+      show({ kind: 'editing', error: e.errorText })
+      return
+    }
+    const fresh = await readFresh()
+    if (fresh === null) {
+      // Deleted: the update cannot apply to anything any more.
+      dropAttempt(key)
+      show({ kind: 'replaced' })
+      return
+    }
+    const observation = fresh ? observeOutcome(body, fresh, e.original) : 'not-observed'
+    if (observation === 'replaced') {
+      dropAttempt(key)
+      show({ kind: 'replaced' })
+      return
+    }
+    // The gateway records the update intent before it calls the driver, so
+    // UNIMPLEMENTED means "unsupported" only when nothing changed at all.
+    if (e.outcome === 'unsupported' && fresh && noVisibleChange(body, e.original, fresh)) {
+      dropAttempt(key)
+      const workload = touchesWorkload(body)
+      if (workload) markWorkloadUnsupported(gw, ref)
+      else markUnsupported(gw, 'update')
+      cb.current.onFresh(fresh)
+      show({ kind: 'unsupported', workload })
+      return
+    }
+    const why =
+      e.outcome === 'replay-unavailable'
+        ? 'replay-unavailable'
+        : !canCheckOutcome(e.attempt)
+          ? 'window-expired'
+          : null
+    if (why) {
+      show({ kind: 'unconfirmable', why, observation, submitted: body, current: fresh })
+      return
+    }
+    show({
+      kind: 'unresolved',
+      observation: observation as 'pending' | 'desired-observed' | 'not-observed',
+      canCheck: true,
+      errorText: e.errorText,
+    })
+  }
+
+  const state: OutcomeState =
+    entry?.status === 'in-flight'
+      ? entry.mode === 'check'
+        ? { kind: 'checking' }
+        : { kind: 'submitting' }
+      : local
+
+  return {
+    state,
+    /** Sends a new attempt (new request ID) for `body`, built against `baseline`. */
+    submit: async (body: UpdateBody, baseline: EditBaseline): Promise<void> => {
+      setLocal({ kind: 'submitting' })
+      await transmit(qc, gw, key, {
+        gw,
+        workspace: ref.workspace,
+        attempt: newAttempt(body),
+        original: baseline,
+        status: 'in-flight',
+        mode: 'submit',
+      })
+    },
+    /** Re-sends the identical body and request ID, while the gateway can still replay it. */
+    checkOutcome: async (): Promise<void> => {
+      const e = getAttempt(key)
+      if (!e || e.status !== 'settled') return
+      if (!canCheckOutcome(e.attempt)) {
+        seq.current++
+        void reconcile(e, setLocal)
+        return
+      }
+      setLocal({ kind: 'checking' })
+      await transmit(qc, gw, key, { ...e, mode: 'check' })
+    },
+    /** After the result became unconfirmable: drop the attempt and edit from a fresh read. */
+    startNewEdit: async (): Promise<void> => {
+      const fresh = await readFresh()
+      dropAttempt(key)
+      if (fresh) cb.current.onFresh(fresh)
+      seq.current++
+      setLocal(fresh === null ? { kind: 'replaced' } : { kind: 'editing' })
+    },
+  }
+}

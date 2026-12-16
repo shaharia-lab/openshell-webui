@@ -104,7 +104,9 @@ export function SandboxActionsMenu({ gw, sandbox }: { gw: string; sandbox: Sandb
             <>
               {startItem}
               <DropdownMenuItem
-                disabled={blocked || updateUnsupported || !canEdit(sandbox)}
+                disabled={
+                  !canWrite || actions.busy(ref, false) || updateUnsupported || !canEdit(sandbox)
+                }
                 title={updateUnsupported ? UNSUPPORTED_REASON.update : undefined}
                 onClick={() => setEditing(true)}
               >

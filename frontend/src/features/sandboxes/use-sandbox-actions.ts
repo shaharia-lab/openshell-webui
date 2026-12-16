@@ -2,6 +2,7 @@ import { useMutationState, useQueryClient, type QueryClient } from '@tanstack/re
 import { toast } from 'sonner'
 import { create } from 'zustand'
 
+import { useInFlightAttempts } from './edit/attempt-store'
 import { api } from '@/api/client'
 import { ApiError, errorMessage, isUnimplemented, lifecycleErrorText } from '@/api/errors'
 import { useRpc, type RpcVars } from '@/api/mutations'
@@ -130,6 +131,7 @@ export function useSandboxActions(gw: string) {
     select: (m) => m.state.variables as RpcVars<'StartSandbox'> | undefined,
   })
   const checking = useChecking((s) => s.keys)
+  const updating = useInFlightAttempts(gw)
 
   /** Runs the fresh check; resolves the fresh sandbox, or undefined after telling why not. */
   const check = async (ref: CheckedRef, verb: 'sent' | 'started') => {
@@ -156,10 +158,15 @@ export function useSandboxActions(gw: string) {
     start.mutateAsync({ ws: ref.workspace, body: { name: ref.name } })
 
   return {
-    /** Any lifecycle write for this sandbox is being checked or is in flight. */
-    busy: (ref: SandboxRef) =>
+    /**
+     * Any lifecycle write for this sandbox is being checked or is in flight,
+     * including an UpdateSandbox attempt unless `includeUpdate` is false (Edit
+     * stays available to show the attempt's progress).
+     */
+    busy: (ref: SandboxRef, includeUpdate = true) =>
       checking.has(refKey(gw, ref)) ||
-      inFlight.some((v) => v?.ws === ref.workspace && v?.body?.name === ref.name),
+      inFlight.some((v) => v?.ws === ref.workspace && v?.body?.name === ref.name) ||
+      (includeUpdate && updating.split('\n').includes(`${ref.workspace}\0${ref.name}`)),
     startChecked: async (ref: CheckedRef): Promise<void> => {
       const fresh = await check(ref, 'started')
       if (!fresh) return

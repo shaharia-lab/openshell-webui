@@ -222,7 +222,50 @@ Use the buttons on the detail page header or the **⋯** menu in the list.
 - **Older gateways.** On a gateway without suspend or resume, the button is disabled with an
   explanation after the first try; there is no error message.
 
-CLI equivalent: `openshell sandbox start`, `openshell sandbox stop`, `openshell sandbox delete`.
+CLI equivalent: `openshell sandbox start`, `openshell sandbox stop`, `openshell sandbox suspend`,
+`openshell sandbox resume`, `openshell sandbox delete`.
+
+## Edit a stopped sandbox
+
+**Edit** is offered on a **Stopped** sandbox with no pending gateway operation (next to **Start**
+on the detail page and in the **⋯** menu). It changes:
+
+| Field | Notes |
+|---|---|
+| **Image** | Checked against the image reference format before anything is sent, e.g. `ghcr.io/org/image:tag`, so typos never reach the gateway |
+| **Command** | One box per argument. Values are sent exactly as typed (spaces, quotes, backslashes, newlines, empty arguments); nothing is parsed like a shell. The line below is only a preview. No arguments restores the image's default command |
+| **Environment** | The sandbox's own variables. Clearing all of them removes your overrides; template defaults still apply |
+| **Labels**, **Annotations** | Your keys. Keys owned by the gateway are listed under "Managed by the gateway; kept on save." and cannot be added, changed or removed |
+
+- Only the fields you change are sent, and each one replaces the whole current value (a
+  **Will replace** list shows what will happen). **Save changes** stays disabled until something
+  changed.
+- Saving does not start the sandbox. When the gateway confirms the update and the sandbox is still
+  stopped, **Start now** is offered; it re-checks the sandbox like **Start**.
+- **Changed since you opened it.** If someone else changed the sandbox in the meantime, changes
+  that do not overlap with yours are taken in. Fields or keys you both changed are listed with
+  **Keep mine** and **Use theirs**; choose for each, then save again. If the sandbox was deleted and
+  recreated under the same name, your edits are never applied to the new one: close the dialog and
+  open **Edit** again.
+- **When the result is unknown** (a timeout, a network error, or the gateway has not finished), the
+  WebUI re-reads the sandbox and says what it sees: the gateway is still applying an update, the
+  sandbox already shows your values (which does not prove that your request set them), or nothing
+  visible. It then offers **Check outcome**, which asks the gateway about the same request (same
+  request ID and values) for up to 23 hours. The WebUI never sends the change again as a new
+  request on its own.
+- The unresolved state stays when you close and reopen the dialog or switch workspace or gateway,
+  until the page is reloaded. Reloading is the way out of an attempt that stays unresolved; you are
+  then responsible for checking the sandbox yourself.
+- When the gateway can no longer confirm the result (its replay window passed, or 23 hours did),
+  the dialog shows what you submitted next to the current values (environment values masked).
+  Start a new edit if you still want the change.
+- **Check outcome** relies on the gateway's replay protection, which keeps results for
+  `mutation_replay_window_seconds` (24 hours by default).
+- While the gateway is applying or recovering an update, **Start**, **Stop** and **Edit** are
+  disabled; it completes or recovers the update on its own. Use the OpenShell CLI for details.
+- The compute driver decides which fields it can change. If it cannot change the image, command or
+  environment of a sandbox, those fields are disabled for that sandbox and labels and annotations
+  stay editable. On a gateway without sandbox editing, **Edit** is disabled with an explanation.
 
 ## Sandbox detail page
 

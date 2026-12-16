@@ -101,7 +101,11 @@ export function SandboxLifecycleButtons({ gw, sandbox }: { gw: string; sandbox: 
             variant="outline"
             disabledReason={
               (updateUnsupported ? UNSUPPORTED_REASON.update : undefined) ??
-              blocked ??
+              (pending
+                ? PENDING_OPERATION_REASON
+                : actions.busy(ref, false)
+                  ? BUSY_REASON
+                  : undefined) ??
               (canEdit(sandbox) ? undefined : 'The sandbox must be stopped to edit it.')
             }
             onClick={() => setEditing(true)}

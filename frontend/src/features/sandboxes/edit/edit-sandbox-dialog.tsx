@@ -2,16 +2,15 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useQueryClient } from '@tanstack/react-query'
 import { useMemo, useState, type ReactNode } from 'react'
 import { useForm, useWatch, type Control } from 'react-hook-form'
-import { toast } from 'sonner'
-
-import { fetchSandboxFresh } from '../use-sandbox-actions'
+import { fetchSandboxFresh, useSandboxActions } from '../use-sandbox-actions'
 import { ArgvEditor } from './argv-editor'
+import { OutcomeView } from './outcome-view'
+import { useUpdateOutcome } from './use-update-outcome'
 import {
   baselineOf,
   buildUpdateRequest,
   editSchema,
   mergeOnConflict,
-  newAttempt,
   replacementNote,
   resolveConflict,
   saveBlocker,
@@ -21,10 +20,8 @@ import {
   type EditValues,
   type FieldConflict,
   type StrMap,
-  type UpdateBody,
 } from './update-request'
-import { classifyUpdateError, safeErrorMessage, updateErrorText } from '@/api/errors'
-import { submitValueSafe } from '@/api/value-safe'
+import { safeErrorMessage } from '@/api/errors'
 import { DialogForm, FormDialog } from '@/components/common/form-dialog'
 import { FormField } from '@/components/common/form-field'
 import { KeyValueEditor } from '@/components/common/key-value-editor'
@@ -72,6 +69,7 @@ const MERGED_NOTICE =
 function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDone: () => void }) {
   const qc = useQueryClient()
   const ref = refOf(sandbox)
+  const actions = useSandboxActions(gw)
   const [original, setOriginal] = useState<EditBaseline>(() => baselineOf(sandbox))
   const [latest, setLatest] = useState<EditBaseline>(original)
   const [conflicts, setConflicts] = useState<FieldConflict[]>([])
@@ -101,6 +99,22 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
     setNotice(MERGED_NOTICE)
   }
 
+  const outcome = useUpdateOutcome(gw, sandbox, {
+    onConflict: (fresh) => {
+      if (fresh) mergeWith(fresh, form.getValues())
+      else setError('The WebUI could not reload the sandbox. Close this dialog and try again.')
+    },
+    onFresh: (fresh) => {
+      setOriginal(fresh)
+      setLatest(fresh)
+      setConflicts([])
+      setNotice(null)
+      setError(null)
+      form.reset(valuesOf(fresh))
+    },
+  })
+  const { state } = outcome
+
   const reload = async (): Promise<EditBaseline | undefined> => {
     try {
       const fresh = await fetchSandboxFresh(qc, gw, ref)
@@ -112,32 +126,13 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
     }
   }
 
-  const send = async (body: UpdateBody, mine: EditValues) => {
-    const attempt = newAttempt(body)
-    try {
-      await submitValueSafe(qc, gw, ref.workspace, 'UpdateSandbox', {
-        ...attempt.body,
-        request_id: attempt.requestId,
-      })
-      toast.success(`Saved changes to ${ref.name}.`)
-      onDone()
-    } catch (err) {
-      if (classifyUpdateError(err) === 'conflict') {
-        const fresh = await reload()
-        if (fresh) mergeWith(fresh, mine)
-        return
-      }
-      setError(updateErrorText(err))
-    }
-  }
-
   const onSubmit = form.handleSubmit(async (mine) => {
     if (pending) return
     setPending(true)
     setError(null)
     setNotice(null)
     try {
-      // Fresh identity check before every send: same id, still editable, same version.
+      // Fresh identity check before every new attempt: same id, still editable, same version.
       const fresh = await reload()
       if (!fresh) return
       if (saveBlocker(original, fresh)) {
@@ -149,7 +144,7 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
         return
       }
       const req = buildUpdateRequest(fresh, mine)
-      if (req) await send(req.body, mine)
+      if (req) await outcome.submit(req.body, fresh)
     } finally {
       setPending(false)
     }
@@ -161,78 +156,96 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
     setConflicts((cs) => cs.filter((x) => x !== c))
   }
 
-  return (
-    <DialogForm
-      onSubmit={onSubmit}
-      submitLabel="Save changes"
-      pending={pending}
-      error={error ?? undefined}
-      submitDisabled={!request || !form.formState.isValid || conflicts.length > 0 || !!blocker}
-    >
-      {blocker && (
-        <Alert variant="destructive">
-          <AlertDescription>{blocker}</AlertDescription>
-        </Alert>
-      )}
-      {notice && !blocker && (
-        <Alert>
-          <AlertDescription>{notice}</AlertDescription>
-        </Alert>
-      )}
-      {conflicts.length > 0 && <ConflictList conflicts={conflicts} onResolve={resolve} />}
-      {workloadUnsupported && (
-        <Alert>
-          <AlertDescription>
-            This sandbox&apos;s compute driver cannot change the image, command or environment.
-            Labels and annotations can still be edited.
-          </AlertDescription>
-        </Alert>
-      )}
+  const showForm = state.kind === 'editing' || (state.kind === 'unsupported' && state.workload)
+  const shownError = error ?? (state.kind === 'editing' ? state.error : undefined)
 
-      <FormField
-        control={form.control}
-        name="image"
-        label="Image"
-        render={({ field, id, invalid }) => (
-          <Input
-            {...field}
-            id={id}
-            aria-invalid={invalid || undefined}
-            disabled={workloadUnsupported}
-            className="font-mono text-xs"
-            autoComplete="off"
-            spellCheck={false}
+  return (
+    <>
+      {!showForm && (
+        <OutcomeView
+          state={state}
+          onCheckOutcome={() => void outcome.checkOutcome()}
+          onStartNewEdit={() => void outcome.startNewEdit()}
+          onStartNow={(s) => {
+            void actions.startChecked({ ...ref, id: s.metadata?.id })
+            onDone()
+          }}
+        />
+      )}
+      <div hidden={!showForm} className="contents">
+        <DialogForm
+          onSubmit={onSubmit}
+          submitLabel="Save changes"
+          pending={pending}
+          error={shownError ?? undefined}
+          submitDisabled={!request || !form.formState.isValid || conflicts.length > 0 || !!blocker}
+        >
+          {blocker && (
+            <Alert variant="destructive">
+              <AlertDescription>{blocker}</AlertDescription>
+            </Alert>
+          )}
+          {notice && !blocker && (
+            <Alert>
+              <AlertDescription>{notice}</AlertDescription>
+            </Alert>
+          )}
+          {conflicts.length > 0 && <ConflictList conflicts={conflicts} onResolve={resolve} />}
+          {workloadUnsupported && (
+            <Alert>
+              <AlertDescription>
+                This sandbox&apos;s compute driver cannot change the image, command or environment.
+                Labels and annotations can still be edited.
+              </AlertDescription>
+            </Alert>
+          )}
+
+          <FormField
+            control={form.control}
+            name="image"
+            label="Image"
+            render={({ field, id, invalid }) => (
+              <Input
+                {...field}
+                id={id}
+                aria-invalid={invalid || undefined}
+                disabled={workloadUnsupported}
+                className="font-mono text-xs"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            )}
           />
-        )}
-      />
-      <Section title="Command">
-        <ArgvEditor control={form.control} name="argv" disabled={workloadUnsupported} />
-      </Section>
-      <Section title="Environment">
-        <fieldset disabled={workloadUnsupported} className="contents">
-          <KeyValueEditor control={form.control} name="environment" />
-        </fieldset>
-      </Section>
-      <Section title="Labels">
-        <KeyValueEditor
-          control={form.control}
-          name="labels"
-          addLabel="Add label"
-          keyPlaceholder="key"
-        />
-        <SystemKeys keys={latest.systemLabels} />
-      </Section>
-      <Section title="Annotations">
-        <KeyValueEditor
-          control={form.control}
-          name="annotations"
-          addLabel="Add annotation"
-          keyPlaceholder="key"
-        />
-        <SystemKeys keys={latest.systemAnnotations} />
-      </Section>
-      <WillReplace control={form.control} latest={latest} />
-    </DialogForm>
+          <Section title="Command">
+            <ArgvEditor control={form.control} name="argv" disabled={workloadUnsupported} />
+          </Section>
+          <Section title="Environment">
+            <fieldset disabled={workloadUnsupported} className="contents">
+              <KeyValueEditor control={form.control} name="environment" />
+            </fieldset>
+          </Section>
+          <Section title="Labels">
+            <KeyValueEditor
+              control={form.control}
+              name="labels"
+              addLabel="Add label"
+              keyPlaceholder="key"
+            />
+            <SystemKeys keys={latest.systemLabels} />
+          </Section>
+          <Section title="Annotations">
+            <KeyValueEditor
+              control={form.control}
+              name="annotations"
+              addLabel="Add annotation"
+              keyPlaceholder="key"
+            />
+            <SystemKeys keys={latest.systemAnnotations} />
+          </Section>
+          <WillReplace control={form.control} latest={latest} />
+        </DialogForm>
+      </div>
+    </>
   )
 }
 

@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterAll, afterEach, beforeAll } from 'vitest'
 
+import { resetAttempts } from '@/features/sandboxes/edit/attempt-store'
 import { resetUnsupported } from '@/lib/unsupported'
 import { resetServer, server } from './server'
 
@@ -36,6 +37,7 @@ afterEach(() => {
   cleanup()
   resetServer()
   resetUnsupported()
+  resetAttempts()
   localStorage.clear()
 })
 afterAll(() => server.close())
