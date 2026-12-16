@@ -52,10 +52,10 @@ pub struct ConnCtx {
 }
 
 /// Target-specific checks before the listener is bound.
-pub(crate) async fn precheck(_state: &AppState, _ctx: &ConnCtx, target: &Target) -> Result<(), ApiError> {
+pub(crate) async fn precheck(state: &AppState, ctx: &ConnCtx, target: &Target) -> Result<(), ApiError> {
     match target {
         Target::Tcp { .. } => Ok(()),
-        // PR 13: Target::Ssh arm
+        Target::Ssh => super::ssh::precheck_ssh(state, ctx).await,
     }
 }
 
@@ -84,7 +84,8 @@ pub(crate) async fn open_stream(
             let req = client.request(frames, None).map_err(|s| from_status(&s, target))?;
             let inbound = client.typed().forward_tcp(req).await.map_err(|s| from_status(&s, target))?.into_inner();
             Ok(Opened { inbound, gate: None })
-        } // PR 13: Target::Ssh arm (pre-steps here; set gate; park post-relay guards in ctx.guards)
+        }
+        Target::Ssh => super::ssh::open(client, ctx, target, outbound).await,
     }
 }
 

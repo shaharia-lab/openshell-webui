@@ -35,6 +35,9 @@ use openshell_webui::{
         openshell::datamodel::v1::{ObjectMeta, Provider, workspace_selector},
     },
     reflect, rpcs,
+    ssh_host_key::testing::{
+        BANNER, FINGERPRINT_A, KEY_A, KEY_B, ed25519_blob, kex_reply, kexinit, newkeys, server_hello,
+    },
     state::{self, AppState, Inner},
     workspace::Workspace,
 };
@@ -142,7 +145,28 @@ impl OpenShell for FakeGateway {
         };
         let mut sb = sandbox(&name);
         sb.status = Some(SandboxStatus { phase: phase.into(), ..Default::default() });
-        Ok(Response::new(SandboxResponse { sandbox: Some(sb), ..Default::default() }))
+        // PR 13: an id and a host key; `sb-*` names vary the SSH metadata.
+        if let Some(meta) = sb.metadata.as_mut() {
+            meta.id = format!("id-{name}");
+        }
+        if name != "sb-nokey" {
+            sb.host_key_fingerprint = FINGERPRINT_A.into();
+        }
+        let mut res = Response::new(SandboxResponse { sandbox: Some(sb), ..Default::default() });
+        let md = res.metadata_mut();
+        match name.as_str() {
+            "sb-direct" | "sb-direct-denied" | "sb-wrongkey" | "sb-routed" => {
+                md.insert("x-openshell-direct-ssh", "1".parse().unwrap());
+            }
+            "sb-badflag" => {
+                md.insert("x-openshell-direct-ssh", "true".parse().unwrap());
+            }
+            _ => {}
+        }
+        if name == "sb-routed" {
+            md.insert("x-openshell-owner", "r1".parse().unwrap());
+        }
+        Ok(res)
     }
 
     /// Only counts calls: the WebUI must never create an SSH session for a tcp forward.
@@ -163,6 +187,7 @@ impl OpenShell for FakeGateway {
         req: tonic::Request<tonic::Streaming<TcpForwardFrame>>,
     ) -> Result<Response<FrameStream>, Status> {
         use futures::StreamExt;
+        let routed = req.metadata().get("x-openshell-replica").is_some();
         let mut input = req.into_inner();
         let Some(Ok(TcpForwardFrame { payload: Some(tcp_forward_frame::Payload::Init(init)) })) = input.next().await
         else {
@@ -172,20 +197,42 @@ impl OpenShell for FakeGateway {
             Some(tcp_forward_init::Target::Tcp(t)) => t.port,
             _ => 0,
         };
+        let ssh = matches!(
+            init.target,
+            Some(tcp_forward_init::Target::Ssh(_) | tcp_forward_init::Target::DirectSshSandboxId(_))
+        );
+        let name = init.sandbox.clone();
         self.forward_inits.lock().unwrap().push(init);
-        match port {
-            9000 => return Err(Status::unauthenticated("authorization_token is required")),
-            9001 => return Err(Status::not_found(format!("sandbox {SENTINEL} not found"))),
-            9002 => return Err(Status::failed_precondition(SENTINEL)),
-            9003 => return Err(Status::unavailable(SENTINEL)),
-            9004 => std::future::pending::<()>().await,
-            _ => {}
+        // PR 13: an SSH target sends the server's handshake (in three frames), then echoes.
+        let mut prelude = Vec::new();
+        if ssh {
+            match name.as_str() {
+                "sb-direct-denied" => return Err(Status::permission_denied(SENTINEL)),
+                "sb-routed" if routed => return Err(Status::unavailable("")),
+                _ => {}
+            }
+            let key = if name == "sb-wrongkey" { KEY_B } else { KEY_A };
+            prelude = vec![[BANNER, &kexinit()].concat(), kex_reply(31, &ed25519_blob(key)), newkeys()];
+        } else {
+            match port {
+                9000 => return Err(Status::unauthenticated("authorization_token is required")),
+                9001 => return Err(Status::not_found(format!("sandbox {SENTINEL} not found"))),
+                9002 => return Err(Status::failed_precondition(SENTINEL)),
+                9003 => return Err(Status::unavailable(SENTINEL)),
+                9004 => std::future::pending::<()>().await,
+                _ => {}
+            }
         }
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         self.forward_streams.fetch_add(1, Ordering::SeqCst);
         let guard = StreamGuard(self.forward_streams.clone());
         tokio::spawn(async move {
             let _guard = guard;
+            for d in prelude {
+                if tx.send(Ok(TcpForwardFrame { payload: Some(tcp_forward_frame::Payload::Data(d)) })).await.is_err() {
+                    return;
+                }
+            }
             while let Some(Ok(frame)) = input.next().await {
                 if let Some(tcp_forward_frame::Payload::Data(d)) = frame.payload
                     && tx
@@ -1410,4 +1457,168 @@ async fn a_sandbox_being_deleted_ends_the_forward_as_gone() {
     h.fake.deleting.lock().unwrap().insert("sb".into());
     eventually(|| info(fw, &f.id).ended_at.is_some()).await;
     assert_eq!(info(fw, &f.id).last_error.as_deref(), Some(texts::SANDBOX_GONE));
+}
+
+// ---- PR 13: SSH ports ----
+
+fn ssh_req(sandbox: &str) -> StartForward {
+    StartForward {
+        gw: "fake".into(),
+        workspace: Workspace::Named("default".into()),
+        sandbox: sandbox.into(),
+        target: Target::Ssh,
+        local_port: 0,
+    }
+}
+
+fn ssh_path(sandbox: &str) -> String {
+    format!("/api/gw/fake/sandboxes/{sandbox}/forwards?workspace=default")
+}
+
+/// Reads exactly `n` bytes within 2 s.
+async fn read_n(sock: &mut tokio::net::TcpStream, n: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; n];
+    tokio::time::timeout(Duration::from_secs(2), sock.read_exact(&mut buf)).await.unwrap().unwrap();
+    buf
+}
+
+/// Reads until EOF within 2 s.
+async fn read_to_eof(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sock.read_to_end(&mut got)).await.unwrap();
+    got
+}
+
+/// Connects to an SSH port and reads the (checked) server hello.
+async fn ssh_connect(addr: &str) -> tokio::net::TcpStream {
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let hello = server_hello(KEY_A);
+    assert_eq!(read_n(&mut sock, hello.len()).await, hello);
+    sock
+}
+
+fn ssh_inits(f: &FakeGateway, sandbox: &str) -> Vec<TcpForwardInit> {
+    f.forward_inits.lock().unwrap().iter().filter(|i| i.sandbox == sandbox).cloned().collect()
+}
+
+#[tokio::test]
+async fn ssh_forward_relays_after_the_host_key_is_checked() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post(&ssh_path("sb-direct"), json!({"kind":"ssh"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["target"], json!({"kind":"ssh"}));
+    let addr = body["local_addr"].as_str().unwrap().to_owned();
+    let mut sock = ssh_connect(&addr).await;
+    assert_eq!(echo(&mut sock, b"ping").await, b"ping");
+    let init = h.fake.forward_inits.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        init,
+        TcpForwardInit {
+            sandbox: "sb-direct".into(),
+            workspace: "default".into(),
+            service_id: "webui-ssh:sb-direct".into(),
+            target: Some(tcp_forward_init::Target::DirectSshSandboxId("id-sb-direct".into())),
+            authorization_token: String::new(),
+        }
+    );
+    let entry = &h.audit.tail(1)[0];
+    assert_eq!(entry["method"], "ForwardStart");
+    let port = addr.rsplit(':').next().unwrap();
+    assert_eq!(entry["target"], json!({"sandbox":"sb-direct","target":"ssh","local_port":port}));
+}
+
+#[tokio::test]
+async fn a_denied_direct_connection_is_not_retried_with_a_session() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-direct-denied")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::DIRECT_DENIED)).await;
+    assert!(info(fw, &f.id).ended_at.is_none());
+    assert_eq!(ssh_inits(&h.fake, "sb-direct-denied").len(), 1);
+    assert_eq!(h.fake.ssh_sessions.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_wrong_host_key_never_reaches_the_client() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-wrongkey")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert_eq!(read_to_eof(&mut sock).await, [BANNER, &kexinit()].concat());
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::HOST_KEY_MISMATCH)).await;
+}
+
+#[tokio::test]
+async fn an_invalid_direct_flag_is_refused() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post(&ssh_path("sb-badflag"), json!({"kind":"ssh"}))).await;
+    assert_eq!((status, body), (StatusCode::BAD_REQUEST, json!({"error": texts::BAD_DIRECT_FLAG})));
+    assert!(h.state.forwards.list().is_empty());
+}
+
+#[tokio::test]
+async fn an_ssh_port_needs_a_published_fingerprint() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post(&ssh_path("sb-nokey"), json!({"kind":"ssh"}))).await;
+    assert_eq!((status, body), (StatusCode::BAD_REQUEST, json!({"error": texts::NO_FINGERPRINT})));
+    assert!(h.state.forwards.list().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_routed_open_is_retried_once_unrouted_without_losing_bytes() {
+    use tokio::io::AsyncWriteExt;
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-routed")).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    // Written before the stream is open: the retry must still carry it.
+    sock.write_all(b"ping").await.unwrap();
+    let hello = server_hello(KEY_A);
+    assert_eq!(read_n(&mut sock, hello.len()).await, hello);
+    assert_eq!(read_n(&mut sock, 4).await, b"ping");
+    assert_eq!(ssh_inits(&h.fake, "sb-routed").len(), 2, "one routed attempt, one unrouted retry");
+}
+
+#[tokio::test]
+async fn ssh_ports_are_refused_in_read_only_mode() {
+    let h = harness(true).await;
+    let (status, _) = send(&h.app, post(&ssh_path("sb-direct"), json!({"kind":"ssh"}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(h.state.forwards.list().is_empty());
+}
+
+#[tokio::test]
+async fn ssh_ports_share_the_forward_limit() {
+    let h = harness(false).await;
+    for _ in 0..32 {
+        h.state.forwards.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    }
+    let (status, body) = send(&h.app, post(&ssh_path("sb-direct"), json!({"kind":"ssh"}))).await;
+    assert_eq!((status, body), (StatusCode::TOO_MANY_REQUESTS, json!({"error": texts::LIMIT})));
+}
+
+#[tokio::test]
+async fn ssh_forward_ends_when_the_sandbox_stops() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), ssh_req("sb-direct")).await.unwrap();
+    let mut sock = ssh_connect(&f.local_addr).await;
+    h.fake.deleted.lock().unwrap().insert("sb-direct".into());
+    eventually(|| info(fw, &f.id).ended_at.is_some()).await;
+    assert_eq!(info(fw, &f.id).last_error.as_deref(), Some(texts::SANDBOX_GONE));
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually_refused(&f.local_addr).await;
+}
+
+#[tokio::test]
+async fn shutdown_closes_ssh_ports() {
+    let h = harness(false).await;
+    let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-direct")).await.unwrap();
+    let mut sock = ssh_connect(&f.local_addr).await;
+    h.state.forwards.shutdown().await;
+    assert!(refused(&f.local_addr).await);
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
 }
