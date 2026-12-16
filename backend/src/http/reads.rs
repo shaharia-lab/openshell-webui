@@ -16,6 +16,7 @@ use super::proto_json::ProtoJson;
 use crate::{
     error::{ApiError, ApiResult},
     gateway::Gateway,
+    sensitive,
     state::AppState,
     validate,
     workspace::Workspace,
@@ -33,6 +34,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/gw/{gw}/profiles", list("ListProviderProfiles", "profiles", true))
         .route("/api/gw/{gw}/services", list("ListServices", "services", true))
         .route("/api/gw/{gw}/templates", list("ListSandboxTemplates", "templates", true))
+        .route("/api/gw/{gw}/service-routes", scoped("GetServiceRouteSnapshot"))
         .route("/api/gw/{gw}/sandboxes/{name}", sandbox_get("GetSandbox", "name"))
         .route("/api/gw/{gw}/sandboxes/{name}/policy", sandbox_get("GetSandboxPolicyStatus", "sandbox"))
         .route("/api/gw/{gw}/sandboxes/{name}/effective-policy", get(effective_policy))
@@ -72,6 +74,20 @@ fn list(method: &'static str, items: &'static str, scoped: bool) -> MethodRouter
     get(move |State(s): State<AppState>, Path(gw): Path<String>, Query(q): Query<ScopeQuery>| async move {
         let request = if scoped { json!({ "workspace_scope": q.workspace()?.selector() }) } else { json!({}) };
         s.gateways.list_all(&gw, method, request, items).await.map(ProtoJson)
+    })
+}
+
+/// A method that takes only `{"workspace_scope"}`. Gateway errors carry a
+/// fixed text (`sensitive::sanitize`, called directly: a read is neither on
+/// the call allowlist nor audited); errors the WebUI raises itself pass through.
+fn scoped(method: &'static str) -> MethodRouter<AppState> {
+    get(move |State(s): State<AppState>, Path(gw): Path<String>, Query(q): Query<ScopeQuery>| async move {
+        let request = json!({ "workspace_scope": q.workspace()?.selector() });
+        s.gateways
+            .call_json(&gw, method, request)
+            .await
+            .map(ProtoJson)
+            .map_err(|e| if e.grpc_code.is_some() { sensitive::sanitize(method, e) } else { e })
     })
 }
 

@@ -23,9 +23,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new ApiError(`Unexpected response (${res.status} ${res.statusText})`, res.status)
   }
-  const err = body as { error?: string; code?: string } | null
+  const err = body as { error?: string; code?: string; reason?: string } | null
   if (!res.ok || (err && typeof err === 'object' && 'error' in err && err.error)) {
-    throw new ApiError(err?.error || res.statusText, res.status, err?.code)
+    throw new ApiError(err?.error || res.statusText, res.status, err?.code, err?.reason)
   }
   return body as T
 }
@@ -87,8 +87,8 @@ export const api = {
   about: () => request<About>('/api/about'),
 
   /** GET a gateway read endpoint, e.g. get(gw, 'sandboxes', { workspace }). */
-  get: <T>(gw: string, path: string, params?: Params) =>
-    request<T>(`${gwBase(gw)}/${path}${query(params)}`),
+  get: <T>(gw: string, path: string, params?: Params, init?: { signal?: AbortSignal }) =>
+    request<T>(`${gwBase(gw)}/${path}${query(params)}`, init),
 
   /** Runs an allowlisted gateway method in a workspace. */
   call: <M extends RpcMethod>(

@@ -45,7 +45,10 @@ export const defaultHandlers = [
   http.get('/api/gw/:gw/profiles', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/templates', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/services', () => HttpResponse.json({})),
+  http.get('/api/gw/:gw/service-routes', () => HttpResponse.json({ snapshot: { revision: 'r0' } })),
   http.get('/api/gw/:gw/info', () => HttpResponse.json({})),
+  http.get('/api/gw/:gw/sandboxes/:name/policy', () => HttpResponse.json({})),
+  http.get('/api/gw/:gw/sandboxes/:name/effective-policy', () => HttpResponse.json({})),
 ]
 
 export const server = setupServer(...defaultHandlers)

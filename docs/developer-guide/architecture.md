@@ -66,7 +66,7 @@ The backend does not hand-write a wrapper per gateway method:
 
 1. `backend/build.rs` compiles the protos in `backend/proto/` with tonic-prost-build and writes a descriptor set to `OUT_DIR/openshell_descriptor.bin`. It also generates a server with default stubs for tests.
 2. `backend/src/proto.rs` embeds that descriptor set as the `POOL` (`prost_reflect::DescriptorPool`).
-3. `backend/src/reflect.rs` looks up methods on `openshell.v1.OpenShell` by short name and converts proto JSON to and from `DynamicMessage`.
+3. `backend/src/reflect.rs` looks up methods by short name across `openshell.v1.OpenShell`, `openshell.v1.SandboxUpdates` and `openshell.v1.ServiceDiscovery` (`proto::SERVICES`; a name in two services is an error) and converts proto JSON to and from `DynamicMessage`. Each call goes to `/{owning service}/{method}`.
 4. `backend/src/gateway/codec.rs` defines `DynamicCodec`, a tonic codec for `DynamicMessage`. `GatewayClient::unary` and `GatewayClient::server_streaming` call any method by its descriptor.
 
 Only `ExecSandboxInteractive`, a bidirectional stream, uses the generated client (`GatewayClient::typed`).
@@ -132,11 +132,14 @@ sequenceDiagram
     C->>C: from_json, has_mask, set_workspace, clear_request_id
     C->>GW: unary call (write timeout, at least 60 s)
     GW-->>C: response or status
-    C->>A: record(method, target fields, result)
-    C-->>B: ProtoJson or {"error", "code"}
+    C->>C: sensitive::guard (fixed text for SANITIZED methods)
+    C->>A: record(method, target fields, result, reason)
+    C-->>B: ProtoJson or {"error", "code", "reason"}
 ```
 
 Read methods use the normal timeout (`--timeout-secs`) and are not audited.
+
+API errors carry `reason` from the gateway's `google.rpc.ErrorInfo` only when its domain is `openshell.nvidia.com` and the reason is in `error::KNOWN_REASONS`; otherwise there is none, and ErrorInfo metadata is never copied. Audit entries record the same `reason`. For methods in `sensitive::SANITIZED` the gateway's message never leaves the backend: the response and the audit record carry a fixed text chosen by reason, then gRPC code (method-specific texts come from `sensitive::method_text`), and a malformed body gets `invalid request body`.
 
 ### SSE watch
 
@@ -148,6 +151,19 @@ Read methods use the normal timeout (`--timeout-secs`) and are not audited.
 - A `ping` keep-alive goes out every 15 seconds.
 
 The frontend reads it with `EventSource` in `frontend/src/features/logs/use-log-stream.ts`.
+
+`GET /api/gw/{gw}/service-routes/watch?workspace=` (same file) opens `WatchServiceRoutes`. Once the request passes validation (a bad `workspace` is a 400 and an unknown gateway a 404, as on every route), the response is always `200 text/event-stream`. These events are the whole contract:
+
+| Event | `data:` | When |
+|---|---|---|
+| (unnamed) | Redacted proto JSON of `WatchServiceRoutesResponse`: `{"snapshot":{…}}`, a complete replacement | Each gateway message |
+| `error` | `{"code"}` or `{"code","reason"}` (a known reason only) | The watch could not be opened, or failed mid-stream. Terminal. |
+| `end` | `{}` | The gateway ended the stream cleanly. Terminal; never sent after `error`. |
+| `: ping` comment | | Every 15 seconds |
+
+A failure to open the stream is an event, not an HTTP error, because `EventSource` cannot read an HTTP error body, and the client must classify the failure. Neither event carries gateway text. `WatchSandbox` keeps its HTTP error on open and `{"error","code"}` error data.
+
+The frontend reads it in `frontend/src/features/services/use-service-routes.ts`, after fetching `GET /api/gw/{gw}/service-routes` (whose gateway errors carry a fixed text from `sensitive::sanitize`).
 
 ### WebSocket terminal
 
@@ -208,7 +224,7 @@ These come from the machine, not from a gateway (`backend/src/local/`):
 
 `backend/src/audit.rs` appends one JSON line per write to `$XDG_STATE_HOME/openshell-ui/audit.jsonl` (or `--audit-log`), created with mode `0600`:
 
-- Fields: `time`, `gateway`, `workspace`, `method`, `target`, `result`, `error`.
+- Fields: `time`, `gateway`, `workspace`, `method`, `target`, `result`, `error`, `reason` (only when the gateway sent a known one). For methods in `sensitive::SANITIZED`, `error` is the fixed text, never the gateway's message.
 - `target` keeps only identifying fields (`name`, `sandbox`, `provider`, `chunk_id`, ...) and nested `metadata.name`. A replaced `policy` is logged as `replaced`; `merge_operations` as a count. Bodies and credentials are never written.
 - A failure to write the log is logged, not returned, so it never hides the outcome of a call that already ran.
 - `GET /api/audit?n=` returns the last entries.

@@ -58,4 +58,23 @@ describe('api client', () => {
     server.use(http.get('/api/gateways', () => new HttpResponse('<html>', { status: 502 })))
     await expect(api.gateways()).rejects.toThrow(/Unexpected response \(502/)
   })
+
+  it('the client keeps the reason', async () => {
+    server.use(
+      http.get('/api/gw/:gw/conflicted', () =>
+        HttpResponse.json(
+          { error: 'm', code: 'Aborted', reason: 'RESOURCE_VERSION_CONFLICT' },
+          { status: 409 },
+        ),
+      ),
+      http.get('/api/gw/:gw/missing', () => HttpResponse.json({ error: 'x' }, { status: 404 })),
+    )
+    const err = await api.get('gw', 'conflicted').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).reason).toBe('RESOURCE_VERSION_CONFLICT')
+    expect((err as ApiError).code).toBe('Aborted')
+    const err2 = await api.get('gw', 'missing').catch((e: unknown) => e)
+    expect(err2).toBeInstanceOf(ApiError)
+    expect((err2 as ApiError).reason).toBeUndefined()
+  })
 })

@@ -5,6 +5,7 @@ import { useForm } from 'react-hook-form'
 import { z } from 'zod'
 
 import { refreshHealth } from './refresh-health'
+import { STRATEGIES } from './refresh-strategies'
 import { useRpc } from '@/api/mutations'
 import { useGwCall } from '@/api/queries'
 import { useConfirm } from '@/components/common/confirm-context'
@@ -32,26 +33,6 @@ import type { ProviderCredentialRefreshStrategy } from '@/gen/openshell'
 import { enumLabel, formatDateTime } from '@/lib/format'
 import { configRowsSchema, rowsToMap } from '@/lib/validation'
 
-const STRATEGIES: { value: ProviderCredentialRefreshStrategy; label: string }[] = [
-  {
-    value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_REFRESH_TOKEN',
-    label: 'OAuth2 refresh token',
-  },
-  {
-    value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS',
-    label: 'OAuth2 client credentials',
-  },
-  {
-    value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GOOGLE_SERVICE_ACCOUNT_JWT',
-    label: 'Google service account JWT',
-  },
-  {
-    value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_AWS_STS_ASSUME_ROLE',
-    label: 'AWS STS assume role',
-  },
-  { value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_EXTERNAL', label: 'External updater' },
-  { value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_STATIC', label: 'Static (no refresh)' },
-]
 const strategyLabel = (s?: string) => enumLabel(s, 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_')
 
 interface CredentialRefreshSheetProps {

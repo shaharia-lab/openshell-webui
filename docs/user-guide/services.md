@@ -15,6 +15,10 @@ gateway URL. The gateway routes requests to that port while the sandbox is ready
 - A local gateway returns `openshell.localhost` URLs, such as
   `http://my-sandbox--web.openshell.localhost:<port>/`. A remote gateway returns HTTPS URLs on
   its listener.
+- A current gateway can return two addresses: an **Application** address (the configured public
+  address) and a **Gateway** address (routed through the gateway). The WebUI shows both, labelled,
+  when they differ, and one **Gateway** address when they are the same. An older gateway returns
+  one URL, shown as before. Neither address means the service is healthy.
 
 > [!WARNING]
 > Service routes do not use OIDC or CLI login. The application in the sandbox is responsible for
@@ -26,18 +30,48 @@ gateway URL. The gateway routes requests to that port while the sandbox is ready
 
 Open **Services** in the sidebar. The table lists the exposed services in the selected workspace.
 
-| Column | Shows |
-|---|---|
-| **Service** | The service name, or **(unnamed)** |
-| **Sandbox** | Click to open the sandbox |
-| **Workspace** | Only with **All workspaces** |
-| **Port** | The port inside the sandbox |
-| **URL** | Opens in a new tab. The copy icon copies it |
-| **Authorization** | **Strip** or **Bearer passthrough** |
+| Column            | Shows                                                                                                                                                                                    |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Service**       | The service name, or **(unnamed)**                                                                                                                                                       |
+| **Sandbox**       | Click to open the sandbox                                                                                                                                                                |
+| **Workspace**     | Only with **All workspaces**                                                                                                                                                             |
+| **Port**          | The port inside the sandbox                                                                                                                                                              |
+| **URL**           | The service address, or its **Application** and **Gateway** addresses. An `http` or `https` address opens in a new tab; any other address is shown as text only. The copy icon copies it |
+| **Authorization** | **Strip** or **Bearer passthrough**                                                                                                                                                      |
 
 Type in **Filter services** to filter the list.
 
 CLI equivalent: `openshell service list`.
+
+## Service routes
+
+Below the services table, the **Routes** section lists the service routes the gateway reports as installed by sandbox supervisors. It is shown in every workspace mode, including **All workspaces**.
+
+| Column          | Shows                                                                                                                            |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| **Workspace**   | The route's workspace                                                                                                            |
+| **Sandbox**     | Click to open the sandbox                                                                                                        |
+| **Name**        | The service name, or **(unnamed)**                                                                                               |
+| **Hostname**    | The hostname the supervisor serves the route under                                                                               |
+| **Endpoint**    | The supervisor endpoint, as `host:port`                                                                                          |
+| **Fresh until** | A refresh hint from the gateway, not the route's lifetime. Marked **(expired)** once it has passed. Hidden when no route has one |
+
+- Endpoints are supervisor TLS endpoints, not browser URLs, so hostnames and endpoints are plain text, never links.
+- A listed route means a sandbox supervisor installed it. It does not mean the application behind it is healthy.
+
+The list updates live: every update from the gateway replaces the whole list. While the connection is up and has delivered the routes, the section shows a **Live** badge. When the gateway ends a watch, the WebUI reconnects at once; until the new watch delivers, the badge gives way to **Last updated**.
+
+If the connection drops, the routes stay on screen, dimmed, with **Disconnected, data may be stale.** and **Last updated** with the time of the last update. The WebUI reconnects on its own, waiting 1 second and then up to 30 seconds between attempts, and fetches the routes again each time. A route fetch that takes longer than 15 seconds, a watch that does not open within 15 seconds, and a watch that stays open for more than 90 seconds without the gateway ending it are each treated as stalled and reconnected the same way.
+
+Some errors stop the section instead. The routes are cleared and it does not retry on its own:
+
+| Message                                                                                   | Cause                                                                                                                                          | What to do                                                                                                                                                                                                                                       |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| This gateway does not report service routes.                                              | The gateway is older than service discovery                                                                                                    | Upgrade the gateway to see routes; the rest of the page works as before                                                                                                                                                                          |
+| Service discovery is not enabled on this gateway, or a service route could not be listed. | The gateway runs without the supervisor app listener, or a sandbox's service hostname cannot be formed (for example longer than 63 characters) | Enable the supervisor app listener on the gateway, or fix or remove the service with the bad hostname. Once routes were shown, this condition only marks them stale and the page keeps reconnecting. Otherwise, select **Retry** after fixing it |
+| You don't have permission to view service routes here.                                    | Your identity has no access to routes in this workspace. **All workspaces** needs a platform grant on the gateway                              | Pick a single workspace, or ask a gateway admin for access                                                                                                                                                                                       |
+| The gateway did not accept the WebUI's credentials.                                       | The CLI credentials the WebUI uses were refused                                                                                                | Sign in again with the OpenShell CLI, then reload the page                                                                                                                                                                                       |
+| The gateway rejected the route request.                                                   | The gateway refused the request                                                                                                                | Reload the page; pick another workspace                                                                                                                                                                                                          |
 
 ## Expose a service when you create a sandbox
 
@@ -73,10 +107,10 @@ From a sandbox's **Overview** tab:
 1. In the **Services** card, click **Expose**.
 2. Fill in the fields below and click **Expose**.
 
-| Field | What it does | Default |
-|---|---|---|
-| **Service name** | Optional name. Empty is the sandbox's unnamed service | Empty |
-| **Port** | The loopback port inside the sandbox | none |
+| Field                    | What it does                                                   | Default                        |
+| ------------------------ | -------------------------------------------------------------- | ------------------------------ |
+| **Service name**         | Optional name. Empty is the sandbox's unnamed service          | Empty                          |
+| **Port**                 | The loopback port inside the sandbox                           | none                           |
 | **Authorization header** | What the gateway does with the caller's `Authorization` header | **Strip Authorization header** |
 
 After you click **Expose**, a notification shows the service URL.
@@ -85,10 +119,10 @@ CLI equivalent: `openshell service expose my-sandbox 8080 web`.
 
 ## Authorization modes
 
-| Mode in the WebUI | CLI value | What happens |
-|---|---|---|
-| **Strip Authorization header** | default | The gateway removes the incoming `Authorization` header before the request reaches the sandbox |
-| **Pass bearer token through** | `bearer-passthrough` | The gateway forwards one valid `Bearer` credential unchanged. Use it when the application does its own authentication |
+| Mode in the WebUI              | CLI value            | What happens                                                                                                          |
+| ------------------------------ | -------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| **Strip Authorization header** | default              | The gateway removes the incoming `Authorization` header before the request reaches the sandbox                        |
+| **Pass bearer token through**  | `bearer-passthrough` | The gateway forwards one valid `Bearer` credential unchanged. Use it when the application does its own authentication |
 
 With bearer passthrough, a missing credential reaches the application so it can respond itself.
 Duplicate, Basic and malformed credentials fail with `400 Bad Request`.
