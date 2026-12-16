@@ -346,7 +346,9 @@ function ConfigureForm({
     // Picks may have gone stale since they were made (list refetched, credential
     // or material changed): check them against what is known now. Unknown
     // compatibility still passes; the gateway decides.
-    const problems = secretMaterialProblems(v, secrets.data?.secrets, resolved)
+    // A successful list may omit the empty repeated field: that is known empty.
+    const listed = secrets.isSuccess ? (secrets.data.secrets ?? []) : undefined
+    const problems = secretMaterialProblems(v, listed, resolved)
     if (problems.length) {
       for (const p of problems)
         setError(`secretMaterial.${p.index}.secret`, { message: p.message }, { shouldFocus: true })

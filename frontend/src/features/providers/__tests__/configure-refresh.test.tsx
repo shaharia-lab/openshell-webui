@@ -486,6 +486,24 @@ describe('Configure refresh with workspace secrets', () => {
       expect(seen.configures).toHaveLength(0)
     })
 
+    it('treats a successful list without a secrets field as empty', async () => {
+      // Protobuf JSON may omit an empty repeated field: `{}` is a known-empty list.
+      const seen = setup({ secrets: { team: [secret('ok', [TOKEN_URL])] } })
+      const { client } = renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await addSecretRow(user, 'client_secret')
+      await user.click((await openPicker(user))[0])
+      server.use(http.get('/api/gw/:gw/secrets', () => HttpResponse.json({})))
+      await act(() => client.refetchQueries({ queryKey: ['gw'] }))
+      await screen.findByText(/No secret in this workspace can be used for refresh/)
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      expect(
+        await screen.findByText('ok is no longer a refresh secret in this workspace.'),
+      ).toBeInTheDocument()
+      expect(seen.configures).toHaveLength(0)
+    })
+
     it('refuses a selected secret that is no longer refresh-eligible', async () => {
       const secrets = { team: [secret('ok', [TOKEN_URL])] }
       const seen = setup({ secrets })
