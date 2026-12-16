@@ -51,6 +51,8 @@ const HOST: &str = "127.0.0.1:8787";
 const CSRF: &str = "test-csrf-token";
 /// A fake value the fake gateway echoes in errors; it must never reach the browser or the audit log.
 const SENTINEL: &str = "SENTINEL-not-a-real-secret-7";
+/// Like `SENTINEL`, echoed only by a failed `RevokeSshSession`.
+const REVOKE_SENTINEL: &str = "REVOKE-not-a-real-secret-8";
 
 /// A gateway that implements just enough methods for the tests and records
 /// the write requests it receives.
@@ -189,6 +191,7 @@ impl OpenShell for FakeGateway {
             "sb-denied" => return Err(Status::permission_denied(SENTINEL)),
             "sb-replaced" => sandbox_id = "id-other".into(),
             "sb-badsession" => token = format!("bad token;{n}"),
+            "sb-revokefail" => token = format!("SSHTOKEN-not-a-real-secret-revokefail-{n}"),
             _ => return Err(Status::unimplemented("not in the fake")),
         }
         self.ssh_tokens.lock().unwrap().push(token.clone());
@@ -206,11 +209,17 @@ impl OpenShell for FakeGateway {
         }))
     }
 
+    /// Records the token; for a token of `sb-revokefail`, then fails with a
+    /// message that echoes it.
     async fn revoke_ssh_session(
         &self,
         req: tonic::Request<RevokeSshSessionRequest>,
     ) -> Result<Response<RevokeSshSessionResponse>, Status> {
-        self.ssh_revokes.lock().unwrap().push(req.into_inner().token);
+        let token = req.into_inner().token;
+        self.ssh_revokes.lock().unwrap().push(token.clone());
+        if token.contains("revokefail") {
+            return Err(Status::internal(format!("cannot revoke {token} {REVOKE_SENTINEL}")));
+        }
         Ok(Response::new(RevokeSshSessionResponse { outcome: DeletionOutcome::Completed.into() }))
     }
 
@@ -248,7 +257,7 @@ impl OpenShell for FakeGateway {
                 return Err(Status::unauthenticated("invalid session token"));
             }
             match name.as_str() {
-                "sb-fwdfail" => return Err(Status::internal(SENTINEL)),
+                "sb-fwdfail" => return Err(Status::internal(format!("bad token {token} {SENTINEL}"))),
                 "sb-hang" => std::future::pending::<()>().await,
                 _ => {}
             }
@@ -1933,7 +1942,7 @@ async fn session_tokens_never_reach_responses_logs_or_the_audit_log() {
     let h = harness(false).await;
     let mut bodies = String::new();
     let mut ids = Vec::new();
-    for sb in ["sb-ssh", "sb-denied", "sb-fwdfail", "sb-badsession"] {
+    for sb in ["sb-ssh", "sb-denied", "sb-fwdfail", "sb-badsession", "sb-revokefail"] {
         let (status, text) = send_text(&h.app, post(&ssh_path(sb), json!({"kind":"ssh"}))).await;
         assert_eq!(status, StatusCode::OK, "{sb}: {text}");
         let v: Value = serde_json::from_str(&text).unwrap();
@@ -1941,7 +1950,8 @@ async fn session_tokens_never_reach_responses_logs_or_the_audit_log() {
         ids.push(v["id"].as_str().unwrap().to_owned());
         let addr = v["local_addr"].as_str().unwrap().to_owned();
         for _ in 0..3 {
-            if sb == "sb-ssh" {
+            // A failed revoke does not end the connection.
+            if matches!(sb, "sb-ssh" | "sb-revokefail") {
                 let mut sock = ssh_connect(&addr).await;
                 assert_eq!(echo(&mut sock, b"ping").await, b"ping");
             } else {
@@ -1950,7 +1960,7 @@ async fn session_tokens_never_reach_responses_logs_or_the_audit_log() {
             }
         }
     }
-    eventually(|| h.fake.ssh_tokens.lock().unwrap().len() == 9 && revoked_once_each(&h.fake)).await;
+    eventually(|| h.fake.ssh_tokens.lock().unwrap().len() == 12 && revoked_once_each(&h.fake)).await;
     let (_, text) = send_text(&h.app, get("/api/forwards")).await;
     bodies.push_str(&text);
     for id in &ids {
@@ -1966,7 +1976,8 @@ async fn session_tokens_never_reach_responses_logs_or_the_audit_log() {
     assert!(!log.is_empty(), "nothing was logged: the capture is not working");
     assert!(log.contains("TRACE"), "trace events were not captured");
     assert!(!h.fake.ssh_tokens.lock().unwrap().is_empty(), "no tokens were issued");
-    for needle in ["SSHTOKEN-", "bad token;", SENTINEL] {
+    assert_eq!(log.matches("could not revoke an SSH session token").count(), 3, "each failed revoke is warned about");
+    for needle in ["SSHTOKEN-", "bad token;", SENTINEL, REVOKE_SENTINEL] {
         assert!(!bodies.contains(needle), "an HTTP body contains {needle}");
         assert!(!audit.contains(needle), "the audit log contains {needle}");
         assert!(!log.contains(needle), "the log contains {needle}");
