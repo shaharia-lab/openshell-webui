@@ -32,7 +32,11 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/gateway/oidc_token.rs` | `TokenState` and `token_state`: the OIDC token file's state, bounded read, symlink refused; the client's bearer token comes from the same parser |
 | `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls |
 | `src/gateway/codec.rs` | `DynamicCodec` for `DynamicMessage` |
-| `src/gateway/mod.rs` | `Gateways`: connection pool, `call`, `call_json`, `list_all` |
+| `src/gateway/mod.rs` | `Gateways`: connection pool, `call`, `call_json`, `list_all`, `forget` (drops a cached client after a registry write, so a re-added name re-dials) |
+| `src/gateway/endpoint.rs` | Endpoint, name and OIDC field rules for `gateway add`; fixed error texts that never echo input |
+| `src/gateway/cli_metadata.rs` | `CliMetadata`: the CLI's `metadata.json` format, byte for byte (fixtures in `testdata/` from upstream's serializer) |
+| `src/gateway/local_tls.rs` | Finds the local gateway package's client TLS bundle, as CLI `--local` |
+| `src/gateway/registry_ops.rs` | `add` (with rollback), `remove` and `set_default`, each inside one `transaction_exclusive`; `remove` first cancels a pending `gateway-login:{name}` flow; `probe`, the reachability check (one `Health` call, fresh client, 5 s) |
 | `src/oauth/` | Browser sign-in: `discover` (OIDC discovery), PKCE S256, the code exchange, and `Flows`, the in-memory flow store with keys, deadlines and single completion |
 | `src/local/` | `docker.rs` container stats, `gateway_log.rs` local gateway log, `command.rs` CLI runner |
 | `src/http/mod.rs` | Router, layers, security headers, CSP |
@@ -44,6 +48,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/http/files.rs` | File browser routes |
 | `src/http/local.rs` | Local containers and gateway log routes |
 | `src/http/oauth.rs` | `GET /callback` (static pages) and the flow status route |
+| `src/http/registry.rs` | Gateway add, remove and set-default routes |
 | `src/http/proto_json.rs` | `ProtoJson`, the redacting response type |
 | `src/http/assets.rs` | Embedded frontend and SPA fallback |
 
@@ -51,12 +56,14 @@ Keep domain logic outside `http/` so you can test it without HTTP. Handlers stay
 
 ### OAuth flows and registry writes
 
-PR 6 adds no route that starts a flow or writes the registry; features do that from their own write routes (which check `--read-only`, pass the guard and audit). A feature builds a `FlowSpec` (discovery, client id, scopes, extras, optional `key`, `on_tokens`, optional `on_failure`) and calls `s.oauth.start`, which returns `{flow_id, authorize_url}` for the browser.
+The OAuth and registry-writer foundation has no route of its own that starts a flow or writes the registry; features do that from their own write routes (the gateway registry routes in `http/registry.rs` are one) (which check `--read-only`, pass the guard and audit). A feature builds a `FlowSpec` (discovery, client id, scopes, extras, optional `key`, `on_tokens`, optional `on_failure`) and calls `s.oauth.start`, which returns `{flow_id, authorize_url}` for the browser.
 
 - Lifecycle: `Pending → Exchanging → Completing → Succeeded | Failed`, or `Pending → Expired | Cancelled`. Only `Pending` has the 120 s deadline; the exchange has 10 s and `on_tokens` 60 s. Finished flows stay visible for 60 s. A 5 s sweep expires flows nobody polls.
 - At most 8 non-terminal flows and one non-terminal flow per key (`provider-oauth:{gw}:{workspace}:{provider}:{credential_key}`, `gateway-login:{name}`). A new start cancels an older pending flow with the same key and is refused (409) while that key is completing. `cancel_key` cancels a pending flow or marks a completing one so it ends `cancelled`.
 - `on_failure` fires once, with a fixed text, whenever a flow ends without `on_tokens` running to completion. Hooks never run under the store lock.
 - `cancel_key` cannot stop an `on_tokens` that is already running, so a handler calls `oauth::flow_cancelled()` inside its registry transaction, right before it commits, and writes nothing when it is true. Without that check, a logout that lands during a login completion would be undone. A panicking `on_tokens` ends the flow `failed` ("the sign-in could not be completed") and frees its key.
+- `Health`, `CreateSshSession`, `RevokeSshSession` and `ForwardTcp` are never added to `rpcs.rs`: the backend calls them from domain modules only (`registry_ops::probe` uses `Health`). A test in `rpcs.rs` pins this.
+- Gateway add, remove and set-default (`registry_ops`) run in `transaction_exclusive(name)`, so they serialize with gateway login and logout. Registry locks are not re-entrant: never open a second transaction in the same task.
 - Registry changes go through `s.registry_writer.transaction(name)` (or `transaction_exclusive` for create, remove and `active_gateway`); the guard holds the locks until it drops.
 
 ## API routes
@@ -70,6 +77,9 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/oauth/flows/{id}` | `oauth.rs` | `{status: pending\|completing\|succeeded\|failed\|expired\|cancelled, error?}`; 404 `unknown sign-in` for unknown or malformed ids |
 | `GET /api/about` | `calls.rs` | WebUI version, CLI version, update check |
 | `GET /api/gateways` | `reads.rs` | Registered gateways |
+| `POST /api/gateways` | `registry.rs` | Add: `{endpoint, name?, mode: plaintext\|mtls\|oidc, issuer?, client_id?, audience?, scopes?, set_default (default true)}` → 201 `{gateway, reachable, warning?, env_override?}`. Unknown `mode` → 400 (Cloudflare edge text); body errors → a fixed 400. Audit `GatewayAdd` with `auth_mode` and the canonical endpoint only |
+| `DELETE /api/gateways/{name}` | `registry.rs` | Remove → 204. Audit `GatewayRemove` |
+| `POST /api/gateways/{name}/default` | `registry.rs` | Set `active_gateway` → `{active, env_override?}`. Audit `GatewaySelect` |
 | `GET /api/gw/{gw}/health` | `reads.rs` | `Health` |
 | `GET /api/gw/{gw}/whoami` | `reads.rs` | `GetCurrentUser` |
 | `GET /api/gw/{gw}/info` | `reads.rs` | `GetGatewayInfo` |

@@ -31,6 +31,7 @@ The WebUI also reads these standard variables:
 |---|---|
 | `XDG_CONFIG_HOME` | Where the OpenShell CLI registry is: `$XDG_CONFIG_HOME/openshell`, by default `~/.config/openshell` |
 | `OPENSHELL_GATEWAY` | Which gateway counts as active, instead of the CLI's `active_gateway` file. The UI selects it on first load. |
+| `OPENSHELL_LOCAL_TLS_DIR` | Where **Add gateway** in mTLS mode looks for the local gateway package's client certificates, as `openshell gateway add --local`. Default `$XDG_STATE_HOME/openshell/tls`, else `~/.local/state/openshell/tls` |
 | `XDG_STATE_HOME` | Base of the default audit log path, by default `~/.local/state` |
 | `DOCKER_HOST` | Which Docker engine to ask for container stats (see [Docker engine](#docker-engine)) |
 | `RUST_LOG` | Server log verbosity, for example `RUST_LOG=debug`. Default `info`. |
@@ -182,7 +183,7 @@ docker run --rm --name openshell-webui \
 |---|---|
 | `--network host` | A local gateway listens on `127.0.0.1` only. The WebUI still listens on loopback. |
 | `--user "$(id -u):$(id -g)"` | Lets the WebUI read your mTLS key, which is `0600` |
-| `-v ~/.config/openshell:...:ro` | The CLI registry and credentials, read-only (CLI configuration writes are off) |
+| `-v ~/.config/openshell:...:ro` | The CLI registry and credentials, read-only (CLI configuration writes are off: the gateway dialogs show the `openshell gateway` command to run on the host) |
 | `-v openshell-webui-state:...` | Keeps the audit log across restarts |
 
 The image has no `docker`, `openshell`, `brew` or `journalctl`. So the **Overview** has no

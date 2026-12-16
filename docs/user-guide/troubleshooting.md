@@ -46,7 +46,9 @@ or with a different `HOME`.
 
 **Fix:**
 
-1. Register the gateway with the CLI: `openshell gateway add <endpoint>`.
+1. Register the gateway: select **Add gateway** on the **Overview** page (see
+   [Manage gateways](workspaces-and-gateway.md#manage-gateways)), or run
+   `openshell gateway add <endpoint>`.
 2. Check that `openshell gateway list` shows it, and that
    `~/.config/openshell/gateways/<name>/metadata.json` exists.
 3. In Docker, check that you mounted `~/.config/openshell` to `/home/app/.config/openshell`.
@@ -54,6 +56,19 @@ or with a different `HOME`.
 
 If the page says **Could not read the gateway registry**, the directory exists but the WebUI
 user cannot read it. Fix the permissions or run the WebUI as the CLI user.
+
+### The CLI registry is read-only here
+
+**Symptom:** **Add gateway**, **Remove…** or **Set as CLI default** shows an `openshell gateway`
+command instead of changing anything, or an API call returns
+`the OpenShell CLI configuration is not writable by the WebUI`.
+
+**Cause:** the WebUI cannot write `~/.config/openshell`: the Docker image mounts it read-only
+(`:ro`), the WebUI user has no write permission, or the directory is (or contains) a symbolic
+link.
+
+**Fix:** copy the command and run it on the host, or run the WebUI as the CLI user with a
+writable config directory. See [Configuration](configuration.md#browser-sign-in-and-cli-registry-writes).
 
 ### Gateway unreachable or unhealthy
 
