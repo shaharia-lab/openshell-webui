@@ -64,7 +64,16 @@ export function AuthorizeDialog({
   // again: the profile may change during the sign-in.
   const [flowKey, setFlowKey] = useState<string>()
   const rotate = useRpc(gw, 'RotateProviderCredential', {
-    success: (_, v) => `${v.body.credential_key} rotated.`,
+    onSuccess: (res, v) => {
+      const key = v.body.credential_key
+      if (res.status?.status === 'refreshed' && !res.status.last_error) {
+        toast.success(`${key} rotated.`)
+      } else {
+        toast.warning(`The gateway did not confirm that ${key} was rotated.`, {
+          description: "Check the credential's refresh status before rotating again.",
+        })
+      }
+    },
   })
   const { control, handleSubmit } = useForm<Values>({
     resolver: zodResolver(schema),
@@ -111,7 +120,7 @@ export function AuthorizeDialog({
     <DialogForm
       onSubmit={(e) => void handleSubmit(onValid)(e)}
       submitLabel={flow.status === 'completing' ? 'Finishing…' : 'Authorize'}
-      submitDisabled={BUSY.includes(flow.status)}
+      submitDisabled={BUSY.includes(flow.status) || rotate.isPending}
     >
       <FormField
         control={control}
@@ -169,7 +178,13 @@ export function AuthorizeDialog({
                 size="sm"
                 variant="outline"
                 disabled={rotate.isPending}
-                onClick={() => rotate.mutate({ ws, body: { provider, credential_key: flowKey } })}
+                // Any answer outdates this alert; the card shows the new status.
+                onClick={() =>
+                  rotate.mutate(
+                    { ws, body: { provider, credential_key: flowKey } },
+                    { onSuccess: onDone },
+                  )
+                }
               >
                 <RefreshCwIcon /> Rotate now
               </WriteButton>

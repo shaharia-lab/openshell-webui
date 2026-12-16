@@ -19,6 +19,8 @@ interface Setup {
   flows?: object[]
   /** `credential_key` of each start's answer (default SSO_TOKEN); undefined omits it. */
   startKeys?: (string | undefined)[]
+  /** The answer to a manual rotation (default: refreshed). */
+  rotateAnswer?: () => Response | Promise<Response>
 }
 
 function setup(o: Setup = {}) {
@@ -63,7 +65,7 @@ function setup(o: Setup = {}) {
     ),
     http.post('/api/gw/:gw/call/RotateProviderCredential', async ({ request }) => {
       seen.rotates.push(await request.json())
-      return HttpResponse.json({ status: { status: 'refreshed' } })
+      return o.rotateAnswer?.() ?? HttpResponse.json({ status: { status: 'refreshed' } })
     }),
   )
   return seen
@@ -255,6 +257,60 @@ describe('Authorize in browser', () => {
     await user.click(within(dialog).getByRole('button', { name: /Rotate now/ }))
     await waitFor(() => expect(seen.rotates).toHaveLength(1))
     expect(seen.rotates[0]).toEqual({ provider: 'sso', credential_key: 'SSO_TOKEN' })
+  })
+
+  async function failedRotation(rotateAnswer?: Setup['rotateAnswer']) {
+    const seen = setup({
+      flows: [{ status: 'failed', error: SANITIZED_ERROR.oauthSavedRotateFailed }],
+      rotateAnswer,
+    })
+    renderApp(<ProvidersPage />, { route: '/providers' })
+    const user = userEvent.setup()
+    await openAuthorize(user)
+    await fill(user)
+    await submitAndPoll(1)
+    vi.useRealTimers()
+    await user.click(screen.getByRole('button', { name: /Rotate now/ }))
+    await waitFor(() => expect(seen.rotates).toHaveLength(1))
+  }
+  const authorizeDialog = () => screen.queryByRole('dialog', { name: 'Authorize in browser' })
+
+  it('closes after a confirmed manual rotation', async () => {
+    await failedRotation()
+    await waitFor(() => expect(authorizeDialog()).toBeNull())
+    expect(success).toHaveBeenCalledWith('SSO_TOKEN rotated.')
+  })
+
+  it('closes without claiming success when a manual rotation is not confirmed', async () => {
+    const warning = vi.spyOn(toast, 'warning')
+    await failedRotation(() => HttpResponse.json({ status: { status: 'refresh_in_progress' } }))
+    await waitFor(() => expect(authorizeDialog()).toBeNull())
+    expect(success).not.toHaveBeenCalled()
+    expect(warning).toHaveBeenCalledWith(
+      'The gateway did not confirm that SSO_TOKEN was rotated.',
+      { description: "Check the credential's refresh status before rotating again." },
+    )
+  })
+
+  it('keeps Rotate now after a refused manual rotation', async () => {
+    await failedRotation(() =>
+      HttpResponse.json({ error: 'no', code: 'FailedPrecondition' }, { status: 400 }),
+    )
+    await waitFor(() => expect(screen.getByRole('button', { name: /Rotate now/ })).toBeEnabled())
+    expect(authorizeDialog()).toBeInTheDocument()
+  })
+
+  it('blocks a new sign-in while a manual rotation runs', async () => {
+    let answer = () => {}
+    await failedRotation(
+      () =>
+        new Promise<Response>((resolve) => {
+          answer = () => resolve(HttpResponse.json({ status: { status: 'refreshed' } }))
+        }),
+    )
+    expect(screen.getByRole('button', { name: 'Authorize' })).toBeDisabled()
+    answer()
+    await waitFor(() => expect(authorizeDialog()).toBeNull())
   })
 
   it('keeps the key the backend resolved when the profile changes during sign-in', async () => {
