@@ -8,7 +8,7 @@ The WebUI speaks the gateway's gRPC API directly. Its only copy of that API is f
 
 | File in `backend/proto/` | Package |
 |---|---|
-| `openshell.proto` | `openshell.v1`, the `OpenShell` service |
+| `openshell.proto` | `openshell.v1`, services `OpenShell`, `SandboxUpdates`, `ServiceDiscovery` |
 | `datamodel.proto` | `openshell.datamodel.v1` |
 | `sandbox.proto` | `openshell.sandbox.v1` (policy) |
 | `options.proto` | `openshell.options.v1` (the `secret` annotation) |
