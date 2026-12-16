@@ -121,7 +121,9 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
       show({ kind: 'editing' })
       return
     }
-    if (e.outcome === 'rejected-before-gateway') {
+    // Only a first send that the WebUI refused proves nothing was admitted; a
+    // refused Check outcome leaves the first send as uncertain as before.
+    if (e.outcome === 'rejected-before-gateway' && e.mode === 'submit') {
       dropAttempt(key)
       show({ kind: 'editing', error: e.errorText })
       return

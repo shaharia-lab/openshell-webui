@@ -411,6 +411,21 @@ describe('update outcome', () => {
     })
   })
 
+  it('a rejection before the gateway during Check outcome keeps the attempt', async () => {
+    const calls = serve(
+      [sb()],
+      [timeout, { fail: 403, body: { error: 'the WebUI runs in read-only mode' } }],
+    )
+    renderDialog()
+    const user = userEvent.setup()
+    await changeImage(user)
+    await user.click(await checkOutcome())
+    expect(await screen.findByText(/The WebUI runs in read-only mode\./)).toBeInTheDocument()
+    expect(await checkOutcome()).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull()
+    expect(getAttempt(KEY)?.requestId).toBe(calls[0].request_id)
+  })
+
   it('a rejection before the gateway returns to editing', async () => {
     const calls = serve(
       [sb()],
