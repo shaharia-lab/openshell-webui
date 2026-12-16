@@ -5,7 +5,7 @@ use std::{collections::HashSet, net::SocketAddr, ops::Deref, sync::Arc, time::Du
 use crate::{
     about::Updates,
     audit::AuditLog,
-    gateway::{Gateways, registry_write::RegistryWriter},
+    gateway::{Gateways, login::LoginEpochs, registry_write::RegistryWriter},
     local::{docker::Docker, gateway_log::LogSource},
     oauth,
 };
@@ -28,6 +28,8 @@ pub struct Inner {
     pub oauth: oauth::Flows,
     /// The only writer of the OpenShell CLI registry.
     pub registry_writer: RegistryWriter,
+    /// Per-gateway logout counters that stop a login started before a logout.
+    pub login_epochs: LoginEpochs,
 }
 
 #[derive(Clone)]
