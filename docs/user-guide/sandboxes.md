@@ -255,6 +255,49 @@ CLI equivalent: `openshell sandbox provider attach`, `openshell sandbox provider
 The **Services** card lists the HTTP ports published for this sandbox, with their URLs.
 **Expose** adds one. See [Services](services.md).
 
+### SSH port
+
+**Open SSH port** in the **Port forwards** card gives the sandbox a local port that plain `ssh`
+and VS Code Remote-SSH can use without the CLI, as `openshell ssh-proxy` does. Confirm the dialog;
+the card then shows the command, for example:
+
+```sh
+ssh -p 41022 sandbox@127.0.0.1
+```
+
+> [!WARNING]
+> While the port is open, any program or user on the machine running the WebUI can open a shell
+> in the sandbox through it, without a password.
+
+For VS Code Remote-SSH, add a host to `~/.ssh/config` and connect to it:
+
+```text
+Host my-sandbox
+  HostName 127.0.0.1
+  Port 41022
+  User sandbox
+```
+
+The card also shows the sandbox's host key fingerprint (`SHA256:...`). Your first connection asks
+you to trust the key: check that the fingerprint `ssh` prints matches. The WebUI checks it too, and
+closes a connection whose host key does not match the fingerprint the gateway published.
+
+Local ports are reused. If `ssh` reports "REMOTE HOST IDENTIFICATION HAS CHANGED" for a port that
+belonged to another sandbox before, remove the old entry and connect again:
+
+```sh
+ssh-keygen -R "[127.0.0.1]:41022"
+```
+
+The port ends when you click **Stop**, when the sandbox stops or is deleted, and when the WebUI
+exits. For an entry that survives all of that, use the `ProxyCommand` block from
+`openshell sandbox ssh-config <name>` instead of a fixed port.
+
+A gateway that publishes no host key for the sandbox cannot be checked, so the button is disabled;
+use `openshell sandbox connect` from the CLI.
+
+CLI equivalent: `openshell ssh-proxy`, `openshell sandbox connect`.
+
 ### Conditions and tool endpoints
 
 **Conditions** lists the status conditions the gateway reports: type, status, reason, message

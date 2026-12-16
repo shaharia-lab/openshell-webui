@@ -26,7 +26,8 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/exec.rs` | Non-interactive exec over `ExecSandboxInteractive` with chunked stdin |
 | `src/sandbox_fs.rs` | Sandbox file operations on top of `exec` |
 | `src/files.rs` | `tail` of a local file |
-| `src/forward/` | Port forwarding: `mod.rs` targets, texts and limits; `conn.rs` one connection (`open_stream`, `relay`); `registry.rs` `Forwards` (listeners, health loop, stop, shutdown) |
+| `src/forward/` | Port forwarding: `mod.rs` targets, texts and limits; `conn.rs` one connection (`open_stream`, `relay`); `registry.rs` `Forwards` (listeners, health loop, stop, shutdown); `ssh.rs` the SSH arm (lookup, session grant); `replica.rs` replica routing (`open_routed`) |
+| `src/ssh_host_key.rs` | SSH host key fingerprints and `HostKeyGate`, the inbound gate of SSH ports |
 | `src/about.rs` | WebUI and CLI versions, cached latest-release check |
 | `src/gateway/registry.rs` | Reads the CLI gateway registry |
 | `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls |
@@ -128,7 +129,17 @@ A port forward is a `127.0.0.1` listener; each accepted connection opens one `Fo
 - A new arm also adds an arm to `precheck`, which `Forwards::start` runs before binding the listener, and may set `Opened.gate`, an `InboundGate` that inspects every inbound chunk before it reaches the local socket.
 - `open_stream` may be dropped at any `.await` (stop and shutdown race it against the forward's token). Work that must run after the relay, such as revoking a session, is a guard parked in `ConnCtx.guards` right after the resource is acquired. Its `Drop` spawns the async part on `ConnCtx.tasks`, so `Forwards::shutdown` waits for it, at most 3 s.
 - A secret, such as a session token, lives only inside the arm. It is never stored in `Target` or `ForwardInfo`, logged, audited or put in an error. Errors are the fixed texts in `forward::texts`; `from_status` classifies a gateway status without keeping its message.
-- Replica routing (the CLI's `x-openshell-want-owner` / `x-openshell-replica` headers and one unrouted retry) is not implemented. The reflection `GetSandbox` call drops response metadata, so the owner is unknown; an unrouted retry would need a fresh outbound channel, but `open_stream` takes one; and the headers only matter behind a multi-replica edge proxy, which the WebUI's registry entries do not use. The seam is an optional replica field in `ConnCtx`, set by the health loop.
+
+The `Ssh` arm (`forward/ssh.rs`) works like the CLI's `ssh-proxy`. Per connection it makes a typed `GetSandbox` call (the `x-openshell-direct-ssh` flag and the `x-openshell-owner` replica are response metadata, which the reflection client drops). With direct SSH it opens `ForwardTcp` with `direct_ssh_sandbox_id`; a denied direct connection is never retried with a session. Otherwise it calls `CreateSshSession`, opens `ForwardTcp` with target `ssh` and the token, and revokes the token right after the open, also when the open failed. Its inbound side passes `ssh_host_key::HostKeyGate`, which fails the chunk that completes a key exchange reply whose Ed25519 host key does not hash to the published fingerprint. `precheck` refuses a sandbox without a published fingerprint before the bind.
+
+The session token lives only in `forward::ssh::Grant`:
+
+- `Grant` derives nothing (no `Debug`, `Clone`, `Display` or `Serialize`). The token is moved out of `CreateSshSessionResponse` in the statement that receives it, and no session response, init frame or revoke request is ever logged or formatted.
+- The grant is parked in `ConnCtx.guards` before the next `.await` after `CreateSshSession` returns.
+- Right after the open, `revoke_spawned` takes the token and spawns `RevokeSshSession` (2 s timeout) on `ConnCtx.tasks`, so cancelling the wait does not cancel the revoke.
+- `Drop` revokes any token still held, so a stop or shutdown at any later point revokes it exactly once. A cancellation while `CreateSshSession` itself is in flight leaves a session the WebUI never learned about, as with the CLI; the gateway's session TTL (24 h by default) is the backstop.
+
+Replica routing is implemented for SSH only: `replica::open_routed` sends the open to the owner replica (`x-openshell-replica`) and retries once unrouted when no gateway received it, without losing outbound bytes (they flow only after an open succeeded). A tcp follow-up can call the same `open_routed` from the `Tcp` arm.
 
 Limits: 32 running forwards, 64 connections per forward, 256 in total, 8 concurrent stream openings per forward. Every await of a connection or health task is raced against the forward's cancellation token, so stop and shutdown never wait on a slow gateway.
 

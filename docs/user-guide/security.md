@@ -62,6 +62,14 @@ itself listens on. They have no authentication of their own: any process on the 
 the WebUI can connect to a forwarded port, as with the CLI's `openshell forward service`. Gateway
 errors about a forward are shown as fixed texts, never the gateway's own message.
 
+An [SSH port](sandboxes.md#ssh-port) is a port forward to the sandbox's SSH server, which accepts
+any connection that reaches it: while the port is open, any program or user on this machine can
+open a shell in the sandbox through it, as the WebUI's gateway identity. The WebUI asks you to
+confirm before it opens one. The SSH session tokens it uses stay in the backend: each is used for
+one connection, revoked right after the connection's stream opens, and never shown, logged or
+written to the audit log. The WebUI also checks the sandbox's SSH host key against the fingerprint
+the gateway publishes and closes a connection that does not match.
+
 ## Read-only mode
 
 Start with `--read-only` (or `OPENSHELL_UI_READ_ONLY=true`) and the server refuses every
