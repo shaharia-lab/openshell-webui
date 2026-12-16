@@ -30,6 +30,8 @@ import { ImageRef } from '@/components/common/truncated-text'
 import { WriteButton } from '@/components/common/write-button'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table'
+import { AddGatewayDialog } from '@/features/gateway-registry/add-gateway-dialog'
+import { renderGatewayLogin } from '@/features/gateway-registry/login-slot'
 import { CreateSandboxDialog } from '@/features/sandboxes/create-sandbox-dialog'
 import { useScope } from '@/hooks/use-scope'
 import { isReady, sandboxHref, sandboxPhase } from '@/lib/sandbox'
@@ -48,6 +50,7 @@ export default function OverviewPage() {
   const containers = useContainers(!!gateway?.local)
   const navigate = useNavigate()
   const [creating, setCreating] = useState(false)
+  const [addingGateway, setAddingGateway] = useState(false)
 
   const list = sandboxes.data?.sandboxes ?? []
   const recent = [...list]
@@ -185,9 +188,19 @@ export default function OverviewPage() {
         title="Gateways"
         description="Every gateway registered in the OpenShell CLI. Click one to switch to it."
         flush
+        actions={
+          <WriteButton size="sm" variant="outline" onClick={() => setAddingGateway(true)}>
+            <PlusIcon /> Add gateway
+          </WriteButton>
+        }
       >
         <GatewaysTable />
       </Section>
+      <AddGatewayDialog
+        open={addingGateway}
+        onOpenChange={setAddingGateway}
+        loginAction={renderGatewayLogin}
+      />
 
       {gateway?.local && (
         <Section
