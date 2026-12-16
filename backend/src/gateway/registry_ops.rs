@@ -532,14 +532,14 @@ mod tests {
 
     #[tokio::test]
     async fn rollback_keeps_a_directory_it_did_not_create() {
-        // A directory holding only files the WebUI does not know (a CLI edge token).
+        // A directory holding only files the WebUI does not know (the CLI's last sandbox).
         let r = reg();
         fs::create_dir_all(r.gw("openshell")).unwrap();
-        fs::write(r.gw("openshell").join("edge_token"), "fake-edge-token").unwrap();
+        fs::write(r.gw("openshell").join("last_sandbox"), "default/sb-1").unwrap();
         let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
         let e = add(&r.gws, &r.w, &[], v, true).await.unwrap_err();
         assert_eq!(e.message, NO_TLS);
-        assert_eq!(fs::read_to_string(r.gw("openshell").join("edge_token")).unwrap(), "fake-edge-token");
+        assert_eq!(fs::read_to_string(r.gw("openshell").join("last_sandbox")).unwrap(), "default/sb-1");
         assert!(!r.gw("openshell").join("metadata.json").exists());
     }
 
@@ -782,6 +782,43 @@ mod tests {
         for f in ["metadata.json", "oidc_login_prompt_required", "edge_token", "cf_token"] {
             assert!(!r.gw("gw-1").join(f).exists(), "{f}");
         }
+    }
+
+    #[tokio::test]
+    async fn add_refuses_a_name_with_leftover_credentials() {
+        for f in CREDENTIALS {
+            let r = reg();
+            existing_mtls(&r, "gw-1");
+            let leftover = r.gw("gw-1").join(f);
+            fs::write(&leftover, "fake-leftover").unwrap();
+            fs::write(r.tmp.path().join("active_gateway"), "gw-2").unwrap();
+            let v = || validated(json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "gw-1"}));
+            let e = add(&r.gws, &r.w, &[], v(), true).await.unwrap_err();
+            let want = RegistryWriteError::LeftoverCredentials;
+            assert_eq!((e.status, e.message.as_str()), (StatusCode::CONFLICT, want.text()), "{f}");
+            assert!(!r.gw("gw-1").join("metadata.json").exists(), "{f}");
+            assert_eq!(fs::read_to_string(&leftover).unwrap(), "fake-leftover");
+            assert_eq!(r.active().as_deref(), Some("gw-2"));
+            assert_existing_mtls(&r, "gw-1");
+
+            fs::remove_file(&leftover).unwrap();
+            add(&r.gws, &r.w, &[], v(), true).await.unwrap();
+            assert!(r.gw("gw-1").join("metadata.json").is_file(), "{f}");
+            assert_existing_mtls(&r, "gw-1");
+        }
+    }
+
+    #[tokio::test]
+    async fn readd_after_an_incomplete_remove_is_refused() {
+        let r = reg();
+        registered(&r, "gw-1").await;
+        let token = r.gw("gw-1").join("oidc_token.json");
+        fs::create_dir(&token).unwrap();
+        assert_eq!(remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap_err().message, REMOVE_INCOMPLETE);
+        let v = validated(json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "gw-1"}));
+        let e = add(&r.gws, &r.w, &[], v, false).await.unwrap_err();
+        assert_eq!(e.message, RegistryWriteError::LeftoverCredentials.text());
+        assert!(r.gws.registry().list().unwrap().is_empty());
     }
 
     #[cfg(unix)]

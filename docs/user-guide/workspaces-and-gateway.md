@@ -142,8 +142,9 @@ certificates.
 
 If the WebUI reports **the gateway was removed, but some of its files could not be deleted**,
 the gateway is no longer registered, but a stored token may be left. Delete `oidc_token.json`,
-`oidc_login_prompt_required`, `edge_token` and `cf_token` in that directory, if present, before
-you add a gateway with the same name.
+`oidc_login_prompt_required`, `edge_token` and `cf_token` in that directory, if present. Until
+then the WebUI refuses to add a gateway with the same name, so a new gateway never uses an old
+one's token. `openshell gateway add` in a terminal does not check this.
 
 If the removed gateway was selected in the WebUI, the WebUI switches to the CLI's active
 gateway, or the first one.

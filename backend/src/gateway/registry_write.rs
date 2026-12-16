@@ -71,6 +71,7 @@ pub enum RegistryWriteError {
     NotWritable,
     NotFound,
     Exists,
+    LeftoverCredentials,
     Symlink,
     InvalidName,
     Io,
@@ -83,6 +84,11 @@ impl RegistryWriteError {
             RegistryWriteError::NotWritable => "the OpenShell CLI configuration is not writable by the WebUI",
             RegistryWriteError::InvalidName => "invalid gateway name",
             RegistryWriteError::Exists => "a gateway with this name already exists",
+            RegistryWriteError::LeftoverCredentials => {
+                "files of an earlier gateway with this name are left in its directory in the OpenShell CLI configuration \
+                 and may hold its sign-in tokens; delete oidc_token.json, oidc_login_prompt_required, edge_token and \
+                 cf_token there, then add the gateway again"
+            }
             RegistryWriteError::NotFound => "gateway is not registered",
             RegistryWriteError::Symlink => {
                 "refusing to write through a symbolic link in the OpenShell CLI configuration"
@@ -96,7 +102,9 @@ impl RegistryWriteError {
         match self {
             RegistryWriteError::NotWritable => StatusCode::FORBIDDEN,
             RegistryWriteError::InvalidName => StatusCode::BAD_REQUEST,
-            RegistryWriteError::Exists | RegistryWriteError::Symlink => StatusCode::CONFLICT,
+            RegistryWriteError::Exists | RegistryWriteError::LeftoverCredentials | RegistryWriteError::Symlink => {
+                StatusCode::CONFLICT
+            }
             RegistryWriteError::NotFound => StatusCode::NOT_FOUND,
             RegistryWriteError::Io | RegistryWriteError::NotExclusive => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -436,11 +444,20 @@ impl RegistryTxn {
         if std::fs::symlink_metadata(&meta).is_ok() {
             return Err(RegistryWriteError::Exists);
         }
+        // The new registration would sign in with the old one's token.
+        for p in CLI_CREDENTIALS.map(|f| dir.join(f)) {
+            match std::fs::symlink_metadata(&p) {
+                Ok(_) => return Err(RegistryWriteError::LeftoverCredentials),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(&p, &e)),
+            }
+        }
         create_dir_0700(&dir)
     }
 
     /// Creates the gateway directory (0700) if missing. `Exists` only when
-    /// `metadata.json` exists. Exclusive transactions only.
+    /// `metadata.json` exists; `LeftoverCredentials` when it does not but a
+    /// file in [`CLI_CREDENTIALS`] does. Exclusive transactions only.
     pub fn create_gateway(&self) -> Result<(), ApiError> {
         Ok(self.try_create_gateway()?)
     }
