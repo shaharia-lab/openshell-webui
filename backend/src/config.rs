@@ -40,6 +40,11 @@ pub struct Config {
     /// Never ask GitHub for the latest release (the sidebar's update notice).
     #[arg(long, env = "OPENSHELL_UI_NO_UPDATE_CHECK", action = ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
     pub no_update_check: bool,
+
+    /// Loopback inference endpoints the Providers page may ask for their models (off when empty).
+    #[arg(long = "model-discovery-endpoint", env = "OPENSHELL_UI_MODEL_DISCOVERY_ENDPOINTS",
+          value_delimiter = ',', value_parser = crate::models::parse_allowlist_entry)]
+    pub model_discovery_endpoint: Vec<SocketAddr>,
 }
 
 impl Config {

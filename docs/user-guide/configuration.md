@@ -18,6 +18,7 @@ Each flag can also be set with its environment variable. A flag on the command l
 | `--allowed-host <host>` | `OPENSHELL_UI_ALLOWED_HOSTS` | none | Extra `Host` header values to accept, for a reverse proxy. Repeat the flag or separate values with commas. |
 | `--timeout-secs <n>` | `OPENSHELL_UI_TIMEOUT` | `20` | Timeout for one gateway call, in seconds |
 | `--no-update-check` | `OPENSHELL_UI_NO_UPDATE_CHECK` | off | Never ask GitHub for the latest release |
+| `--model-discovery-endpoint <127.0.0.1:port>` | `OPENSHELL_UI_MODEL_DISCOVERY_ENDPOINTS` | none (off) | Loopback inference endpoints the Providers page may ask for their models (see [Model discovery](#model-discovery)). Repeat the flag or separate values with commas. |
 | `--help`, `--version` | none | | Print help or the version |
 
 The on/off variables accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off`, for example
@@ -91,6 +92,33 @@ available**.
 To know that, the backend asks GitHub's API for the latest release. It asks at most once
 every six hours, or 30 minutes after a failed check. The request carries no gateway data.
 Turn it off with `--no-update-check`.
+
+## Model discovery
+
+The **Model** column on the Providers page can show which models a local inference server
+serves, such as llama.cpp on your machine. This is off by default. To turn it on, list the
+endpoints the WebUI may contact:
+
+```bash
+openshell-webui --model-discovery-endpoint 127.0.0.1:8080
+# or several:
+OPENSHELL_UI_MODEL_DISCOVERY_ENDPOINTS=127.0.0.1:8080,127.0.0.1:11434 openshell-webui
+```
+
+- For a provider whose profile points at a local endpoint on one of these ports, the WebUI sends
+  `GET http://<entry>/v1/models`, without credentials, proxies or redirects, and shows the
+  models it reports.
+- Entries must be literal loopback addresses: `127.0.0.1:<port>` or `[::1]:<port>`. Anything
+  else, such as `localhost:8080` or a port of `0`, stops the WebUI at startup.
+- A provider's profile only chooses among the listed endpoints; it never adds one.
+- This is a separate request from your machine, authorized by this list. It does not reproduce
+  OpenShell's network policy enforcement.
+- In a container, loopback is the container's own, so the WebUI cannot reach a server on the
+  host. Run the container with `--network host` (see [Docker image](#docker-image)).
+- The page reads this setting when it loads. Reload the page after restarting the WebUI with a
+  different list.
+
+See [The Providers page](providers-and-profiles.md#model) for what the column shows.
 
 ## Docker engine
 

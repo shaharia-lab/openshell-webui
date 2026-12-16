@@ -4,6 +4,8 @@
 export interface Session {
   csrf_token: string
   read_only: boolean
+  /** Whether the operator allowlisted endpoints for the Providers page's Model column. */
+  model_discovery: boolean
 }
 
 /** The WebUI's own version, the local OpenShell CLI's, and the latest release. */
@@ -98,3 +100,19 @@ export interface FileListing {
   path: string
   entries: FileEntry[]
 }
+
+/** Whether a model is in memory, as reported by its server; `unknown` unless it says so. */
+export type ModelStatus = 'loaded' | 'loading' | 'unloaded' | 'unknown'
+
+export interface ModelInfo {
+  id: string
+  status: ModelStatus
+  /** Context window in tokens, when the server reports it. */
+  context?: number
+}
+
+/** GET /api/gw/{gw}/providers/{name}/models: what the Model column shows. */
+export type ProviderModelsResult =
+  | { source: 'endpoint'; server: 'llamacpp' | 'ollama' | 'openai-compatible'; models: ModelInfo[] }
+  | { source: 'unsupported'; reason: string }
+  | { source: 'unreachable'; reason: string }

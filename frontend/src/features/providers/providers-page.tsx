@@ -9,6 +9,7 @@ import {
 import { useMemo, useState } from 'react'
 
 import { CredentialRefreshSheet } from './credential-refresh-sheet'
+import { ModelCell } from './model-cell'
 import { providerRefreshHealth } from './refresh-health'
 import { CreateProviderDialog, UpdateProviderDialog } from './provider-dialogs'
 import { useRpc } from '@/api/mutations'
@@ -71,6 +72,12 @@ export default function ProvidersPage() {
         id: 'type',
         header: 'Type',
         meta: { className: 'hidden @lg/table:table-cell' },
+      }),
+      col.display({
+        id: 'model',
+        header: 'Model',
+        cell: ({ row }) => <ModelCell gw={gw} ws={ws} provider={row.original} />,
+        meta: { className: 'hidden @lg/table:table-cell max-w-[22rem]' },
       }),
       col.display({
         id: 'refresh',

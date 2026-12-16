@@ -7,6 +7,7 @@ use crate::{
     audit::AuditLog,
     gateway::Gateways,
     local::{docker::Docker, gateway_log::LogSource},
+    models::ModelDiscovery,
 };
 
 pub struct Inner {
@@ -23,6 +24,8 @@ pub struct Inner {
     pub write_timeout: Duration,
     /// The latest-release lookup behind the sidebar's update notice.
     pub updates: Updates,
+    /// Model lookups for the Providers page (off without an allowlist).
+    pub models: ModelDiscovery,
 }
 
 #[derive(Clone)]

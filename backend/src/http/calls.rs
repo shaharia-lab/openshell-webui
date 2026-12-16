@@ -34,7 +34,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn session(State(s): State<AppState>) -> Json<Value> {
-    Json(json!({ "csrf_token": s.csrf_token, "read_only": s.read_only }))
+    Json(json!({ "csrf_token": s.csrf_token, "read_only": s.read_only, "model_discovery": s.models.enabled() }))
 }
 
 #[derive(Deserialize)]

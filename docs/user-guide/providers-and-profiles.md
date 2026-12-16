@@ -24,6 +24,7 @@ For details, see Providers and Provider Profiles in the
 |---|---|
 | **Name** | The provider name |
 | **Type** | Its profile ID |
+| **Model** | For a local inference provider, the models its endpoint serves (see [Model](#model)); otherwise the configured `model` value or `—` |
 | **Refresh** | How automatic credential refresh is doing (see below), or `—` when nothing refreshes |
 | **Workspace** | Only in the **All workspaces** view |
 | **Credentials** | Credential key names, never values |
@@ -45,6 +46,41 @@ The **Refresh** badge shows the worst credential of the provider. Select it to o
 > [!NOTE]
 > Secret values never reach the browser. After you save a credential, the WebUI cannot show
 > it again. Where a secret field appears in a response, it reads `[redacted]`.
+
+### Model
+
+For a provider whose profile points at an inference server on this machine, such as
+llama.cpp on `host.openshell.internal:8080`, the **Model** column shows the models the server
+reports, for example `● gemma-4-E4B-it-GGUF:Q4_0 · 32k ctx`. It shows the first loaded model
+(else the first one) with the part of its ID after the last `/`; hover for the full ID. With
+several models, **+N** lists them all.
+
+| Status | Shown as |
+|---|---|
+| loaded | green dot |
+| loading | spinner |
+| unloaded | grey dot |
+| unknown | name only, no dot; the tooltip says "this server doesn't report which model is active" |
+
+- The WebUI shows a model as loaded, loading or unloaded only when the server says so: llama.cpp
+  in router mode reports each model's status, and a single llama.cpp model with runtime
+  metadata counts as loaded. Ollama, vLLM and LM Studio show model names only (unknown).
+- **no models served**: the server answered with an empty list. **endpoint unreachable**: it
+  did not answer, answered with an error, or sent something other than a model list; hover
+  for the reason.
+- This is off by default. Your operator turns it on by listing the allowed loopback endpoints
+  (see [Model discovery](configuration.md#model-discovery)). The request goes from the WebUI's
+  machine, authorized by that list; it does not reproduce OpenShell's network policy
+  enforcement.
+- The refresh button asks again. Results may be up to 5 seconds old.
+- If the lookup itself fails (for example the WebUI could not reach the gateway in time), the
+  column shows the configured value with the refresh button next to it, so you can try again.
+- After the WebUI restarts with a different endpoint list, reload the page.
+- Without discovery, or for other providers, the column shows the provider's `model` config
+  value followed by **(configured)**, or `—`. This is a label only: OpenShell does not select or
+  rewrite a model.
+- The WebUI in a container cannot reach a server on the host's loopback; run the container
+  with `--network host`.
 
 ### Create a provider
 

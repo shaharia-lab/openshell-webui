@@ -14,7 +14,7 @@ export const gateway: Gateway = {
   local: false,
 }
 
-let session: Session = { csrf_token: 'token-1', read_only: false }
+let session: Session = { csrf_token: 'token-1', read_only: false, model_discovery: false }
 export const setSession = (s: Partial<Session>) => (session = { ...session, ...s })
 
 /** Handlers every page needs; tests add their own with server.use(). */
@@ -51,6 +51,6 @@ export const defaultHandlers = [
 export const server = setupServer(...defaultHandlers)
 
 export function resetServer() {
-  session = { csrf_token: 'token-1', read_only: false }
+  session = { csrf_token: 'token-1', read_only: false, model_discovery: false }
   server.resetHandlers()
 }

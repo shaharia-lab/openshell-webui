@@ -2,7 +2,7 @@ import { keepPreviousData, useQuery, type UseQueryOptions } from '@tanstack/reac
 
 import { api } from './client'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
-import { ALL_WORKSPACES } from './types'
+import { ALL_WORKSPACES, type ProviderModelsResult } from './types'
 import { usePreferences } from '@/lib/preferences'
 import { isTransitional, sandboxPhase } from '@/lib/sandbox'
 import type * as pb from '@/gen/openshell'
@@ -154,8 +154,38 @@ export const useSandboxLogs = (
     { ...opts, enabled: !!name && (opts?.enabled ?? true) },
   )
 
+/** No placeholder data: after a workspace or gateway switch, old rows are neither shown nor looked up. */
 export const useProviders = (gw: string, ws: string) =>
-  useGwGet<pb.ListProvidersResponse>(gw, 'providers', { workspace: ws })
+  useGwGet<pb.ListProvidersResponse>(
+    gw,
+    'providers',
+    { workspace: ws },
+    { placeholderData: undefined },
+  )
+
+/**
+ * The models a provider's local endpoint serves. Never polls, retries or
+ * refetches on focus: only the refresh button refetches, and the server
+ * caches endpoint responses for up to 5 s.
+ */
+export const useProviderModels = (
+  gw: string,
+  ws: string,
+  name: string,
+  opts?: { enabled?: boolean },
+) =>
+  useGwGet<ProviderModelsResult>(
+    gw,
+    `providers/${encodeURIComponent(name)}/models`,
+    { workspace: ws },
+    {
+      retry: false,
+      refetchInterval: false,
+      refetchOnWindowFocus: false,
+      placeholderData: undefined,
+      enabled: !!name && !!ws && ws !== ALL_WORKSPACES && (opts?.enabled ?? true),
+    },
+  )
 /** Profiles are per workspace: the gateway refuses the all-workspaces selector. */
 export const useProfiles = (gw: string, ws: string) =>
   useGwGet<pb.ListProviderProfilesResponse>(
