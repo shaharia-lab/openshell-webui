@@ -72,6 +72,20 @@ describe('AddGatewayDialog', () => {
     expect(bodies).toEqual([])
   })
 
+  it('read-only: a mode that does not fit the endpoint shows why instead of a command', async () => {
+    setSession({ registry_writable: false })
+    const user = open()
+    await fill(user, 'Endpoint', 'https://gw.example.test')
+    await user.click(screen.getByRole('radio', { name: /Plaintext/ }))
+    expect(screen.getByText('plaintext gateways need an http:// endpoint')).toBeInTheDocument()
+    expect(screen.queryByText(/^openshell gateway add/)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull()
+    await user.click(screen.getByRole('radio', { name: /mTLS/ }))
+    expect(
+      screen.getByText('openshell gateway add --local https://gw.example.test'),
+    ).toBeInTheDocument()
+  })
+
   it('oidc fields appear only in OIDC mode and the command includes them', async () => {
     setSession({ registry_writable: false })
     const user = open()

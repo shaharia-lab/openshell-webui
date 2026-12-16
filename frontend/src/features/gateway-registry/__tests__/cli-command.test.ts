@@ -5,6 +5,7 @@ import {
   isLoopbackEndpoint,
   normalizeEndpoint,
   removeCommand,
+  schemeMismatch,
   selectCommand,
   shellQuote,
 } from '../cli-command'
@@ -73,6 +74,27 @@ describe('CLI commands', () => {
   test('remove and select commands', () => {
     expect(removeCommand('test-gw')).toBe('openshell gateway remove test-gw')
     expect(selectCommand('a b')).toBe("openshell gateway select 'a b'")
+  })
+
+  test('a mode that does not fit the scheme has no command', () => {
+    // The CLI would register an https endpoint without flags as a Cloudflare edge gateway,
+    // and `--local http://…` as plaintext.
+    expect(
+      schemeMismatch({ mode: 'plaintext', endpoint: 'https://gw.test', set_default: true }),
+    ).toBe('plaintext gateways need an http:// endpoint')
+    expect(
+      schemeMismatch({ mode: 'plaintext', endpoint: '127.0.0.1:8080', set_default: true }),
+    ).toBe('plaintext gateways need an http:// endpoint')
+    expect(
+      schemeMismatch({ mode: 'mtls', endpoint: 'http://127.0.0.1:1', set_default: true }),
+    ).toBe('mTLS and OIDC gateways need an https:// endpoint')
+    expect(
+      schemeMismatch({ mode: 'oidc', endpoint: 'HTTP://gw.test', issuer: 'x', set_default: true }),
+    ).toBe('mTLS and OIDC gateways need an https:// endpoint')
+    expect(
+      schemeMismatch({ mode: 'plaintext', endpoint: 'http://gw.test', set_default: true }),
+    ).toBe(undefined)
+    expect(schemeMismatch({ mode: 'mtls', endpoint: 'gw.test', set_default: true })).toBe(undefined)
   })
 
   test('loopback endpoints', () => {

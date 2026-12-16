@@ -27,7 +27,26 @@ export function isLoopbackEndpoint(endpoint: string): boolean {
   return host === 'localhost' || host === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(host)
 }
 
-/** The `openshell gateway add` command that registers the same gateway. */
+export const SCHEME_MISMATCH_HTTP = 'plaintext gateways need an http:// endpoint'
+export const SCHEME_MISMATCH_HTTPS = 'mTLS and OIDC gateways need an https:// endpoint'
+
+/**
+ * Why the mode does not fit the endpoint's scheme (the backend's rule), or
+ * undefined. A command for a mismatch would register something else: the CLI
+ * treats an https endpoint without flags as a Cloudflare edge gateway, and any
+ * http endpoint as plaintext.
+ */
+export function schemeMismatch(req: AddGatewayRequest): string | undefined {
+  const https = normalizeEndpoint(req.endpoint).toLowerCase().startsWith('https://')
+  const http = normalizeEndpoint(req.endpoint).toLowerCase().startsWith('http://')
+  if (req.mode === 'plaintext') return http ? undefined : SCHEME_MISMATCH_HTTP
+  return https ? undefined : SCHEME_MISMATCH_HTTPS
+}
+
+/**
+ * The `openshell gateway add` command that registers the same gateway. Check
+ * [schemeMismatch] first: it does not.
+ */
 export function addCommand(req: AddGatewayRequest): string {
   const endpoint = normalizeEndpoint(req.endpoint)
   const args = ['openshell', 'gateway', 'add']

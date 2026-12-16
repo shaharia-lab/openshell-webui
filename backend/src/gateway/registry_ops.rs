@@ -175,8 +175,8 @@ pub async fn add(
 const MTLS_FILES: [GatewayFile; 3] = [GatewayFile::MtlsCa, GatewayFile::MtlsCert, GatewayFile::MtlsKey];
 
 /// Steps 1 to 6 of an add, under the exclusive transaction. On a failure
-/// after the gateway directory exists, rolls back: a fresh entry (no file of
-/// it existed before) is removed entirely, which also clears a stale
+/// after the gateway directory exists, rolls back: a fresh entry (its
+/// directory did not exist before) is removed entirely, which also clears a stale
 /// `active_gateway` naming it; otherwise the written files are restored or
 /// removed and `metadata.json` is removed.
 fn register(
@@ -190,9 +190,10 @@ fn register(
     if !w.is_writable() {
         return Err(RegistryWriteError::NotWritable.into());
     }
-    let fresh = !GatewayFile::ALL.iter().any(|f| txn.exists(*f));
-    txn.create_gateway()?;
     let gw_dir = root.join("gateways").join(&v.name);
+    // Only a directory this add creates is removed whole on rollback.
+    let fresh = std::fs::symlink_metadata(&gw_dir).is_err();
+    txn.create_gateway()?;
     let mut written = Vec::new();
     let result = write_files(txn, &gw_dir, tls_dirs, v, set_default, &mut written);
     if result.is_err() {
@@ -511,6 +512,19 @@ mod tests {
         let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
         add(&r.gws, &r.w, &[local], v, true).await.unwrap_err();
         assert_existing_mtls(&r, "openshell");
+        assert!(!r.gw("openshell").join("metadata.json").exists());
+    }
+
+    #[tokio::test]
+    async fn rollback_keeps_a_directory_it_did_not_create() {
+        // A directory holding only files the WebUI does not know (a CLI edge token).
+        let r = reg();
+        fs::create_dir_all(r.gw("openshell")).unwrap();
+        fs::write(r.gw("openshell").join("edge_token"), "fake-edge-token").unwrap();
+        let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
+        let e = add(&r.gws, &r.w, &[], v, true).await.unwrap_err();
+        assert_eq!(e.message, NO_TLS);
+        assert_eq!(fs::read_to_string(r.gw("openshell").join("edge_token")).unwrap(), "fake-edge-token");
         assert!(!r.gw("openshell").join("metadata.json").exists());
     }
 

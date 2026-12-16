@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import { Controller, useForm, useWatch, type Control } from 'react-hook-form'
 import { z } from 'zod'
 
-import { addCommand, DEFAULT_OIDC_CLIENT_ID } from './cli-command'
+import { addCommand, DEFAULT_OIDC_CLIENT_ID, schemeMismatch } from './cli-command'
 import { useAddGateway } from '@/api/gateway-registry'
 import { useSession } from '@/api/queries'
 import type { AddGatewayRequest, AddGatewayResponse, Gateway } from '@/api/types'
@@ -121,7 +121,7 @@ function AddGatewayForm({ loginAction }: Pick<Props, 'loginAction'>) {
             {...field}
             id={id}
             aria-invalid={invalid || undefined}
-            placeholder="https://127.0.0.1:17670"
+            placeholder={mode === 'plaintext' ? 'http://127.0.0.1:8080' : 'https://127.0.0.1:17670'}
             autoComplete="off"
             autoFocus
           />
@@ -223,7 +223,8 @@ function OidcFields({ control }: { control: Control<Values> }) {
 /** The form, with the equivalent CLI command instead of a submit button. */
 function CommandOnly({ control, children }: { control: Control<Values>; children: ReactNode }) {
   const values = useWatch({ control }) as Values
-  const command = addCommand(toRequest({ ...DEFAULTS, ...values }))
+  const req = toRequest({ ...DEFAULTS, ...values })
+  const mismatch = req.endpoint ? schemeMismatch(req) : undefined
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
@@ -231,7 +232,11 @@ function CommandOnly({ control, children }: { control: Control<Values>; children
         <Alert>
           <AlertDescription>{READ_ONLY_NOTE}</AlertDescription>
         </Alert>
-        <Command text={command} />
+        {mismatch ? (
+          <p className="text-sm text-destructive">{mismatch}</p>
+        ) : (
+          <Command text={addCommand(req)} />
+        )}
       </div>
       <DialogFooter className="m-0 rounded-b-xl">
         <DialogClose render={<Button type="button" variant="outline" />}>Close</DialogClose>
