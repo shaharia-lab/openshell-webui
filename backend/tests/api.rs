@@ -77,6 +77,8 @@ struct FakeGateway {
     /// PR 13: every SSH session token issued, and every token revoked.
     ssh_tokens: Arc<Mutex<Vec<String>>>,
     ssh_revokes: Arc<Mutex<Vec<String>>>,
+    /// Holds back the `CreateSshSession` answer for `sb-slow`, after its token is issued.
+    create_gate: Arc<tokio::sync::Notify>,
 }
 
 type FrameStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<TcpForwardFrame, Status>> + Send>>;
@@ -183,14 +185,16 @@ impl OpenShell for FakeGateway {
         let mut sandbox_id = format!("id-{name}");
         let mut token = format!("SSHTOKEN-not-a-real-secret-{n}");
         match name.as_str() {
-            "sb-ssh" | "sb-fwdfail" | "sb-hang" => {}
+            "sb-ssh" | "sb-fwdfail" | "sb-hang" | "sb-slow" => {}
             "sb-denied" => return Err(Status::permission_denied(SENTINEL)),
             "sb-replaced" => sandbox_id = "id-other".into(),
             "sb-badsession" => token = format!("bad token;{n}"),
-            "sb-slow" => tokio::time::sleep(Duration::from_millis(300)).await,
             _ => return Err(Status::unimplemented("not in the fake")),
         }
         self.ssh_tokens.lock().unwrap().push(token.clone());
+        if name == "sb-slow" {
+            self.create_gate.notified().await;
+        }
         Ok(Response::new(CreateSshSessionResponse {
             sandbox_id,
             token,
@@ -1783,13 +1787,16 @@ async fn hung_mid_handshake(h: &Harness) -> (String, tokio::net::TcpStream) {
     (body["id"].as_str().unwrap().to_owned(), sock)
 }
 
+/// Cancelled after the token was delivered, before the stream is established.
 #[tokio::test]
 async fn cancellation_mid_handshake_revokes_exactly_once() {
     let h = harness(false).await;
-    let (id, _sock) = hung_mid_handshake(&h).await;
+    let (id, mut sock) = hung_mid_handshake(&h).await;
     assert_eq!(send(&h.app, delete(&format!("/api/forwards/{id}"))).await.0, StatusCode::OK);
+    assert!(read_to_eof(&mut sock).await.is_empty(), "nothing was relayed");
     eventually(|| h.fake.ssh_revokes.lock().unwrap().len() == 1).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Waits for all tracked cleanup, so a second revoke would be recorded by now.
+    h.state.forwards.shutdown().await;
     assert_eq!(h.fake.ssh_revokes.lock().unwrap().len(), 1);
     assert_revoked_once_each(&h.fake);
 }
@@ -1803,18 +1810,25 @@ async fn shutdown_mid_handshake_revokes_exactly_once() {
     assert_revoked_once_each(&h.fake);
 }
 
+/// Cancelled before the `CreateSshSession` answer is delivered. The gateway has
+/// issued a token that the WebUI never learned, so nothing can be revoked: a
+/// documented limitation, with the gateway's session TTL as the backstop.
+/// `cancellation_mid_handshake_revokes_exactly_once` covers the next stage.
 #[tokio::test]
-async fn a_cancel_during_create_never_opens_the_stream() {
+async fn a_cancel_before_the_session_answer_opens_no_stream_and_revokes_nothing() {
     let h = harness(false).await;
     let f = h.state.forwards.start(h.state.clone(), ssh_req("sb-slow")).await.unwrap();
-    let _sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
-    eventually(|| h.fake.ssh_sessions.load(Ordering::SeqCst) == 1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    eventually(|| h.fake.ssh_tokens.lock().unwrap().len() == 1).await;
     h.state.forwards.stop(&f.id).unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(ssh_inits(&h.fake, "sb-slow").is_empty());
-    let tokens = h.fake.ssh_tokens.lock().unwrap().clone();
-    assert!(h.fake.ssh_revokes.lock().unwrap().iter().all(|r| tokens.contains(r)));
+    // The socket closes only after the call was dropped; then the answer comes too late.
+    assert!(read_to_eof(&mut sock).await.is_empty(), "nothing was relayed");
+    h.fake.create_gate.notify_one();
+    // Waits for the connection task and any tracked revoke.
+    h.state.forwards.shutdown().await;
+    assert!(ssh_inits(&h.fake, "sb-slow").is_empty(), "no stream was opened");
+    assert_eq!(h.fake.ssh_tokens.lock().unwrap().len(), 1);
+    assert!(h.fake.ssh_revokes.lock().unwrap().is_empty(), "the WebUI never learned the token");
 }
 
 #[tokio::test]
