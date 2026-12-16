@@ -1,4 +1,4 @@
-import { FileCodeIcon, PlusIcon, TriangleAlertIcon } from 'lucide-react'
+import { FileCodeIcon, InfoIcon, PlusIcon, TriangleAlertIcon } from 'lucide-react'
 import { useState } from 'react'
 
 import { useRpc } from '@/api/mutations'
@@ -20,7 +20,17 @@ import { NetworkRulesTable, type RuleActions } from '@/features/policy/network-r
 import { SettingsTable } from '@/features/policy/settings-table'
 import type { PolicyMergeOperation, PolicyStatus } from '@/gen/openshell'
 import { enumLabel, shortHash } from '@/lib/format'
+import { CEDAR_POLICY_NOTICE, type PolicyKind } from '@/lib/policy'
 import type { SandboxRef } from '@/lib/sandbox'
+import { usePolicyKind } from './use-policy-kind'
+
+/** Why rule edits are unavailable for a policy kind, or undefined when they are allowed. */
+const RULE_EDIT_BLOCKED: Record<PolicyKind, string | undefined> = {
+  yaml: undefined,
+  loading: 'Checking the sandbox policy…',
+  error: 'Could not load the sandbox policy. Retry to edit rules.',
+  cedar: CEDAR_POLICY_NOTICE,
+}
 
 const STATUS_TONE: Partial<Record<PolicyStatus, 'success' | 'warning' | 'danger' | 'info'>> = {
   POLICY_STATUS_LOADED: 'success',
@@ -33,6 +43,10 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
   const { workspace: ws, name } = sandboxRef
   const status = useSandboxPolicy(gw, ws, name)
   const effective = useEffectivePolicy(gw, ws, name)
+  // Rule and policy edits wait until the policy is confirmed YAML.
+  const { kind } = usePolicyKind(gw, ws, name)
+  const ruleEditBlocked = RULE_EDIT_BLOCKED[kind]
+  const cedar = kind === 'cedar'
   const [adding, setAdding] = useState(false)
   const [editing, setEditing] = useState(false)
   const confirm = useConfirm()
@@ -128,16 +142,30 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
         }
         actions={
           <>
-            <WriteButton size="sm" variant="outline" onClick={() => setEditing(true)}>
+            <WriteButton
+              size="sm"
+              variant="outline"
+              disabledReason={ruleEditBlocked}
+              onClick={() => setEditing(true)}
+            >
               <FileCodeIcon /> Edit YAML
             </WriteButton>
-            <WriteButton size="sm" onClick={() => setAdding(true)}>
+            <WriteButton size="sm" disabledReason={ruleEditBlocked} onClick={() => setAdding(true)}>
               <PlusIcon /> Add rules
             </WriteButton>
           </>
         }
       >
-        <NetworkRulesTable rules={policy.network_policies ?? {}} actions={actions} />
+        {cedar ? (
+          <div className="p-4">
+            <Alert>
+              <InfoIcon />
+              <AlertDescription>{CEDAR_POLICY_NOTICE}</AlertDescription>
+            </Alert>
+          </div>
+        ) : (
+          <NetworkRulesTable rules={policy.network_policies ?? {}} actions={actions} />
+        )}
       </Section>
 
       <div className="grid gap-6 lg:grid-cols-2">
@@ -193,22 +221,26 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
         label="Effective policy and settings as JSON"
       />
 
-      <AddRulesDialog
-        gw={gw}
-        sandboxRef={sandboxRef}
-        open={adding}
-        onOpenChange={setAdding}
-        existing={policy.network_policies ?? {}}
-        version={rev.version}
-      />
-      <EditPolicyDialog
-        gw={gw}
-        sandboxRef={sandboxRef}
-        open={editing}
-        onOpenChange={setEditing}
-        policy={rev.policy}
-        version={rev.version}
-      />
+      {!cedar && (
+        <>
+          <AddRulesDialog
+            gw={gw}
+            sandboxRef={sandboxRef}
+            open={adding}
+            onOpenChange={setAdding}
+            existing={policy.network_policies ?? {}}
+            version={rev.version}
+          />
+          <EditPolicyDialog
+            gw={gw}
+            sandboxRef={sandboxRef}
+            open={editing}
+            onOpenChange={setEditing}
+            policy={rev.policy}
+            version={rev.version}
+          />
+        </>
+      )}
     </div>
   )
 }

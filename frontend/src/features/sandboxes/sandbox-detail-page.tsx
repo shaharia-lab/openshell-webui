@@ -1,11 +1,4 @@
-import {
-  BoxIcon,
-  FolderIcon,
-  PlayIcon,
-  SquareIcon,
-  SquareTerminalIcon,
-  Trash2Icon,
-} from 'lucide-react'
+import { BoxIcon, FolderIcon, SquareTerminalIcon, Trash2Icon } from 'lucide-react'
 import { lazy, Suspense } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 
@@ -14,6 +7,7 @@ import { OverviewTab } from './detail/overview-tab'
 import { PolicyTab } from './detail/policy-tab'
 import { ProposalsTab } from './detail/proposals-tab'
 import { usePendingProposals } from './detail/use-draft'
+import { SandboxLifecycleButtons } from './lifecycle-buttons'
 import { useSandboxActions } from './use-sandbox-actions'
 import { useSandbox } from '@/api/queries'
 import { EmptyState } from '@/components/common/empty-state'
@@ -37,14 +31,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { FilesBrowser } from '@/features/files/files-browser'
 import { LogViewer } from '@/features/logs/log-viewer'
 import { useScope } from '@/hooks/use-scope'
-import {
-  canStart,
-  canStop,
-  isReady,
-  sandboxHref,
-  sandboxPhase,
-  type SandboxRef,
-} from '@/lib/sandbox'
+import { isReady, sandboxHref, sandboxPhase, type SandboxRef } from '@/lib/sandbox'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 
 // xterm is large; load it only when the terminal tab opens.
@@ -130,25 +117,7 @@ export default function SandboxDetailPage() {
               >
                 <SquareTerminalIcon /> Terminal
               </WriteButton>
-              {canStart(sandbox) ? (
-                <WriteButton
-                  variant="outline"
-                  onClick={() => actions.start(ref)}
-                  disabled={actions.starting}
-                >
-                  <PlayIcon /> Start
-                </WriteButton>
-              ) : (
-                <WriteButton
-                  variant="outline"
-                  disabledReason={
-                    canStop(sandbox) ? undefined : 'Only a running sandbox can be stopped.'
-                  }
-                  onClick={() => actions.stop(ref)}
-                >
-                  <SquareIcon /> Stop
-                </WriteButton>
-              )}
+              <SandboxLifecycleButtons gw={gw} sandbox={sandbox} />
               <WriteButton
                 variant="destructive"
                 onClick={() => actions.remove(ref, () => navigate('/sandboxes'))}

@@ -15,6 +15,10 @@ gateway URL. The gateway routes requests to that port while the sandbox is ready
 - A local gateway returns `openshell.localhost` URLs, such as
   `http://my-sandbox--web.openshell.localhost:<port>/`. A remote gateway returns HTTPS URLs on
   its listener.
+- A current gateway can return two addresses: an **Application** address (the configured public
+  address) and a **Gateway** address (routed through the gateway). The WebUI shows both, labelled,
+  when they differ, and one **Gateway** address when they are the same. An older gateway returns
+  one URL, shown as before. Neither address means the service is healthy.
 
 > [!WARNING]
 > Service routes do not use OIDC or CLI login. The application in the sandbox is responsible for
@@ -32,7 +36,7 @@ Open **Services** in the sidebar. The table lists the exposed services in the se
 | **Sandbox** | Click to open the sandbox |
 | **Workspace** | Only with **All workspaces** |
 | **Port** | The port inside the sandbox |
-| **URL** | Opens in a new tab. The copy icon copies it |
+| **URL** | The service address, or its **Application** and **Gateway** addresses. An `http` or `https` address opens in a new tab; any other address is shown as text only. The copy icon copies it |
 | **Authorization** | **Strip** or **Bearer passthrough** |
 
 Type in **Filter services** to filter the list.

@@ -88,7 +88,7 @@ export function useGwCall<M extends RpcMethod>(
   )
 }
 
-const sandboxPath = (name: string, sub = '') => `sandboxes/${encodeURIComponent(name)}${sub}`
+export const sandboxPath = (name: string, sub = '') => `sandboxes/${encodeURIComponent(name)}${sub}`
 
 export const useHealth = (gw: string, opts?: QueryOpts<pb.HealthResponse>) =>
   useGwGet<pb.HealthResponse>(gw, 'health', undefined, { retry: false, ...opts })
@@ -102,6 +102,10 @@ const TRANSITION_POLL_MS = 2_000
 
 const changing = (s?: pb.Sandbox) => isTransitional(sandboxPhase(s))
 
+// The sandbox queries drive lifecycle actions, so they have no placeholder
+// data: a previous gateway's, workspace's or sandbox's data must never stand
+// in for the next one's while it loads (an action would target the wrong one).
+
 export function useSandboxes(gw: string, ws: string) {
   const base = useRefetchInterval()
   return useGwGet<pb.ListSandboxesResponse>(
@@ -109,6 +113,8 @@ export function useSandboxes(gw: string, ws: string) {
     'sandboxes',
     { workspace: ws },
     {
+      placeholderData: undefined,
+      structuralSharing: false, // see useSandbox
       refetchInterval: (q) => (q.state.data?.sandboxes?.some(changing) ? TRANSITION_POLL_MS : base),
     },
   )
@@ -120,15 +126,31 @@ export function useSandbox(gw: string, ws: string, name: string) {
     gw,
     sandboxPath(name),
     { workspace: ws },
-    { refetchInterval: (q) => (changing(q.state.data?.sandbox) ? TRANSITION_POLL_MS : base) },
+    {
+      placeholderData: undefined,
+      // Structural sharing rebuilds objects by assignment, which drops an own
+      // `__proto__` key (a valid environment or label key) when anything changes.
+      structuralSharing: false,
+      refetchInterval: (q) => (changing(q.state.data?.sandbox) ? TRANSITION_POLL_MS : base),
+    },
   )
 }
+// No placeholder data: a previous sandbox's YAML policy must never stand in
+// for the next one's while it loads (it could unlock edits on a Cedar sandbox).
 export const useSandboxPolicy = (gw: string, ws: string, name: string) =>
-  useGwGet<pb.GetSandboxPolicyStatusResponse>(gw, sandboxPath(name, '/policy'), { workspace: ws })
+  useGwGet<pb.GetSandboxPolicyStatusResponse>(
+    gw,
+    sandboxPath(name, '/policy'),
+    { workspace: ws },
+    { placeholderData: undefined },
+  )
 export const useEffectivePolicy = (gw: string, ws: string, name: string) =>
-  useGwGet<sb.GetSandboxConfigResponse>(gw, sandboxPath(name, '/effective-policy'), {
-    workspace: ws,
-  })
+  useGwGet<sb.GetSandboxConfigResponse>(
+    gw,
+    sandboxPath(name, '/effective-policy'),
+    { workspace: ws },
+    { placeholderData: undefined },
+  )
 export const usePolicyHistory = (gw: string, ws: string, name: string) =>
   useGwGet<pb.ListSandboxPoliciesResponse>(gw, sandboxPath(name, '/policy-history'), {
     workspace: ws,

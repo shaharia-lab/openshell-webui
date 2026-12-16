@@ -63,6 +63,8 @@ Import from `src` with the `@/` alias (`vite.config.ts`).
 
 Queries refetch on the interval the user picks in the header. `useSandboxes` and `useSandbox` poll every 2 seconds while a sandbox changes phase. The query client does not retry 4xx errors (`src/app/query-client.ts`).
 
+Writes whose request carries a value that must not stay in browser state (a secret value, argv, environment) use `submitValueSafe` / `useValueSafeSubmit` from `src/api/value-safe.ts`, not `useRpc` / `useMutation`, which keep the request in TanStack's mutation cache. Keep the value in a local variable or an uncontrolled input that the `clear()` callback empties, and show only `error`, which is fixed text (`safeErrorMessage` from `src/api/errors.ts`), never the gateway's message.
+
 ## Routing and navigation
 
 - Routes live in `src/app/routes.tsx`. Each page is lazy: `page(() => import('@/features/...'))`, and the module's default export is the page.
@@ -111,7 +113,7 @@ The backend sends `script-src 'self'` (`backend/src/http/mod.rs`). This means:
 
 - It runs `protoc` with `ts-proto` and `onlyTypes=true`, `useJsonWireFormat=true`, `snakeToCamel=false`, `forceLong=string`, `stringEnums=true`, so the types match the proto JSON the backend sends.
 - Regenerate with `bun run gen:types` (needs `protoc`) or `make proto`. The output is committed; never edit it by hand.
-- `RpcMap` in `src/api/rpc.ts` uses `Req<T>`, which omits `workspace_scope` and `request_id`: the backend fills the first and drops the second.
+- `RpcMap` in `src/api/rpc.ts` uses `Req<T>`, which omits `workspace_scope` and `request_id`: the backend fills the first and drops the second. Methods that keep `request_id` (only `UpdateSandbox`, see `rpcs::keeps_request_id`) use `Omit<T, 'workspace_scope'>` instead.
 
 ## Testing
 

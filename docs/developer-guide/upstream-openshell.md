@@ -8,7 +8,7 @@ The WebUI speaks the gateway's gRPC API directly. Its only copy of that API is f
 
 | File in `backend/proto/` | Package |
 |---|---|
-| `openshell.proto` | `openshell.v1`, the `OpenShell` service |
+| `openshell.proto` | `openshell.v1`, services `OpenShell`, `SandboxUpdates`, `ServiceDiscovery` |
 | `datamodel.proto` | `openshell.datamodel.v1` |
 | `sandbox.proto` | `openshell.sandbox.v1` (policy) |
 | `options.proto` | `openshell.options.v1` (the `secret` annotation) |
@@ -34,6 +34,8 @@ make proto OPENSHELL_SRC=/path/to/OpenShell
 `OPENSHELL_SRC` defaults to `$(HOME)/Projects/OpenShell`. Check out the upstream commit or tag you want first. The backend regenerates its code on the next `cargo build`.
 
 Then run `make lint test`. Type errors in `frontend/` and failures in `rpcs.rs` tests show what changed.
+
+When upstream adds a gRPC service, `every_pool_service_is_supported_or_excluded` (in `reflect.rs`) fails. Fix it with a deliberate choice: add the service to `proto::SERVICES` (reflection can resolve its methods; the browser still reaches only the methods in `rpcs.rs` `ALLOWED`) or to `proto::EXCLUDED_SERVICES`.
 
 ## Check feature parity with the CLI
 
@@ -86,10 +88,16 @@ The browser can reach only the methods in `ALLOWED` in `backend/src/rpcs.rs`. Th
 | `ConnectSupervisor`, `RelayStream`, `Report*`, `PushSandboxLogs`, `SubmitPolicyAnalysis`, `ReportMainProcessExit`, `FinalizeMainProcessExit` | Supervisor-side RPCs that sandboxes call, not operators. |
 | `PeerRelay`, `Peer*` | Gateway-to-gateway RPCs. |
 | `CreateSshSession`, `RevokeSshSession`, `ForwardTcp`, `BeginRootfsTarStaging` | Session and transport plumbing for the CLI. The WebUI has its own terminal and file browser. |
+| `RevealSecret` | Returns a workspace secret's plaintext. |
+| `GetSandboxProviderAccessToken` | Returns a provider access token. |
+| `InlineProviderRefreshSecrets` | Copies secret material into a provider's refresh config. |
+| `SetSecretRefreshUse` | Changes where secret material may be sent. Out of scope for the WebUI for now. |
 
 The generic endpoint also accepts only unary methods; the test `every_allowlisted_method_exists_and_is_unary` enforces it. Streaming features (watch, terminal) get their own route with their own guards.
 
-`sensitive_methods_are_not_allowlisted` in `rpcs.rs` asserts a subset of the first two rows. Extend it when you notice a new sensitive method upstream.
+`sensitive_methods_are_not_allowlisted` in `rpcs.rs` asserts a subset of these rows. Extend it when you notice a new sensitive method upstream.
+
+`the_generic_endpoint_refuses_every_method_off_the_allowlist` in `backend/tests/api.rs` sends every non-allowlisted method of every service in `proto::SERVICES` to the call endpoint and expects a 404 with nothing audited. Its `NEW_AT_A1EFBB38_NOT_ALLOWLISTED` list names the methods new at `a1efbb38` that stay blocked; a change that allowlists one removes it from that list in the same commit.
 
 ## After an upstream release
 

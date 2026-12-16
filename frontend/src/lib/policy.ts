@@ -1,7 +1,9 @@
 import { stringify } from 'yaml'
 
-import type { PolicyMergeOperation } from '@/gen/openshell'
+import { isUnimplemented } from '@/api/errors'
+import type { GetSandboxPolicyStatusResponse, PolicyMergeOperation } from '@/gen/openshell'
 import type {
+  GetSandboxConfigResponse,
   NetworkAccessPreset,
   NetworkEndpoint,
   NetworkPolicyRule,
@@ -250,13 +252,53 @@ export function splitPolicyRules(policy?: SandboxPolicy): {
   return { rows, advanced }
 }
 
-/** Drops the rules the gateway adds for attached providers. */
+/**
+ * Drops the rules the gateway adds for attached providers (`_provider_*`
+ * network rules and `provider_credential_rules`). Never touches `cedar_policy`.
+ */
 export function withoutProviderRules(policy: SandboxPolicy = {}): SandboxPolicy {
   const copy = structuredClone(policy)
   for (const k of Object.keys(copy.network_policies ?? {})) {
     if (isProviderRule(k)) delete copy.network_policies![k]
   }
+  delete copy.provider_credential_rules
   return copy
+}
+
+/** Shown wherever the WebUI refuses to edit a Cedar policy. */
+export const CEDAR_POLICY_NOTICE =
+  'This sandbox uses a Cedar policy; view and edit it with the OpenShell CLI'
+
+/** A policy is Cedar when `cedar_policy` is present, even with empty source. */
+export const isCedarPolicy = (policy?: SandboxPolicy): boolean => policy?.cedar_policy !== undefined
+
+export type PolicyKind = 'loading' | 'error' | 'yaml' | 'cedar'
+
+/** The parts of a query result `policyKind` reads (a TanStack query result satisfies it). */
+export interface QueryState<T> {
+  data?: T
+  isPending: boolean
+  isError: boolean
+  error?: unknown
+}
+
+/**
+ * What kind of policy a sandbox has, from its policy status and its
+ * effective policy. Fails closed: `yaml` (the only kind that allows rule
+ * edits) only once both answers settled without Cedar, where an effective
+ * policy that is `Unimplemented` (an older gateway) counts as settled.
+ */
+export function policyKind(
+  status: QueryState<GetSandboxPolicyStatusResponse>,
+  effective: QueryState<GetSandboxConfigResponse>,
+): PolicyKind {
+  if (isCedarPolicy(status.data?.revision?.policy) || isCedarPolicy(effective.data?.policy)) {
+    return 'cedar'
+  }
+  if (status.isPending || effective.isPending) return 'loading'
+  if (status.isError) return 'error'
+  if (effective.isError && !isUnimplemented(effective.error)) return 'error'
+  return 'yaml'
 }
 
 const cliEnum = (v: string | undefined, prefix: string) =>

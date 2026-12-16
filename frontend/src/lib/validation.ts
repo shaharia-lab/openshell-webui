@@ -71,11 +71,15 @@ export const configRowsSchema = keyValueRowsSchema(
   "may use only letters, digits, '.', '_' and '-'",
 )
 
-/** Key/value rows to a map, skipping blank keys. */
+/**
+ * Key/value rows to a map: keys trimmed, blank keys skipped, the last of
+ * duplicate keys wins. Built with Object.fromEntries so every key, including
+ * `__proto__` and `constructor`, becomes an own data property.
+ */
 export function rowsToMap(rows: KeyValue[]): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const r of rows) if (r.key.trim()) out[r.key.trim()] = r.value
-  return out
+  return Object.fromEntries(
+    rows.filter((r) => r.key.trim()).map((r) => [r.key.trim(), r.value] as const),
+  )
 }
 
 export const mapToRows = (m: Record<string, string> = {}): KeyValue[] =>

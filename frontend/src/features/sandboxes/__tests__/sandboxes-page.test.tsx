@@ -1,7 +1,8 @@
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
-import { describe, expect, it } from 'vitest'
+import { toast } from 'sonner'
+import { afterEach, describe, expect, it } from 'vitest'
 
 import SandboxesPage from '../sandboxes-page'
 import type { CreateSandboxRequest, UpdateConfigRequest } from '@/gen/openshell'
@@ -132,5 +133,111 @@ describe('Create sandbox', () => {
     await user.click(screen.getByRole('button', { name: 'Create sandbox' }))
     expect(await screen.findByText('sandbox agent-1 already exists')).toBeInTheDocument()
     expect(screen.getByLabelText('Name')).toHaveValue('agent-1')
+  })
+})
+
+describe('Sandbox lifecycle from the list', () => {
+  afterEach(() => {
+    toast.dismiss()
+  })
+
+  it('bulk start re-checks each sandbox and reports suspended ones', async () => {
+    const calls: unknown[] = []
+    const fresh: Record<string, string> = {
+      web: 'SANDBOX_PHASE_STOPPED',
+      held: 'SANDBOX_PHASE_SUSPENDED',
+    }
+    server.use(
+      http.get('/api/gw/:gw/sandboxes', () =>
+        HttpResponse.json({
+          sandboxes: [
+            sandbox('web', 'SANDBOX_PHASE_STOPPED'),
+            sandbox('held', 'SANDBOX_PHASE_STOPPED'),
+          ],
+        }),
+      ),
+      http.get('/api/gw/:gw/sandboxes/:name', ({ params }) =>
+        HttpResponse.json({
+          sandbox: sandbox(params.name as string, fresh[params.name as string]),
+        }),
+      ),
+      http.post('/api/gw/:gw/call/StartSandbox', async ({ request }) => {
+        calls.push(await request.json())
+        return HttpResponse.json({})
+      }),
+    )
+    renderApp(<SandboxesPage />, { route: '/sandboxes' })
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('checkbox', { name: 'Select web' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Select held' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /Start/ })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: /Start/ }))
+    expect(
+      await screen.findByText(
+        'Skipped 1 suspended sandbox: held. Use Resume or start it on its own page.',
+      ),
+    ).toBeInTheDocument()
+    expect(calls).toEqual([{ name: 'web' }])
+  })
+
+  it('bulk_start_starts_each_sandbox_right_after_its_check', async () => {
+    const calls: unknown[] = []
+    let releaseSlow: () => void = () => {}
+    const slow = new Promise<void>((r) => (releaseSlow = r))
+    server.use(
+      http.get('/api/gw/:gw/sandboxes', () =>
+        HttpResponse.json({
+          sandboxes: [
+            sandbox('fast', 'SANDBOX_PHASE_STOPPED'),
+            sandbox('slow', 'SANDBOX_PHASE_STOPPED'),
+          ],
+        }),
+      ),
+      http.get('/api/gw/:gw/sandboxes/:name', async ({ params }) => {
+        if (params.name === 'slow') await slow
+        return HttpResponse.json({
+          sandbox: sandbox(params.name as string, 'SANDBOX_PHASE_STOPPED'),
+        })
+      }),
+      http.post('/api/gw/:gw/call/StartSandbox', async ({ request }) => {
+        calls.push(await request.json())
+        return HttpResponse.json({})
+      }),
+    )
+    renderApp(<SandboxesPage />, { route: '/sandboxes' })
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('checkbox', { name: 'Select fast' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Select slow' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /Start/ })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: /Start/ }))
+    // fast is started while slow's check is still running.
+    await waitFor(() => expect(calls).toEqual([{ name: 'fast' }]))
+    releaseSlow()
+    await waitFor(() => expect(calls).toEqual([{ name: 'fast' }, { name: 'slow' }]))
+    expect(await screen.findByText('Starting 2 sandboxes.')).toBeInTheDocument()
+  })
+
+  it('the row menu offers Resume on a suspended sandbox and Suspend on a ready one', async () => {
+    server.use(
+      http.get('/api/gw/:gw/sandboxes', () =>
+        HttpResponse.json({
+          sandboxes: [
+            sandbox('web', 'SANDBOX_PHASE_READY'),
+            sandbox('held', 'SANDBOX_PHASE_SUSPENDED'),
+          ],
+        }),
+      ),
+    )
+    renderApp(<SandboxesPage />, { route: '/sandboxes' })
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Actions for held' }))
+    expect(await screen.findByRole('menuitem', { name: /Resume/ })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: /Start/ })).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: /Suspend/ })).toBeNull()
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: 'Actions for web' }))
+    expect(await screen.findByRole('menuitem', { name: /Suspend/ })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: /Stop/ })).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: /Resume/ })).toBeNull()
   })
 })

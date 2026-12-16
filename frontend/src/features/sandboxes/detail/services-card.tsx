@@ -14,7 +14,7 @@ import {
   ItemTitle,
 } from '@/components/ui/item'
 import { ExposeServiceDialog } from '@/features/services/expose-service-dialog'
-import { ServiceUrl } from '@/features/services/service-url'
+import { ServiceUrls } from '@/features/services/service-url'
 import { useDeleteService } from '@/features/services/use-delete-service'
 import { enumLabel } from '@/lib/format'
 import type { SandboxRef } from '@/lib/sandbox'
@@ -51,7 +51,7 @@ export function ServicesCard({ gw, sandboxRef }: { gw: string; sandboxRef: Sandb
                       </span>
                     </ItemTitle>
                     <ItemDescription className="line-clamp-none">
-                      <ServiceUrl url={s.url} />
+                      <ServiceUrls service={s} />
                       <span className="block text-xs">
                         {enumLabel(s.endpoint?.authorization_mode, 'SERVICE_AUTHORIZATION_MODE_')}
                       </span>

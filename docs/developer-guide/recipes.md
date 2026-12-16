@@ -17,7 +17,7 @@ Use this when the browser needs to call a unary gateway method that is not allow
    ("CreateSandboxTemplate", Write),
    ```
 
-3. Add its types to `RpcMap` in `frontend/src/api/rpc.ts`. Wrap the request in `Req<>` when it has `workspace_scope` or `request_id`:
+3. Add its types to `RpcMap` in `frontend/src/api/rpc.ts`. Wrap the request in `Req<>` when it has `workspace_scope` or `request_id` (a method listed in `rpcs::keeps_request_id` uses `Omit<T, 'workspace_scope'>` so the browser can send its `request_id`):
 
    ```ts
    GetSandboxTemplate: [Req<pb.GetSandboxTemplateRequest>, pb.SandboxTemplateResponse]

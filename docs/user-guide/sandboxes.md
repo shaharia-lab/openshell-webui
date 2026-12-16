@@ -37,7 +37,7 @@ show. A bar replaces the filters:
 
 | Button | Does |
 |---|---|
-| **Start** | Starts the selected sandboxes that are stopped |
+| **Start** | Re-reads each selected sandbox, then starts those that are still stopped. Never starts a suspended one: skipped sandboxes are listed by reason, e.g. "Skipped 1 suspended sandbox: held. Use Resume or start it on its own page." |
 | **Stop** | Asks, then stops the selected sandboxes that are running |
 | **Delete** | Asks you to type, for example, `delete 3 sandboxes`, then deletes every selected sandbox |
 | **Clear selection** | Brings the filters back |
@@ -47,8 +47,9 @@ each failed sandbox with the gateway's message.
 
 To remove a whole fleet, filter by its label (such as `fleet=agent`), select all, then
 **Delete**.
-- The **⋯** menu on each row has **Open terminal**, **View logs**, **Start** or **Stop**, and
-  **Delete**.
+- The **⋯** menu on each row has **Open terminal**, **View logs**, the lifecycle actions for the
+  sandbox's phase (**Suspend** and **Stop**, **Resume** and **Start**, **Start** and **Edit**, or **Stop**), and
+  **Delete**. There is no bulk Suspend or Resume.
 
 CLI equivalent: `openshell sandbox list` (add `--all-workspaces` for every workspace, and
 `--selector team=ml` to filter by label).
@@ -100,6 +101,12 @@ The toolbar applies to the whole policy:
 - **Load file** opens a policy file (`.yaml`, `.yml` or `.json`, such as one you would pass to
   `openshell sandbox create --policy`) in the YAML editor. It is handled exactly like pasted
   YAML.
+
+The WebUI cannot copy, convert or create Cedar policies. Copying from a sandbox with a Cedar
+policy, reading Cedar YAML into the form and creating a sandbox with Cedar YAML all stop with
+**This sandbox uses a Cedar policy; view and edit it with the OpenShell CLI**, and nothing is
+sent. Use the OpenShell CLI for Cedar sandboxes. Copying, pasting and loading YAML policies work
+as before.
 
 #### Network access
 
@@ -192,22 +199,80 @@ openshell sandbox create --name my-sandbox --from ghcr.io/org/image:tag \
 openshell sandbox create --name my-sandbox --template python-dev --provider my-provider
 ```
 
-## Start, stop and delete
+## Start, stop, suspend, resume and delete
 
 | Action | Available when | What happens |
 |---|---|---|
 | **Start** | **Stopped**, **Completed** or **Error** | The sandbox starts again |
+| **Start** | **Suspended** | Asks first: Start boots cleanly and discards the retained memory (running processes and anything held only in memory; files are kept). **Resume** keeps it |
 | **Stop** | **Ready**, **Starting** or **Provisioning** | Asks to confirm. The main process stops; the sandbox and its files are kept |
+| **Suspend** | **Ready** | Freezes the sandbox and keeps its memory. Open terminal sessions disconnect. The gateway may refuse when its compute driver cannot keep sandbox state; the WebUI then says so and Suspend stays available |
+| **Resume** | **Suspended** | Restores the sandbox with its memory. **Restart if restore fails** is off by default; when ticked, the sandbox boots cleanly if its memory cannot be restored, and that memory is lost |
 | **Delete** | Always | You type the sandbox name to confirm. Removes the sandbox, its files and its exposed services. You cannot undo this |
 
 Use the buttons on the detail page header or the **⋯** menu in the list.
 
-CLI equivalent: `openshell sandbox start`, `openshell sandbox stop`, `openshell sandbox delete`.
+- **Fresh check.** Start, Suspend and Resume re-read the sandbox first. If it was deleted and
+  recreated, its phase changed (for example it became Suspended after the list loaded), or an
+  operation is pending, nothing is sent and a message says why.
+- **Pending operations.** While the gateway is still completing an earlier operation on the
+  sandbox, Start, Stop and Edit are disabled with a notice. The gateway completes or recovers it
+  automatically.
+- While one of these actions runs, the sandbox's other lifecycle buttons are disabled.
+- **Older gateways.** On a gateway without suspend or resume, the button is disabled with an
+  explanation after the first try; there is no error message.
+
+CLI equivalent: `openshell sandbox start`, `openshell sandbox stop`, `openshell sandbox suspend`,
+`openshell sandbox resume`, `openshell sandbox delete`.
+
+## Edit a stopped sandbox
+
+**Edit** is offered on a **Stopped** sandbox with no pending gateway operation (next to **Start**
+on the detail page and in the **⋯** menu). It changes:
+
+| Field | Notes |
+|---|---|
+| **Image** | Checked against the image reference format before anything is sent, e.g. `ghcr.io/org/image:tag`, so typos never reach the gateway |
+| **Command** | One box per argument. Values are sent exactly as typed (spaces, quotes, backslashes, newlines, empty arguments); nothing is parsed like a shell. The line below is only a preview. No arguments restores the image's default command |
+| **Environment** | The sandbox's own variables. Clearing all of them removes your overrides; template defaults still apply |
+| **Labels**, **Annotations** | Your keys. Keys owned by the gateway are listed under "Managed by the gateway; kept on save." and cannot be added, changed or removed |
+
+- Only the fields you change are sent, and each one replaces the whole current value (a
+  **Will replace** list shows what will happen). **Save changes** stays disabled until something
+  changed.
+- Saving does not start the sandbox. When the gateway confirms the update and the sandbox is still
+  stopped, **Start now** is offered; it re-checks the sandbox like **Start**.
+- **Changed since you opened it.** If someone else changed the sandbox in the meantime, changes
+  that do not overlap with yours are taken in. Fields or keys you both changed are listed with
+  **Keep mine** and **Use theirs**; choose for each, then save again. If the sandbox was deleted and
+  recreated under the same name, your edits are never applied to the new one: close the dialog and
+  open **Edit** again.
+- **When the result is unknown** (a timeout, a network error, or the gateway has not finished), the
+  WebUI re-reads the sandbox and says what it sees: the gateway is still applying an update, the
+  sandbox already shows your values (which does not prove that your request set them), or nothing
+  visible. It then offers **Check outcome**, which asks the gateway about the same request (same
+  request ID and values) for up to 23 hours. The WebUI never sends the change again as a new
+  request on its own.
+- The unresolved state stays when you close and reopen the dialog or switch workspace or gateway,
+  until the page is reloaded. Reloading is the way out of an attempt that stays unresolved; you are
+  then responsible for checking the sandbox yourself.
+- When the gateway can no longer confirm the result (its replay window passed, or 23 hours did),
+  the dialog shows the current values, and what you submitted next to them (environment values
+  masked) if the dialog stayed open. Start a new edit if you still want the change.
+- The browser keeps the values you submitted only while it may still need them: never after the
+  gateway confirmed the update, and never longer than the 23 hours.
+- **Check outcome** relies on the gateway's replay protection, which keeps results for
+  `mutation_replay_window_seconds` (24 hours by default).
+- While the gateway is applying or recovering an update, **Start**, **Stop** and **Edit** are
+  disabled; it completes or recovers the update on its own. Use the OpenShell CLI for details.
+- The compute driver decides which fields it can change. If it cannot change the image, command or
+  environment of a sandbox, those fields are disabled for that sandbox and labels and annotations
+  stay editable. On a gateway without sandbox editing, **Edit** is disabled with an explanation.
 
 ## Sandbox detail page
 
-The header shows the name, phase, workspace and image, with **Terminal**, **Start** or
-**Stop**, and **Delete** buttons. **Terminal** needs a ready sandbox.
+The header shows the name, phase, workspace and image, with **Terminal**, the lifecycle buttons
+for the sandbox's phase (see above), and **Delete**. **Terminal** needs a ready sandbox.
 
 | Tab | What it covers |
 |---|---|
