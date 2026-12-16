@@ -1032,3 +1032,529 @@ async fn refresh_material_from_a_secret_reaches_the_gateway() {
     assert_eq!(req.material_secrets, [("client_secret".to_owned(), "oauth-client".to_owned())].into());
     assert_eq!(req.secret_material_keys, ["client_id", "client_secret"]);
 }
+
+// --- gateway login and logout (PR 12) ----------------------------------------
+
+mod gateway_auth {
+    use std::{collections::HashMap, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    use common::fake_issuer::{FAKE_ACCESS, FakeIssuer, TokenMode};
+    use openshell_webui::{gateway::login, oauth::OAuthError};
+
+    use super::*;
+
+    fn tok(c: &str) -> String {
+        format!("fake-access-for-{c}")
+    }
+
+    fn rtok(c: &str) -> String {
+        format!("fake-refresh-for-{c}")
+    }
+
+    fn gw_dir(h: &Harness, name: &str) -> PathBuf {
+        h.dir.path().join("gateways").join(name)
+    }
+
+    fn add_oidc_gateway(h: &Harness, name: &str, issuer: &str, extra: Value) {
+        let mut meta = json!({"gateway_endpoint": "https://127.0.0.1:1", "auth_mode": "oidc", "oidc_issuer": issuer});
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            meta[k] = v;
+        }
+        std::fs::create_dir_all(gw_dir(h, name)).unwrap();
+        std::fs::write(gw_dir(h, name).join("metadata.json"), meta.to_string()).unwrap();
+    }
+
+    async fn login_req(h: &Harness, name: &str) -> (StatusCode, Value) {
+        send(&h.app, post(&format!("/api/gateways/{name}/login"), json!({}))).await
+    }
+
+    async fn logout_req(h: &Harness, name: &str) -> (StatusCode, Value) {
+        send(&h.app, post(&format!("/api/gateways/{name}/logout"), json!({}))).await
+    }
+
+    fn query(url: &str) -> HashMap<String, String> {
+        url::Url::parse(url).unwrap().query_pairs().into_owned().collect()
+    }
+
+    /// Starts a login; returns `(flow_id, state)`.
+    async fn start_login(h: &Harness, name: &str) -> (String, String) {
+        let (status, body) = login_req(h, name).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let state = query(body["authorize_url"].as_str().unwrap())["state"].clone();
+        (body["flow_id"].as_str().unwrap().to_owned(), state)
+    }
+
+    async fn fetch_text(app: &Router, req: Request<Body>) -> (StatusCode, String) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn callback(app: &Router, state: &str, code: &str) -> StatusCode {
+        fetch_text(app, get(&format!("/callback?state={state}&code={code}"))).await.0
+    }
+
+    async fn flow(h: &Harness, id: &str) -> Value {
+        send(&h.app, get(&format!("/api/oauth/flows/{id}"))).await.1
+    }
+
+    async fn wait_flow(h: &Harness, id: &str, status: &str) {
+        for _ in 0..300 {
+            if flow(h, id).await["status"] == status {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("flow {id} never reached {status}: {}", flow(h, id).await);
+    }
+
+    fn token_json(h: &Harness, name: &str) -> Option<Value> {
+        std::fs::read(gw_dir(h, name).join("oidc_token.json")).ok().map(|b| serde_json::from_slice(&b).unwrap())
+    }
+
+    fn marker(h: &Harness, name: &str) -> bool {
+        gw_dir(h, name).join("oidc_login_prompt_required").exists()
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn audits(h: &Harness, method: &str) -> Vec<Value> {
+        h.audit.tail(100).into_iter().filter(|e| e["method"] == method).collect()
+    }
+
+    async fn summary(h: &Harness, name: &str) -> Value {
+        let (_, body) = send(&h.app, get("/api/gateways")).await;
+        body.as_array().unwrap().iter().find(|g| g["name"] == name).unwrap()["oidc_token"].clone()
+    }
+
+    #[tokio::test]
+    async fn login_round_trip_writes_the_cli_bundle() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(
+            &h,
+            "corp",
+            &iss.issuer,
+            json!({"oidc_client_id":"webui-test","oidc_audience":"api://gw","oidc_scopes":"profile"}),
+        );
+        assert_eq!(summary(&h, "corp").await, "missing");
+        let (status, body) = login_req(&h, "corp").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["authorize_url", "flow_id"]);
+        let url = body["authorize_url"].as_str().unwrap();
+        assert!(url.starts_with(&format!("{}/authorize?", iss.issuer)), "{url}");
+        let q = query(url);
+        assert_eq!(q["fixed"], "1");
+        assert_eq!(q["client_id"], "webui-test");
+        assert_eq!(q["scope"], "openid profile");
+        assert_eq!(q["audience"], "api://gw");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert!(!q.contains_key("prompt"));
+        let id = body["flow_id"].as_str().unwrap();
+
+        assert_eq!(callback(&h.app, &q["state"], "c1").await, StatusCode::OK);
+        assert_eq!(flow(&h, id).await["status"], "succeeded");
+        let file = gw_dir(&h, "corp").join("oidc_token.json");
+        assert_eq!(
+            token_json(&h, "corp").unwrap(),
+            json!({"access_token": tok("c1"), "refresh_token": rtok("c1"), "issuer": iss.issuer, "client_id": "webui-test"})
+        );
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(summary(&h, "corp").await, "valid");
+        let entries = audits(&h, "GatewayLogin");
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0]["gateway"].as_str(), entries[0]["result"].as_str()), (Some("corp"), Some("ok")));
+        // A plaintext gateway carries no summary.
+        let (_, list) = send(&h.app, get("/api/gateways")).await;
+        assert!(list.as_array().unwrap().iter().find(|g| g["name"] == "fake").unwrap().get("oidc_token").is_none());
+    }
+
+    #[tokio::test]
+    async fn logout_then_login_prompts_again() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let (_, state) = start_login(&h, "corp").await;
+        assert_eq!(callback(&h.app, &state, "c1").await, StatusCode::OK);
+        assert_eq!(logout_req(&h, "corp").await, (StatusCode::OK, json!({})));
+        assert!(token_json(&h, "corp").is_none());
+        assert!(marker(&h, "corp"));
+        assert_eq!(audits(&h, "GatewayLogout").last().unwrap()["result"], "ok");
+        assert_eq!(summary(&h, "corp").await, "missing");
+
+        let (status, body) = login_req(&h, "corp").await;
+        assert_eq!(status, StatusCode::OK);
+        let q = query(body["authorize_url"].as_str().unwrap());
+        assert_eq!(q["prompt"], "login");
+        assert_eq!(callback(&h.app, &q["state"], "c2").await, StatusCode::OK);
+        assert!(!marker(&h, "corp"));
+        assert_eq!(token_json(&h, "corp").unwrap()["access_token"], tok("c2"));
+    }
+
+    #[tokio::test]
+    async fn logout_without_token_succeeds_and_sets_marker() {
+        let h = harness(false).await;
+        add_oidc_gateway(&h, "corp", "https://idp.test", json!({}));
+        assert_eq!(logout_req(&h, "corp").await, (StatusCode::OK, json!({})));
+        assert_eq!(std::fs::read(gw_dir(&h, "corp").join("oidc_login_prompt_required")).unwrap(), b"1\n");
+        assert_eq!(mode(&gw_dir(&h, "corp").join("oidc_login_prompt_required")), 0o600);
+        assert!(token_json(&h, "corp").is_none());
+        assert_eq!(audits(&h, "GatewayLogout").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn logout_cancels_a_pending_login() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let (id, state) = start_login(&h, "corp").await;
+        assert_eq!(logout_req(&h, "corp").await.0, StatusCode::OK);
+        assert_eq!(flow(&h, &id).await["status"], "cancelled");
+        assert_eq!(callback(&h.app, &state, "c1").await, StatusCode::FORBIDDEN);
+        assert!(iss.token_requests().is_empty());
+        assert!(token_json(&h, "corp").is_none());
+        assert!(marker(&h, "corp"));
+        let logins = audits(&h, "GatewayLogin");
+        assert_eq!(logins.len(), 1);
+        assert_eq!(logins[0]["error"], oauth::CANCELLED_TEXT);
+        assert_eq!(audits(&h, "GatewayLogout").len(), 1);
+        assert_eq!(audits(&h, "GatewayLogout")[0]["result"], "ok");
+    }
+
+    #[tokio::test]
+    async fn logout_during_token_exchange_wins() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::Slow(Duration::from_millis(500)));
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let (id, state) = start_login(&h, "corp").await;
+        let app = h.app.clone();
+        let cb = tokio::spawn(async move { callback(&app, &state, "c1").await });
+        wait_flow(&h, &id, "completing").await;
+        assert_eq!(logout_req(&h, "corp").await.0, StatusCode::OK);
+        assert_eq!(cb.await.unwrap(), StatusCode::CONFLICT);
+        assert_eq!(flow(&h, &id).await["status"], "cancelled");
+        assert!(token_json(&h, "corp").is_none());
+        assert!(marker(&h, "corp"));
+        let logins = audits(&h, "GatewayLogin");
+        assert_eq!(logins.len(), 1);
+        assert_eq!(logins[0]["error"], oauth::CANCELLED_TEXT);
+    }
+
+    /// The narrower window: the exchange is done and `on_tokens` waits for
+    /// the registry transaction when the logout lands. The completion sees
+    /// the cancellation inside the transaction and does not commit.
+    #[tokio::test]
+    async fn logout_while_completion_waits_for_the_lock_wins() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let (id, state) = start_login(&h, "corp").await;
+        let held = h.state.registry_writer.transaction("corp").await;
+        let app = h.app.clone();
+        let cb = tokio::spawn(async move { callback(&app, &state, "c1").await });
+        for _ in 0..300 {
+            if !iss.token_requests().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(flow(&h, &id).await["status"], "completing");
+        let app = h.app.clone();
+        let lo = tokio::spawn(async move { send(&app, post("/api/gateways/corp/logout", json!({}))).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        assert_eq!(cb.await.unwrap(), StatusCode::CONFLICT);
+        assert_eq!(lo.await.unwrap().0, StatusCode::OK);
+        assert_eq!(flow(&h, &id).await["status"], "cancelled");
+        assert!(token_json(&h, "corp").is_none());
+        assert!(marker(&h, "corp"));
+        let logins = audits(&h, "GatewayLogin");
+        assert_eq!(logins.len(), 1);
+        assert_eq!(logins[0]["error"], oauth::CANCELLED_TEXT);
+    }
+
+    #[tokio::test]
+    async fn endpoint_change_during_authorization_is_refused() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let (id, state) = start_login(&h, "corp").await;
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({"gateway_endpoint": "https://127.0.0.1:2"}));
+        assert_eq!(callback(&h.app, &state, "c1").await, StatusCode::BAD_REQUEST);
+        let f = flow(&h, &id).await;
+        assert_eq!((f["status"].as_str(), f["error"].as_str()), (Some("failed"), Some(login::GATEWAY_CHANGED)));
+        assert!(token_json(&h, "corp").is_none());
+        assert_eq!(audits(&h, "GatewayLogin")[0]["error"], login::GATEWAY_CHANGED);
+    }
+
+    #[tokio::test]
+    async fn gateway_deleted_and_recreated_is_refused() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let (id, state) = start_login(&h, "corp").await;
+        std::fs::remove_dir_all(gw_dir(&h, "corp")).unwrap();
+        callback(&h.app, &state, "c1").await;
+        let f = flow(&h, &id).await;
+        assert_eq!((f["status"].as_str(), f["error"].as_str()), (Some("failed"), Some(login::GATEWAY_GONE)));
+        assert!(!gw_dir(&h, "corp").exists());
+
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let (id, state) = start_login(&h, "corp").await;
+        std::fs::remove_dir_all(gw_dir(&h, "corp")).unwrap();
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({"oidc_client_id": "someone-else"}));
+        callback(&h.app, &state, "c2").await;
+        let f = flow(&h, &id).await;
+        assert_eq!((f["status"].as_str(), f["error"].as_str()), (Some("failed"), Some(login::GATEWAY_CHANGED)));
+        assert!(token_json(&h, "corp").is_none());
+    }
+
+    #[tokio::test]
+    async fn two_logins_only_the_newest_commits() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        // (a) The older one is still pending: the newer start cancels it.
+        let (id1, s1) = start_login(&h, "corp").await;
+        let (_id2, s2) = start_login(&h, "corp").await;
+        assert_eq!(flow(&h, &id1).await["status"], "cancelled");
+        assert_eq!(audits(&h, "GatewayLogin").len(), 1);
+        assert_eq!(callback(&h.app, &s2, "c2").await, StatusCode::OK);
+        assert_eq!(callback(&h.app, &s1, "c1").await, StatusCode::FORBIDDEN);
+        let reqs = iss.token_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["code"], "c2");
+        assert_eq!(token_json(&h, "corp").unwrap()["access_token"], tok("c2"));
+
+        // (b) The older one is exchanging: the newer start is refused.
+        iss.set_mode(TokenMode::Slow(Duration::from_millis(500)));
+        let (id1, s1) = start_login(&h, "corp").await;
+        let app = h.app.clone();
+        let cb = tokio::spawn(async move { callback(&app, &s1, "c1").await });
+        wait_flow(&h, &id1, "completing").await;
+        assert_eq!(
+            login_req(&h, "corp").await,
+            (StatusCode::CONFLICT, json!({"error": "a sign-in for this is already completing; wait for it to finish"}))
+        );
+        assert_eq!(cb.await.unwrap(), StatusCode::OK);
+        // Slow answers with the fixed token set, not per code.
+        assert_eq!(token_json(&h, "corp").unwrap()["access_token"], FAKE_ACCESS);
+
+        let mut names: Vec<String> = std::fs::read_dir(gw_dir(&h, "corp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["metadata.json", "oidc_token.json"]);
+        assert_eq!(mode(&gw_dir(&h, "corp").join("oidc_token.json")), 0o600);
+    }
+
+    #[tokio::test]
+    async fn idp_refresh_and_expiry_variants_are_stored_like_the_cli() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        for (m, check) in [
+            (TokenMode::Minimal, "minimal"),
+            (TokenMode::MissingRefresh, "missing"),
+            (TokenMode::BlankRefresh, "blank"),
+        ] {
+            iss.set_mode(m);
+            let (_, state) = start_login(&h, "corp").await;
+            assert_eq!(callback(&h.app, &state, "c1").await, StatusCode::OK, "{check}");
+            let t = token_json(&h, "corp").unwrap();
+            let mut keys: Vec<_> = t.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            match check {
+                "minimal" => assert_eq!(keys, ["access_token", "client_id", "issuer"]),
+                "missing" => assert_eq!(keys, ["access_token", "client_id", "expires_at", "issuer"]),
+                _ => assert_eq!(t["refresh_token"], ""),
+            }
+            assert_eq!(summary(&h, "corp").await, "valid", "{check}");
+        }
+    }
+
+    #[tokio::test]
+    async fn issuer_with_trailing_slash_signs_in_and_is_stored_verbatim() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        let issuer = format!("{}/", iss.issuer);
+        add_oidc_gateway(&h, "corp", &issuer, json!({}));
+        let (_, state) = start_login(&h, "corp").await;
+        assert_eq!(callback(&h.app, &state, "c1").await, StatusCode::OK);
+        assert_eq!(token_json(&h, "corp").unwrap()["issuer"], issuer);
+    }
+
+    #[tokio::test]
+    async fn login_refusals_use_fixed_texts() {
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        let err = |m: &str| json!({ "error": m });
+        assert_eq!(login_req(&h, "fake").await, (StatusCode::BAD_REQUEST, err(login::NOT_OIDC)));
+        add_oidc_gateway(&h, "cf", &iss.issuer, json!({"auth_mode": "cloudflare_jwt"}));
+        assert_eq!(login_req(&h, "cf").await, (StatusCode::BAD_REQUEST, err(login::CLOUDFLARE_USE_CLI)));
+        add_oidc_gateway(&h, "noiss", &iss.issuer, json!({"oidc_issuer": null}));
+        assert_eq!(login_req(&h, "noiss").await, (StatusCode::BAD_REQUEST, err(login::NO_ISSUER)));
+
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        add_oidc_gateway(&h, "closed", &closed, json!({}));
+        assert_eq!(login_req(&h, "closed").await, (StatusCode::BAD_GATEWAY, err(OAuthError::Unreachable.text())));
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        iss.set_discovery(
+            json!({"issuer": "http://other.test", "authorization_endpoint": format!("{}/authorize", iss.issuer),
+                                  "token_endpoint": format!("{}/token", iss.issuer)}),
+        );
+        assert_eq!(login_req(&h, "corp").await, (StatusCode::BAD_GATEWAY, err(OAuthError::IssuerMismatch.text())));
+        iss.set_discovery(iss.default_discovery());
+
+        let gws = h.dir.path().join("gateways");
+        std::fs::set_permissions(&gws, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe_ok = std::fs::write(gws.join(".root-probe"), b"").is_ok();
+        if !probe_ok {
+            assert_eq!(
+                login_req(&h, "corp").await,
+                (
+                    StatusCode::FORBIDDEN,
+                    err(openshell_webui::gateway::registry_write::RegistryWriteError::NotWritable.text())
+                )
+            );
+        }
+        let _ = std::fs::remove_file(gws.join(".root-probe"));
+        std::fs::set_permissions(&gws, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // No redirect URI: 503 before any network call (a closed issuer would give 502).
+        let off = harness_with_oauth(false, Updates::new(None), None).await;
+        add_oidc_gateway(&off, "closed", &closed, json!({}));
+        assert_eq!(login_req(&off, "closed").await, (StatusCode::SERVICE_UNAVAILABLE, err(oauth::NO_REDIRECT_TEXT)));
+        assert!(iss.token_requests().is_empty());
+
+        assert_eq!(logout_req(&h, "fake").await, (StatusCode::BAD_REQUEST, err(login::NOT_OIDC)));
+
+        let ro = harness(true).await;
+        add_oidc_gateway(&ro, "corp", &iss.issuer, json!({}));
+        assert_eq!(login_req(&ro, "corp").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(logout_req(&ro, "corp").await.0, StatusCode::FORBIDDEN);
+        assert!(!marker(&ro, "corp"));
+        assert!(ro.audit.tail(10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_auth_routes_validate_names() {
+        let h = harness(false).await;
+        for name in ["a%20b", "a%2Fb", "..%2Fx", "%2E%2E"] {
+            for action in ["login", "logout"] {
+                let (status, _) = send(&h.app, post(&format!("/api/gateways/{name}/{action}"), json!({}))).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{name} {action}");
+            }
+        }
+        let mut top: Vec<String> = std::fs::read_dir(h.dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        top.sort();
+        assert!(top.iter().all(|n| ["gateways", "audit.jsonl"].contains(&n.as_str())), "{top:?}");
+        assert_eq!(login_req(&h, "nope").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(logout_req(&h, "nope").await.0, StatusCode::NOT_FOUND);
+        add_oidc_gateway(&h, "team.gw-1_a", "https://idp.test", json!({}));
+        assert_eq!(logout_req(&h, "team.gw-1_a").await.0, StatusCode::OK);
+        let no_csrf = Request::post("/api/gateways/team.gw-1_a/logout")
+            .header("host", HOST)
+            .header("origin", format!("http://{HOST}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&h.app, no_csrf).await.0, StatusCode::FORBIDDEN);
+    }
+
+    /// Collects everything the fmt subscriber writes.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn login_never_leaks_tokens_code_or_verifier() {
+        let logs = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("openshell_webui=trace,tower_http=trace"))
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        // Global: see the same test in tests/oauth.rs.
+        tracing::subscriber::set_global_default(subscriber).expect("the only test in api.rs that installs one");
+
+        let h = harness(false).await;
+        let iss = FakeIssuer::start().await;
+        iss.set_mode(TokenMode::PerCodeTokens);
+        add_oidc_gateway(&h, "corp", &iss.issuer, json!({}));
+        let mut bodies = Vec::new();
+        let (c1, c2) = ("c1-fake-code-not-real", "c2-fake-code-not-real");
+
+        let (s, body) = fetch_text(&h.app, post("/api/gateways/corp/login", json!({}))).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let state = query(v["authorize_url"].as_str().unwrap())["state"].clone();
+        bodies.push(body);
+        bodies.push(fetch_text(&h.app, get(&format!("/callback?state={state}&code={c1}"))).await.1);
+        bodies.push(fetch_text(&h.app, get(&format!("/api/oauth/flows/{}", v["flow_id"].as_str().unwrap()))).await.1);
+        bodies.push(fetch_text(&h.app, get("/api/gateways")).await.1);
+        bodies.push(fetch_text(&h.app, post("/api/gateways/corp/logout", json!({}))).await.1);
+
+        iss.set_mode(TokenMode::EchoCodeError);
+        let (_, body) = fetch_text(&h.app, post("/api/gateways/corp/login", json!({}))).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let state = query(v["authorize_url"].as_str().unwrap())["state"].clone();
+        bodies.push(body);
+        bodies.push(fetch_text(&h.app, get(&format!("/callback?state={state}&code={c2}"))).await.1);
+        bodies.push(fetch_text(&h.app, get(&format!("/api/oauth/flows/{}", v["flow_id"].as_str().unwrap()))).await.1);
+
+        let mut secrets = vec![tok(c1), rtok(c1), c1.to_owned(), c2.to_owned()];
+        for r in iss.token_requests() {
+            secrets.push(r["code_verifier"].clone());
+        }
+        assert_eq!(iss.token_requests().len(), 2);
+        let audit = std::fs::read_to_string(h.audit.path()).unwrap();
+        assert!(audit.contains("GatewayLogin") && audit.contains("GatewayLogout"));
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("/callback"), "the capture works");
+        for secret in &secrets {
+            for b in &bodies {
+                assert!(!b.contains(secret.as_str()), "{secret} in a response");
+            }
+            assert!(!audit.contains(secret.as_str()), "{secret} in the audit log");
+            assert!(!logs.contains(secret.as_str()), "{secret} in the log");
+        }
+    }
+}

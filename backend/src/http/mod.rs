@@ -3,6 +3,7 @@
 mod assets;
 mod calls;
 mod files;
+mod gateway_auth;
 pub mod guard;
 mod local;
 mod oauth;
@@ -42,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         .merge(terminal::routes())
         .merge(watch::routes())
         .merge(oauth::routes())
+        .merge(gateway_auth::routes())
         .fallback(assets::fallback)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))

@@ -29,7 +29,8 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/about.rs` | WebUI and CLI versions, cached latest-release check |
 | `src/gateway/registry.rs` | Reads the CLI gateway registry; `is_gateway_name` |
 | `src/gateway/registry_write.rs` | The only writer of the CLI registry: `RegistryWriter` (`is_writable`, `exists`, `fingerprint`) and `RegistryTxn` guards (`transaction` shared, `transaction_exclusive` for create, remove and `active_gateway`); atomic writes with CLI modes, symlinks refused |
-| `src/gateway/oidc_token.rs` | `TokenState` and `token_state`: the OIDC token file's state, bounded read, symlink refused; the client's bearer token comes from the same parser |
+| `src/gateway/oidc_token.rs` | Read side: `TokenState` and `token_state`, the OIDC token file's state, bounded read, symlink refused; the client's bearer token comes from the same parser. Write side: `OidcTokenBundle`, `bundle_from_tokens`, `to_json` (the CLI's format) and the `TokenSummary` that `/api/gateways` reports |
+| `src/gateway/login.rs` | OIDC gateway login and logout: settings, scopes and parameters as the CLI builds them, `LoginTicket`, `flow_spec`, `complete`, `logout`, `annotate_token_states` |
 | `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls |
 | `src/gateway/codec.rs` | `DynamicCodec` for `DynamicMessage` |
 | `src/gateway/mod.rs` | `Gateways`: connection pool, `call`, `call_json`, `list_all` |
@@ -44,6 +45,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/http/files.rs` | File browser routes |
 | `src/http/local.rs` | Local containers and gateway log routes |
 | `src/http/oauth.rs` | `GET /callback` (static pages) and the flow status route |
+| `src/http/gateway_auth.rs` | Gateway login and logout routes |
 | `src/http/proto_json.rs` | `ProtoJson`, the redacting response type |
 | `src/http/assets.rs` | Embedded frontend and SPA fallback |
 
@@ -59,6 +61,10 @@ PR 6 adds no route that starts a flow or writes the registry; features do that f
 - `cancel_key` cannot stop an `on_tokens` that is already running, so a handler calls `oauth::flow_cancelled()` inside its registry transaction, right before it commits, and writes nothing when it is true. Without that check, a logout that lands during a login completion would be undone. A panicking `on_tokens` ends the flow `failed` ("the sign-in could not be completed") and frees its key.
 - Registry changes go through `s.registry_writer.transaction(name)` (or `transaction_exclusive` for create, remove and `active_gateway`); the guard holds the locks until it drops.
 
+### Gateway login and logout
+
+`POST /api/gateways/{name}/login` starts the flow with key `gateway-login:{name}` and returns `{flow_id, authorize_url}`; `POST /api/gateways/{name}/logout` returns `{}`. Login start captures a `LoginTicket` inside the gateway's transaction: the registration fingerprint (SHA-256 of `metadata.json`) and the gateway's logout epoch (`Inner.login_epochs`). Completion runs `login::complete` inside `transaction(name)`: it refuses when the fingerprint changed or is gone (`the gateway was removed during sign-in` never recreates the directory), when the epoch moved, or when `oauth::flow_cancelled()` is true, and otherwise writes `oidc_token.json` and removes `oidc_login_prompt_required`. Logout calls `cancel_key` first, then in one transaction bumps the epoch, removes the token and writes the marker. Each login flow writes exactly one `GatewayLogin` audit entry (from `on_tokens` or `on_failure`), each logout one `GatewayLogout`. `gateway/oidc_token.rs` holds PR 6's read side and PR 12's write side; the conformance fixture `src/gateway/testdata/oidc-token-bundle.json` (copied from upstream `sdk/conformance/`) pins the format byte for byte. No re-dial is needed after a login: the gateway client re-reads the token file on every call, and the pool key (`endpoint|auth_mode`) does not change.
+
 ## API routes
 
 Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. Sandbox routes take `?workspace=` (`*` for all workspaces, empty for `default`).
@@ -69,7 +75,9 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /callback` | `oauth.rs` | OAuth redirect target, outside `/api`. Static HTML without script: 200 complete, 403 unknown/used/expired/cancelled `state`, 400 failed, 409 cancelled during completion. `HEAD` answers 200 and touches no flow |
 | `GET /api/oauth/flows/{id}` | `oauth.rs` | `{status: pending\|completing\|succeeded\|failed\|expired\|cancelled, error?}`; 404 `unknown sign-in` for unknown or malformed ids |
 | `GET /api/about` | `calls.rs` | WebUI version, CLI version, update check |
-| `GET /api/gateways` | `reads.rs` | Registered gateways |
+| `GET /api/gateways` | `reads.rs` | Registered gateways; OIDC entries carry `oidc_token: valid\|expired\|missing\|unreadable` |
+| `POST /api/gateways/{name}/login` | `gateway_auth.rs` | Starts an OIDC gateway login: `{flow_id, authorize_url}`. 400 not OIDC / no issuer / Cloudflare, 403 read-only or registry not writable, 404, 409 a login is completing, 502 IdP, 503 sign-in unavailable |
+| `POST /api/gateways/{name}/logout` | `gateway_auth.rs` | Cancels any login, removes `oidc_token.json`, writes the login-prompt marker: `{}`; audited |
 | `GET /api/gw/{gw}/health` | `reads.rs` | `Health` |
 | `GET /api/gw/{gw}/whoami` | `reads.rs` | `GetCurrentUser` |
 | `GET /api/gw/{gw}/info` | `reads.rs` | `GetGatewayInfo` |
