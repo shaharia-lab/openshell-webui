@@ -10,12 +10,18 @@ use std::{
 };
 
 use serde::Serialize;
-use serde_json::Value;
-use tokio::sync::watch;
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, watch};
 
-use crate::proto::{
-    api::ProviderProfile,
-    openshell::sandbox::v1::{NetworkAccessPreset, NetworkEndpoint},
+use axum::http::StatusCode;
+
+use crate::{
+    error::ApiError,
+    gateway::Gateways,
+    proto::{
+        api::{ProviderProfile, ProviderProfileResponse, ProviderResponse},
+        openshell::sandbox::v1::{NetworkAccessPreset, NetworkEndpoint},
+    },
 };
 
 /// Parses one `--model-discovery-endpoint` value: a literal loopback
@@ -67,6 +73,8 @@ pub struct ModelDiscovery {
     limits: Limits,
     client: reqwest::Client,
     cache: Mutex<Cache>,
+    /// Bounds whole lookups, not only endpoint requests.
+    permits: Semaphore,
 }
 
 impl ModelDiscovery {
@@ -77,7 +85,8 @@ impl ModelDiscovery {
     #[doc(hidden)]
     pub fn with_limits(allow: Vec<SocketAddr>, limits: Limits) -> Self {
         let client = http_client(limits.fetch_timeout);
-        Self { allow, limits, client, cache: Mutex::default() }
+        let permits = Semaphore::new(limits.concurrency);
+        Self { allow, limits, client, cache: Mutex::default(), permits }
     }
 
     /// Whether any endpoint is allowlisted.
@@ -434,7 +443,6 @@ impl ModelDiscovery {
     /// The models at `addr`, from a response at most `cache_ttl` old.
     /// Concurrent callers share one request. The request runs in its own
     /// task, so it completes its entry even when every caller gives up.
-    #[allow(dead_code)] // called by `lookup`, added with the route
     pub(crate) async fn fetch_cached(&self, addr: SocketAddr) -> ProviderModelsResult {
         let mut rx = {
             let mut cache = self.cache.lock().expect("model cache lock poisoned");
@@ -481,6 +489,90 @@ impl ModelDiscovery {
         }
         .unwrap_or(ProviderModelsResult::Unreachable { reason: Unreachable::BadResponse })
     }
+}
+
+// ---------- lookup ----------
+
+impl ModelDiscovery {
+    /// The models of provider `name` in workspace `workspace` on gateway
+    /// `gw`. Provider, profile and allowlist are checked on every call; only
+    /// the endpoint's response is cached. Gateway errors carry fixed text.
+    pub async fn lookup(
+        &self,
+        gateways: &Gateways,
+        gw: &str,
+        workspace: &str,
+        name: &str,
+    ) -> Result<ProviderModelsResult, ApiError> {
+        let unsupported = |reason| Ok(ProviderModelsResult::Unsupported { reason });
+        if !self.enabled() {
+            return unsupported(Unsupported::DiscoveryDisabled);
+        }
+        if !gateways.registry().get(gw)?.local {
+            return unsupported(Unsupported::RemoteGateway);
+        }
+        tokio::time::timeout(self.limits.lookup_deadline, self.lookup_within_deadline(gateways, gw, workspace, name))
+            .await
+            .unwrap_or_else(|_| Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "provider lookup timed out")))
+    }
+
+    async fn lookup_within_deadline(
+        &self,
+        gateways: &Gateways,
+        gw: &str,
+        workspace: &str,
+        name: &str,
+    ) -> Result<ProviderModelsResult, ApiError> {
+        let unsupported = |reason| Ok(ProviderModelsResult::Unsupported { reason });
+        let _permit = self.permits.acquire().await.map_err(|_| sanitize(ApiError::internal("closed")))?;
+
+        let request = json!({ "name": name, "workspace_scope": { "workspace": workspace } });
+        let provider = gateways
+            .call_json(gw, "GetProvider", request)
+            .await
+            .and_then(|m| transcode::<ProviderResponse>(&m))
+            .map_err(sanitize)?
+            .provider
+            .unwrap_or_default();
+        if provider.r#type.is_empty() {
+            return unsupported(Unsupported::NotInference);
+        }
+
+        let mut request = json!({ "id": provider.r#type });
+        if !provider.profile_workspace.is_empty() {
+            request["workspace_scope"] = json!({ "workspace": provider.profile_workspace });
+        }
+        let profile = match gateways.call_json(gw, "GetProviderProfile", request).await {
+            Err(e) if matches!(e.grpc_code, Some("NotFound" | "Unimplemented")) => {
+                return unsupported(Unsupported::NotInference);
+            }
+            result => result.and_then(|m| transcode::<ProviderProfileResponse>(&m)).map_err(sanitize)?,
+        };
+        let Some(profile) = profile.profile else { return unsupported(Unsupported::NotInference) };
+
+        match select_endpoint(&profile, &self.allow) {
+            Ok(addr) => Ok(self.fetch_cached(addr).await),
+            Err(reason) => unsupported(reason),
+        }
+    }
+}
+
+/// Reads a gateway response as its generated type, so only the fields the
+/// lookup needs are used and nothing else is passed on.
+fn transcode<T: prost::Message + Default>(m: &prost_reflect::DynamicMessage) -> Result<T, ApiError> {
+    m.transcode_to::<T>().map_err(|_| ApiError::internal("invalid gateway response"))
+}
+
+/// Replaces a gateway error's text with a fixed message for its status;
+/// gateway text may carry secrets.
+fn sanitize(e: ApiError) -> ApiError {
+    let message = match e.status {
+        StatusCode::NOT_FOUND => "provider not found",
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "permission denied",
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => "gateway unavailable",
+        _ => "provider lookup failed",
+    };
+    ApiError { message: message.into(), ..e }
 }
 
 #[cfg(test)]

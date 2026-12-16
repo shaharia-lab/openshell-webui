@@ -1,8 +1,12 @@
 //! End-to-end tests of the HTTP API against an in-process fake gateway.
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
     time::Duration,
 };
 
@@ -18,18 +22,22 @@ use openshell_webui::{
     gateway::{Gateways, Registry},
     http::router,
     local::gateway_log::LogSource,
-    models::ModelDiscovery,
+    models::{Limits, ModelDiscovery},
     proto::{
         api::{
             open_shell_server::{OpenShell, OpenShellServer},
             *,
         },
-        openshell::datamodel::v1::{ObjectMeta, Provider, workspace_selector},
+        openshell::{
+            datamodel::v1::{ObjectMeta, Provider, WorkspaceSelector, workspace_selector},
+            sandbox::v1::{NetworkAccessPreset, NetworkEndpoint},
+        },
     },
     state::{self, AppState, Inner},
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Response, Status};
 use tower::ServiceExt;
@@ -47,6 +55,22 @@ struct FakeGateway {
     /// every stdin chunk received.
     files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     stdin_chunks: Arc<Mutex<Vec<usize>>>,
+    /// Providers by (workspace, name) and profiles by (profile workspace or
+    /// "", id), for the model lookup.
+    providers: Arc<Mutex<HashMap<(String, String), Provider>>>,
+    profiles: Arc<Mutex<HashMap<(String, String), ProviderProfile>>>,
+    /// `GetProvider` requests received.
+    provider_calls: Arc<AtomicUsize>,
+    /// When set, `GetProvider` waits for it.
+    provider_gate: Option<Arc<Notify>>,
+}
+
+/// The named workspace of a request's scope, or "" without one.
+fn scope_name(scope: Option<WorkspaceSelector>) -> String {
+    match scope.and_then(|w| w.selection) {
+        Some(workspace_selector::Selection::Workspace(ws)) => ws,
+        _ => String::new(),
+    }
 }
 
 type EventStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<ExecSandboxEvent, Status>> + Send>>;
@@ -87,13 +111,46 @@ impl OpenShell for FakeGateway {
         Ok(Response::new(page))
     }
 
-    async fn get_provider(&self, _: tonic::Request<GetProviderRequest>) -> Result<Response<ProviderResponse>, Status> {
-        let provider = Provider {
-            r#type: "anthropic".into(),
-            credentials: [("API_KEY".to_owned(), "sk-not-a-real-key".to_owned())].into(),
-            ..Default::default()
-        };
-        Ok(Response::new(ProviderResponse { provider: Some(provider), ..Default::default() }))
+    async fn get_provider(
+        &self,
+        req: tonic::Request<GetProviderRequest>,
+    ) -> Result<Response<ProviderResponse>, Status> {
+        self.provider_calls.fetch_add(1, SeqCst);
+        if let Some(gate) = &self.provider_gate {
+            gate.notified().await;
+        }
+        let req = req.into_inner();
+        let key = (scope_name(req.workspace_scope), req.name.clone());
+        if let Some(provider) = self.providers.lock().unwrap().get(&key).cloned() {
+            return Ok(Response::new(ProviderResponse { provider: Some(provider), ..Default::default() }));
+        }
+        match req.name.as_str() {
+            "leaky" => Err(Status::internal("token sk-not-a-real-key")),
+            "p" => {
+                let provider = Provider {
+                    r#type: "anthropic".into(),
+                    credentials: [("API_KEY".to_owned(), "sk-not-a-real-key".to_owned())].into(),
+                    ..Default::default()
+                };
+                Ok(Response::new(ProviderResponse { provider: Some(provider), ..Default::default() }))
+            }
+            name => Err(Status::not_found(format!("no provider {name:?} in workspace {:?}", key.0))),
+        }
+    }
+
+    async fn get_provider_profile(
+        &self,
+        req: tonic::Request<GetProviderProfileRequest>,
+    ) -> Result<Response<ProviderProfileResponse>, Status> {
+        let req = req.into_inner();
+        if req.id == "old-gw" {
+            return Err(Status::unimplemented("GetProviderProfile"));
+        }
+        let key = (scope_name(req.workspace_scope), req.id.clone());
+        match self.profiles.lock().unwrap().get(&key).cloned() {
+            Some(profile) => Ok(Response::new(ProviderProfileResponse { profile: Some(profile) })),
+            None => Err(Status::not_found(format!("no profile {:?}", req.id))),
+        }
     }
 
     /// Emulates the few shell scripts the file browser runs.
@@ -504,4 +561,330 @@ async fn about_does_not_offer_an_older_or_unreachable_release() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["latest_release"], Value::Null);
     assert_eq!(body["update_available"], false);
+}
+
+// ---------- provider models ----------
+
+/// Serves `body` as `/v1/models` and counts the requests.
+async fn fake_models(body: Value) -> (SocketAddr, Arc<Mutex<usize>>) {
+    fake_models_after(body, Duration::ZERO).await
+}
+
+async fn fake_models_after(body: Value, delay: Duration) -> (SocketAddr, Arc<Mutex<usize>>) {
+    let hits = Arc::new(Mutex::new(0));
+    let counter = hits.clone();
+    let app = Router::new().route(
+        "/v1/models",
+        axum::routing::get(move || {
+            *counter.lock().unwrap() += 1;
+            let body = body.clone();
+            async move {
+                tokio::time::sleep(delay).await;
+                axum::Json(body)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, hits)
+}
+
+/// A llama.cpp `/v1/models` body with one model.
+fn llama_body(model_id: &str) -> Value {
+    json!({"object": "list", "data": [{"id": model_id, "owned_by": "llamacpp", "meta": {"n_ctx": 32768}}]})
+}
+
+fn local_endpoint(port: u16) -> NetworkEndpoint {
+    NetworkEndpoint {
+        host: "host.openshell.internal".into(),
+        port: port.into(),
+        protocol: "rest".into(),
+        access: NetworkAccessPreset::ReadWrite.into(),
+        ..Default::default()
+    }
+}
+
+fn provider(ws: &str, name: &str, kind: &str) -> Provider {
+    Provider {
+        metadata: Some(ObjectMeta { name: name.into(), ..Default::default() }),
+        r#type: kind.into(),
+        profile_workspace: ws.into(),
+        credentials: [("API_KEY".to_owned(), "sk-not-a-real-key".to_owned())].into(),
+        ..Default::default()
+    }
+}
+
+fn inference_profile(endpoints: Vec<NetworkEndpoint>) -> ProviderProfile {
+    ProviderProfile { id: "llamacpp-openai".into(), inference_capable: true, endpoints, ..Default::default() }
+}
+
+/// A `llamacpp-openai` provider in `ws` whose profile (also in `ws`) points
+/// at `host.openshell.internal:{port}`.
+fn llama(fake: &FakeGateway, ws: &str, name: &str, port: u16, model_id: &str) {
+    let mut p = provider(ws, name, "llamacpp-openai");
+    p.config = [("model".to_owned(), model_id.to_owned())].into();
+    fake.providers.lock().unwrap().insert((ws.into(), name.into()), p);
+    fake.profiles
+        .lock()
+        .unwrap()
+        .insert((ws.into(), "llamacpp-openai".into()), inference_profile(vec![local_endpoint(port)]));
+}
+
+async fn models_harness(fake: FakeGateway, allow: Vec<SocketAddr>) -> Harness {
+    harness_full(false, Updates::new(None), fake, ModelDiscovery::new(allow)).await
+}
+
+fn models_url(name: &str, ws: &str) -> String {
+    format!("/api/gw/fake/providers/{name}/models?workspace={ws}")
+}
+
+fn unsupported(reason: &str) -> Value {
+    json!({"source": "unsupported", "reason": reason})
+}
+
+/// A loopback port with nothing listening.
+fn closed_port() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+}
+
+#[tokio::test]
+async fn provider_models_reads_a_loopback_endpoint_per_workspace() {
+    let (a, _) = fake_models(llama_body("model-a")).await;
+    let (b, _) = fake_models(llama_body("model-b")).await;
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", a.port(), "model-a");
+    llama(&fake, "b", "llama", b.port(), "model-b");
+    let h = models_harness(fake, vec![a, b]).await;
+
+    let (status, body) = send(&h.app, get(&models_url("llama", "a"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"source": "endpoint", "server": "llamacpp",
+               "models": [{"id": "model-a", "status": "loaded", "context": 32768}]})
+    );
+    let (status, body) = send(&h.app, get(&models_url("llama", "b"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["models"][0]["id"], "model-b");
+    assert!(body.get("error").is_none());
+}
+
+#[tokio::test]
+async fn provider_models_rejects_bad_scope_and_unknown_providers() {
+    let (a, _) = fake_models(llama_body("m")).await;
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", a.port(), "m");
+    let h = models_harness(fake.clone(), vec![a]).await;
+    for path in [
+        "/api/gw/fake/providers/llama/models",
+        "/api/gw/fake/providers/llama/models?workspace=",
+        "/api/gw/fake/providers/llama/models?workspace=%2A",
+        "/api/gw/fake/providers/bad%20name/models?workspace=a",
+    ] {
+        let (status, body) = send(&h.app, get(path)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(body["error"].is_string(), "{path}");
+    }
+    assert_eq!(fake.provider_calls.load(SeqCst), 0);
+
+    let (status, body) = send(&h.app, get(&models_url("missing", "a"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, json!({"error": "provider not found", "code": "NotFound"}));
+}
+
+#[tokio::test]
+async fn provider_models_never_leak_gateway_error_text() {
+    let h = models_harness(FakeGateway::default(), vec!["127.0.0.1:9".parse().unwrap()]).await;
+    let res = h.app.clone().oneshot(get(&models_url("leaky", "a"))).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    let text = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["error"], "provider lookup failed");
+    assert!(!text.contains("sk-not-a-real-key"), "{text}");
+}
+
+#[tokio::test]
+async fn provider_models_is_off_without_an_allowlist() {
+    let (a, hits) = fake_models(llama_body("m")).await;
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", a.port(), "m");
+    let h = harness_full(false, Updates::new(None), fake.clone(), ModelDiscovery::new(vec![])).await;
+    let (status, body) = send(&h.app, get(&models_url("llama", "a"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, unsupported("discovery-disabled"));
+    assert_eq!(fake.provider_calls.load(SeqCst), 0);
+    assert_eq!(*hits.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn provider_models_skips_remote_gateways() {
+    let (a, hits) = fake_models(llama_body("m")).await;
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", a.port(), "m");
+    let h = models_harness(fake.clone(), vec![a]).await;
+    let fake_meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(h._dir.path().join("gateways/fake/metadata.json")).unwrap())
+            .unwrap();
+    let far = h._dir.path().join("gateways/far");
+    std::fs::create_dir_all(&far).unwrap();
+    let meta = json!({ "gateway_endpoint": fake_meta["gateway_endpoint"], "is_remote": true });
+    std::fs::write(far.join("metadata.json"), meta.to_string()).unwrap();
+
+    let (status, body) = send(&h.app, get("/api/gw/far/providers/llama/models?workspace=a")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, unsupported("remote-gateway"));
+    assert_eq!(fake.provider_calls.load(SeqCst), 0);
+    assert_eq!(*hits.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn provider_models_treats_a_missing_profile_as_not_inference() {
+    let (a, _) = fake_models(llama_body("m")).await;
+    let fake = FakeGateway::default();
+    for (name, kind) in [("nope", "nope"), ("old", "old-gw"), ("chat", "chat-only")] {
+        fake.providers.lock().unwrap().insert(("a".into(), name.into()), provider("a", name, kind));
+    }
+    let not_inference =
+        ProviderProfile { inference_capable: false, ..inference_profile(vec![local_endpoint(a.port())]) };
+    fake.profiles.lock().unwrap().insert(("a".into(), "chat-only".into()), not_inference);
+    let h = models_harness(fake, vec![a]).await;
+    for name in ["nope", "old", "chat"] {
+        let (status, body) = send(&h.app, get(&models_url(name, "a"))).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        assert_eq!(body, unsupported("not-inference"), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn provider_models_reports_selection_reasons() {
+    let allowed: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", 9999, "m");
+    fake.providers.lock().unwrap().insert(("b".into(), "cloud".into()), provider("b", "cloud", "llamacpp-openai"));
+    let cloud = NetworkEndpoint { host: "api.openai.com".into(), port: 443, ..local_endpoint(443) };
+    fake.profiles.lock().unwrap().insert(("b".into(), "llamacpp-openai".into()), inference_profile(vec![cloud]));
+    let h = models_harness(fake, vec![allowed]).await;
+    assert_eq!(send(&h.app, get(&models_url("llama", "a"))).await.1, unsupported("endpoint-not-allowed"));
+    assert_eq!(send(&h.app, get(&models_url("cloud", "b"))).await.1, unsupported("no-local-endpoint"));
+}
+
+#[tokio::test]
+async fn provider_models_reports_unreachable_without_detail() {
+    let addr = closed_port();
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", addr.port(), "m");
+    let h = models_harness(fake, vec![addr]).await;
+    let (status, body) = send(&h.app, get(&models_url("llama", "a"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"source": "unreachable", "reason": "refused"}));
+}
+
+#[tokio::test]
+async fn provider_models_coalesce_distinct_providers_on_one_endpoint() {
+    let (a, hits) = fake_models_after(llama_body("m"), Duration::from_millis(100)).await;
+    let fake = FakeGateway::default();
+    for i in 0..20 {
+        llama(&fake, "a", &format!("p{i}"), a.port(), "m");
+    }
+    let h = models_harness(fake, vec![a]).await;
+    let urls: Vec<String> = (0..20).map(|i| models_url(&format!("p{i}"), "a")).collect();
+    let results = futures::future::join_all(urls.iter().map(|u| send(&h.app, get(u)))).await;
+    for (status, body) in results {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["source"], "endpoint", "{body}");
+    }
+    assert_eq!(*hits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn provider_models_revalidate_within_the_ttl() {
+    let (a, hits) = fake_models(llama_body("m")).await;
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", a.port(), "m");
+    let h = models_harness(fake.clone(), vec![a]).await;
+    assert_eq!(send(&h.app, get(&models_url("llama", "a"))).await.1["source"], "endpoint");
+    assert_eq!(*hits.lock().unwrap(), 1);
+
+    fake.profiles
+        .lock()
+        .unwrap()
+        .insert(("a".into(), "llamacpp-openai".into()), inference_profile(vec![local_endpoint(9999)]));
+    assert_eq!(send(&h.app, get(&models_url("llama", "a"))).await.1, unsupported("endpoint-not-allowed"));
+
+    fake.providers.lock().unwrap().clear();
+    let (status, body) = send(&h.app, get(&models_url("llama", "a"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "provider not found");
+    assert_eq!(fake.provider_calls.load(SeqCst), 3);
+    assert_eq!(*hits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn provider_models_bound_concurrency_and_time() {
+    let (a, _) = fake_models(llama_body("m")).await;
+    let fake = FakeGateway { provider_gate: Some(Arc::new(Notify::new())), ..FakeGateway::default() };
+    llama(&fake, "a", "llama", a.port(), "m");
+    let limits = Limits { lookup_deadline: Duration::from_millis(300), concurrency: 4, ..Limits::default() };
+    let h = harness_full(false, Updates::new(None), fake.clone(), ModelDiscovery::with_limits(vec![a], limits)).await;
+    let url = models_url("llama", "a");
+    let lookups = futures::future::join_all((0..5).map(|_| send(&h.app, get(&url))));
+    // Measured while all four permits are held: once the first four time
+    // out, the fifth may get a permit just before its own deadline.
+    let while_held = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fake.provider_calls.load(SeqCst)
+    };
+    let (results, calls) = tokio::join!(lookups, while_held);
+    assert_eq!(calls, 4, "the fifth lookup must wait for a permit");
+    for (status, body) in results {
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body, json!({"error": "provider lookup timed out"}));
+    }
+}
+
+#[tokio::test]
+async fn provider_models_recover_after_a_cancelled_lookup() {
+    let (a, hits) = fake_models_after(llama_body("m"), Duration::from_millis(600)).await;
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", a.port(), "m");
+    let limits = Limits {
+        lookup_deadline: Duration::from_millis(300),
+        fetch_timeout: Duration::from_secs(2),
+        ..Limits::default()
+    };
+    let h = harness_full(false, Updates::new(None), fake, ModelDiscovery::with_limits(vec![a], limits)).await;
+    let (status, body) = send(&h.app, get(&models_url("llama", "a"))).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(body["error"], "provider lookup timed out");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (status, body) = send(&h.app, get(&models_url("llama", "a"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["source"], "endpoint");
+    assert_eq!(*hits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn provider_models_work_in_read_only_mode_without_writes() {
+    let (a, _) = fake_models(llama_body("m")).await;
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", a.port(), "m");
+    let h = harness_full(true, Updates::new(None), fake.clone(), ModelDiscovery::new(vec![a])).await;
+    let (status, body) = send(&h.app, get(&models_url("llama", "a"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["source"], "endpoint");
+    assert!(fake.deletes.lock().unwrap().is_empty());
+    assert!(fake.profile_deletes.lock().unwrap().is_empty());
+    assert!(h.audit.tail(10).is_empty());
+}
+
+#[tokio::test]
+async fn provider_models_route_is_behind_the_host_guard() {
+    let (a, _) = fake_models(llama_body("m")).await;
+    let fake = FakeGateway::default();
+    llama(&fake, "a", "llama", a.port(), "m");
+    let h = models_harness(fake.clone(), vec![a]).await;
+    let req = Request::get(models_url("llama", "a")).header("host", "evil.example:8787").body(Body::empty()).unwrap();
+    assert_eq!(send(&h.app, req).await.0, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(fake.provider_calls.load(SeqCst), 0);
 }

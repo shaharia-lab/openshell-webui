@@ -16,6 +16,7 @@ use super::proto_json::ProtoJson;
 use crate::{
     error::{ApiError, ApiResult},
     gateway::Gateway,
+    models::ProviderModelsResult,
     state::AppState,
     validate,
     workspace::Workspace,
@@ -30,6 +31,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/gw/{gw}/workspaces", list("ListWorkspaces", "workspaces", false))
         .route("/api/gw/{gw}/sandboxes", list("ListSandboxes", "sandboxes", true))
         .route("/api/gw/{gw}/providers", list("ListProviders", "providers", true))
+        .route("/api/gw/{gw}/providers/{name}/models", get(provider_models))
         .route("/api/gw/{gw}/profiles", list("ListProviderProfiles", "profiles", true))
         .route("/api/gw/{gw}/services", list("ListServices", "services", true))
         .route("/api/gw/{gw}/templates", list("ListSandboxTemplates", "templates", true))
@@ -83,6 +85,27 @@ fn sandbox_get(method: &'static str, name_field: &'static str) -> MethodRouter<A
             s.gateways.call_json(&gw, method, request).await.map(ProtoJson)
         },
     )
+}
+
+/// The models a provider's local inference endpoint serves (see
+/// `models.rs`). Needs one named workspace.
+async fn provider_models(
+    State(s): State<AppState>,
+    Path((gw, name)): Path<(String, String)>,
+    Query(q): Query<ScopeQuery>,
+) -> ApiResult<Json<ProviderModelsResult>> {
+    let raw = q
+        .workspace
+        .as_deref()
+        .filter(|w| !w.is_empty())
+        .ok_or_else(|| ApiError::bad_request("a workspace is required"))?;
+    let Workspace::Named(ws) = Workspace::parse(Some(raw))? else {
+        return Err(ApiError::bad_request("select one workspace"));
+    };
+    if !validate::is_name(&name) {
+        return Err(ApiError::bad_request("invalid provider name"));
+    }
+    Ok(Json(s.models.lookup(&s.gateways, &gw, &ws, &name).await?))
 }
 
 /// Fields of `GetSandboxConfigResponse` that describe the policy; the rest
