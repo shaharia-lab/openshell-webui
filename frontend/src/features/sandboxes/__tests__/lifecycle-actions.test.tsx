@@ -157,6 +157,42 @@ describe('SandboxLifecycleButtons', () => {
       expect(await screen.findByText(/still pending; nothing was started/)).toBeInTheDocument()
       expect(calls.StartSandbox).toBeUndefined()
     })
+
+    it('start_confirmation_does_not_join_an_in_flight_background_read', async () => {
+      const suspended = lifecycleSandbox('SANDBOX_PHASE_SUSPENDED')
+      const { calls, client } = setup(lifecycleSandbox('SANDBOX_PHASE_STOPPED'), suspended)
+      let release!: () => void
+      const gate = new Promise<void>((r) => (release = r))
+      let gets = 0
+      server.use(
+        http.get('/api/gw/:gw/sandboxes/:name', async () => {
+          const n = ++gets
+          // 1: the click's check. 2: a slow background read, started before
+          // the confirmation, of the old state. 3+: an operation is now pending.
+          if (n === 2) await gate
+          return HttpResponse.json({
+            sandbox:
+              n <= 2 ? suspended : lifecycleSandbox('SANDBOX_PHASE_SUSPENDED', { pending: true }),
+          })
+        }),
+      )
+      const user = userEvent.setup()
+      await enabled('Start')
+      await user.click(button('Start'))
+      const confirmButton = await screen.findByRole('button', { name: 'Start and discard memory' })
+      // Background polling of the same sandbox query, still in flight.
+      void client.refetchQueries({
+        queryKey: qk.gwRead(GW, sandboxPath('web'), { workspace: 'default' }),
+      })
+      await waitFor(() => expect(gets).toBe(2))
+      await user.click(confirmButton)
+      // The re-check sends its own request instead of waiting on the old read.
+      await waitFor(() => expect(gets).toBe(3))
+      expect(await screen.findByText(/still pending; nothing was started/)).toBeInTheDocument()
+      release()
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+      expect(calls.StartSandbox).toBeUndefined()
+    })
   })
 
   it('suspend re-checks the phase first', async () => {

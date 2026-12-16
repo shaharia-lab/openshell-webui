@@ -25,8 +25,10 @@ import { markUnsupported } from '@/lib/unsupported'
 export type CheckedRef = SandboxRef & { id?: string }
 
 /**
- * Re-reads a sandbox from the gateway, ignoring the cache (the cached sandbox
- * query is updated too). `undefined` when it no longer exists.
+ * Re-reads a sandbox from the gateway with a request of its own, ignoring the
+ * cache and never joining a read already in flight (background polling may
+ * have started one before the user confirmed). The cached sandbox query is
+ * updated too. `undefined` when it no longer exists.
  */
 export async function fetchSandboxFresh(
   qc: QueryClient,
@@ -35,19 +37,24 @@ export async function fetchSandboxFresh(
 ): Promise<pb.Sandbox | undefined> {
   const path = sandboxPath(ref.name)
   const params = { workspace: ref.workspace }
+  const queryFn = () => api.get<pb.SandboxResponse>(gw, path, params)
+  let res: pb.SandboxResponse
   try {
-    const res = await qc.fetchQuery({
-      queryKey: qk.gwRead(gw, path, params),
-      queryFn: () => api.get<pb.SandboxResponse>(gw, path, params),
-      staleTime: 0,
-      // Same options as useSandbox: keeps an own `__proto__` map key intact.
-      structuralSharing: false,
-    })
-    return res.sandbox
+    res = await queryFn()
   } catch (err) {
     if (err instanceof ApiError && err.isNotFound) return undefined
     throw err
   }
+  // Same options as useSandbox, set as fetchQuery would before writing: the
+  // write then keeps an own `__proto__` map key intact.
+  const options = qc.defaultQueryOptions({
+    queryKey: qk.gwRead(gw, path, params),
+    queryFn,
+    structuralSharing: false,
+  })
+  qc.getQueryCache().build(qc, options).setOptions(options)
+  qc.setQueryData(options.queryKey, res)
+  return res.sandbox
 }
 
 export const MEMORY_LOSS_WARNING =
