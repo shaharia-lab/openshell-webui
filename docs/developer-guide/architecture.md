@@ -75,7 +75,7 @@ Only `ExecSandboxInteractive`, a bidirectional stream, uses the generated client
 
 - Responses use proto field names (`snake_case`), int64 as strings and enums by name (`reflect::to_json`).
 - Requests accept proto or JSON field names. Unknown fields are errors (`reflect::from_json`).
-- The server fills `workspace_scope` from `?workspace=` (`*` means all workspaces) and drops `request_id` (`reflect::set_workspace`, `reflect::clear_request_id`). The gateway keeps every request ID for 24 hours, at most 1000 per caller, so sending one per call would lock a busy user out of writes; the CLI sends none either. Requests with `global: true` get no workspace scope, nor do provider profile methods called with `?scope=platform` (`rpcs::platform_scoped`; audited as workspace `platform`).
+- The server fills `workspace_scope` from `?workspace=` (`*` means all workspaces) and drops `request_id` (`reflect::set_workspace`, `reflect::clear_request_id`). The gateway keeps every request ID for 24 hours, at most 1000 per caller, so sending one per call would lock a busy user out of writes; the CLI sends none either. `UpdateSandbox` is the exception (`rpcs::keeps_request_id`): its `request_id` is checked (`reflect::check_request_id`: absent, or a hyphenated nonzero UUID, else 400 before the gateway call and the audit record) and forwarded, so the frontend can ask the gateway about an uncertain update again under the same ID (durable admission replays the result instead of applying it twice). Requests with `global: true` get no workspace scope, nor do provider profile methods called with `?scope=platform` (`rpcs::platform_scoped`; audited as workspace `platform`).
 
 ## Redaction
 
@@ -129,17 +129,17 @@ sequenceDiagram
     G->>C: call(gw, "DeleteSandbox")
     C->>C: rpcs::lookup → Write (404 if absent)
     C->>C: read-only? → 403
-    C->>C: from_json, has_mask, set_workspace, clear_request_id
-    C->>GW: unary call (write timeout, at least 60 s)
+    C->>C: from_json, has_mask, set_workspace, clear_request_id (check_request_id for UpdateSandbox)
+    C->>GW: unary call (write timeout, at least 60 s; UpdateSandbox 180 s)
     GW-->>C: response or status
     C->>C: sensitive::guard (fixed text for SANITIZED methods)
     C->>A: record(method, target fields, result, reason)
     C-->>B: ProtoJson or {"error", "code", "reason"}
 ```
 
-Read methods use the normal timeout (`--timeout-secs`) and are not audited.
+Read methods use the normal timeout (`--timeout-secs`) and are not audited. `rpcs::timeout_override` replaces the timeout per method: `UpdateSandbox` gets 180 s (two gateway stages of up to a minute each, preflight and the accepted attempt, plus margin).
 
-API errors carry `reason` from the gateway's `google.rpc.ErrorInfo` only when its domain is `openshell.nvidia.com` and the reason is in `error::KNOWN_REASONS`; otherwise there is none, and ErrorInfo metadata is never copied. Audit entries record the same `reason`. For methods in `sensitive::SANITIZED` the gateway's message never leaves the backend: the response and the audit record carry a fixed text chosen by reason, then gRPC code (method-specific texts come from `sensitive::method_text`), and a malformed body gets `invalid request body`.
+API errors carry `reason` from the gateway's `google.rpc.ErrorInfo` only when its domain is `openshell.nvidia.com` and the reason is in `error::KNOWN_REASONS`; otherwise there is none, and ErrorInfo metadata is never copied. Audit entries record the same `reason`. For methods in `sensitive::SANITIZED` the gateway's message never leaves the backend: the response and the audit record carry a fixed text chosen by reason, then gRPC code (method-specific texts come from `sensitive::method_text`), and a malformed body gets `invalid request body`. The sandbox lifecycle writes `SuspendSandbox`, `ResumeSandbox` and `UpdateSandbox` are in `SANITIZED` (driver messages may carry runtime or infrastructure details; update bodies carry environment values): they keep `code` and `reason`, and the frontend picks an operation-specific sentence from them.
 
 ### SSE watch
 

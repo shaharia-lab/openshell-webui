@@ -15,6 +15,9 @@ const SANITIZED: &[&str] = &[
     // Value-carrying refresh writes (PR 1; PR 4 consumes, does not re-add):
     "ConfigureProviderRefresh",
     // Sandbox lifecycle writes (PR 3):
+    "SuspendSandbox",
+    "ResumeSandbox",
+    "UpdateSandbox",
     // Value-carrying secret writes (PR 4):
 ];
 

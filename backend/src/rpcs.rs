@@ -11,6 +11,8 @@ pub enum Access {
     Write,
 }
 
+use std::time::Duration;
+
 use Access::{Read, Write};
 
 const ALLOWED: &[(&str, Access)] = &[
@@ -19,6 +21,9 @@ const ALLOWED: &[(&str, Access)] = &[
     ("StartSandbox", Write),
     ("StopSandbox", Write),
     ("DeleteSandbox", Write),
+    ("SuspendSandbox", Write),
+    ("ResumeSandbox", Write),
+    ("UpdateSandbox", Write),
     ("AttachSandboxProvider", Write),
     ("DetachSandboxProvider", Write),
     ("ListSandboxProviders", Read),
@@ -82,6 +87,24 @@ pub fn platform_scoped(method: &str) -> bool {
     PLATFORM_SCOPED.contains(&method)
 }
 
+/// Whether `method` forwards the browser's `request_id` to the gateway. Only
+/// `UpdateSandbox` does: its outcome can be uncertain, and asking the gateway
+/// again with the same ID and body (durable admission) replays the result
+/// instead of applying the update twice. Every other method drops it.
+pub fn keeps_request_id(method: &str) -> bool {
+    method == "UpdateSandbox"
+}
+
+/// A per-method call timeout that replaces the default. `UpdateSandbox` gets
+/// 180 s: the gateway runs two stages of up to a minute each (preflight and the
+/// accepted attempt), plus margin.
+pub fn timeout_override(method: &str) -> Option<Duration> {
+    match method {
+        "UpdateSandbox" => Some(Duration::from_secs(180)),
+        _ => None,
+    }
+}
+
 /// The access level of an allowlisted method, or `None` when the method is
 /// not reachable from the UI.
 pub fn lookup(method: &str) -> Option<Access> {
@@ -126,5 +149,18 @@ mod tests {
         }
         assert!(!platform_scoped("CreateSandbox"));
         assert_eq!(lookup("GetDraftPolicy"), Some(Read));
+    }
+
+    #[test]
+    fn lifecycle_methods_are_sanitized_writes_with_update_specific_handling() {
+        for name in ["SuspendSandbox", "ResumeSandbox", "UpdateSandbox"] {
+            assert_eq!(lookup(name), Some(Write), "{name}");
+            assert!(crate::sensitive::sanitizes_errors(name), "{name}");
+        }
+        assert!(!crate::sensitive::sanitizes_errors("DeleteSandbox"));
+        assert!(keeps_request_id("UpdateSandbox"));
+        assert!(ALLOWED.iter().filter(|(n, _)| *n != "UpdateSandbox").all(|(n, _)| !keeps_request_id(n)));
+        assert_eq!(timeout_override("UpdateSandbox"), Some(Duration::from_secs(180)));
+        assert_eq!(timeout_override("StartSandbox"), None);
     }
 }

@@ -47,7 +47,9 @@ struct CallQuery {
 
 /// Runs one allowlisted gateway method. The body is the request in proto
 /// JSON; the server sets the workspace from `?workspace=` (or none with
-/// `?scope=platform`) and drops any `request_id` (see `reflect::clear_request_id`).
+/// `?scope=platform`) and drops any `request_id` (see `reflect::clear_request_id`),
+/// except for methods in `rpcs::keeps_request_id`, whose ID is checked
+/// (`reflect::check_request_id`) and forwarded.
 /// For methods in `sensitive::SANITIZED`, body-parse errors and gateway errors
 /// carry fixed texts, in the response and the audit record alike.
 async fn call(
@@ -87,9 +89,17 @@ async fn call(
     } else {
         reflect::set_workspace(&mut request, workspace.selector())?;
     }
-    reflect::clear_request_id(&mut request);
+    if rpcs::keeps_request_id(&method_name) {
+        reflect::check_request_id(&request)?;
+    } else {
+        reflect::clear_request_id(&mut request);
+    }
 
-    let timeout = if access == Access::Write { s.write_timeout } else { s.gateways.timeout() };
+    let timeout = rpcs::timeout_override(&method_name).unwrap_or(if access == Access::Write {
+        s.write_timeout
+    } else {
+        s.gateways.timeout()
+    });
     let result = s.gateways.call(&gw, &method, request.clone(), timeout).await;
     // Before the audit record, so the log and the response carry the same text.
     let result = result.map_err(|e| sensitive::guard(&method_name, e));

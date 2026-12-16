@@ -101,10 +101,30 @@ pub fn clear_workspace(msg: &mut DynamicMessage) {
 
 /// Clears `request_id`. The gateway keeps every request ID for 24 hours, at
 /// most 1000 per caller, and refuses the caller's ID-carrying writes beyond
-/// that. The WebUI never retries with the same ID, so it sends none, like the
-/// CLI.
+/// that. Except for the methods in `rpcs::keeps_request_id` (checked with
+/// `check_request_id` instead), the WebUI never retries with the same ID, so it
+/// sends none, like the CLI.
 pub fn clear_request_id(msg: &mut DynamicMessage) {
     msg.clear_field_by_name("request_id");
+}
+
+/// Accepts a request whose `request_id` is absent or empty, or a hyphenated
+/// `8-4-4-4-12` hex UUID that is not all zeros.
+pub fn check_request_id(msg: &DynamicMessage) -> Result<(), ApiError> {
+    let id = string_field(msg, "request_id");
+    if id.is_empty() || is_nonzero_uuid(&id) {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request("invalid request_id: expected a nonzero UUID"))
+    }
+}
+
+fn is_nonzero_uuid(id: &str) -> bool {
+    let groups: Vec<&str> = id.split('-').collect();
+    let lens_ok = groups.len() == 5 && groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12]);
+    lens_ok
+        && groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+        && id.bytes().any(|b| b != b'0' && b != b'-')
 }
 
 #[cfg(test)]
@@ -114,6 +134,35 @@ mod tests {
 
     use super::*;
     use crate::proto::{EXCLUDED_SERVICES, SERVICES};
+
+    #[test]
+    fn request_id_must_be_a_nonzero_uuid() {
+        let desc = method("UpdateSandbox").unwrap().input();
+        let msg = |id: Option<&str>| {
+            let mut body = json!({"name": "sb"});
+            if let Some(id) = id {
+                body["request_id"] = json!(id);
+            }
+            from_json(&desc, body).unwrap()
+        };
+        assert!(check_request_id(&msg(None)).is_ok());
+        assert!(check_request_id(&msg(Some(""))).is_ok());
+        assert!(check_request_id(&msg(Some("3f1c6c2e-1a2b-4c3d-8e4f-5a6b7c8d9e0f"))).is_ok());
+        assert!(check_request_id(&msg(Some("3F1C6C2E-1A2B-4C3D-8E4F-5A6B7C8D9E0F"))).is_ok());
+        for bad in [
+            "not-a-uuid",
+            "00000000-0000-0000-0000-000000000000",
+            "3f1c6c2e1a2b4c3d8e4f5a6b7c8d9e0f",
+            "3f1c6c2e-1a2b-4c3d-8e4f-5a6b7c8d9e0",
+            "3f1c6c2e-1a2b-4c3d-8e4f-5a6b7c8d9e0fa",
+            "3f1c6c2e-1a2b-4c3d-8e4f_5a6b7c8d9e0f",
+            "3f1c6c2g-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+        ] {
+            let err = check_request_id(&msg(Some(bad))).unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(err.message, "invalid request_id: expected a nonzero UUID", "{bad}");
+        }
+    }
 
     #[test]
     fn methods_resolve_in_their_own_service() {

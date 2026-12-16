@@ -53,7 +53,13 @@ struct FakeGateway {
     /// every stdin chunk received.
     files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     stdin_chunks: Arc<Mutex<Vec<usize>>>,
+    suspends: Arc<Mutex<Vec<SuspendSandboxRequest>>>,
+    resumes: Arc<Mutex<Vec<ResumeSandboxRequest>>>,
+    updates: Arc<Mutex<Vec<UpdateSandboxRequest>>>,
 }
+
+/// A fake value the fake `UpdateSandbox` echoes in an error message.
+const UPDATE_SENTINEL: &str = "SENTINEL-fake-secret-42";
 
 type EventStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<ExecSandboxEvent, Status>> + Send>>;
 
@@ -187,6 +193,29 @@ impl OpenShell for FakeGateway {
         ))
     }
 
+    async fn suspend_sandbox(
+        &self,
+        req: tonic::Request<SuspendSandboxRequest>,
+    ) -> Result<Response<SandboxResponse>, Status> {
+        let req = req.into_inner();
+        if req.name == "no-retain" {
+            return Err(Status::failed_precondition("compute driver does not support sandbox suspend"));
+        }
+        let name = req.name.clone();
+        self.suspends.lock().unwrap().push(req);
+        Ok(Response::new(SandboxResponse { sandbox: Some(sandbox(&name)), ..Default::default() }))
+    }
+
+    async fn resume_sandbox(
+        &self,
+        req: tonic::Request<ResumeSandboxRequest>,
+    ) -> Result<Response<SandboxResponse>, Status> {
+        let req = req.into_inner();
+        let name = req.name.clone();
+        self.resumes.lock().unwrap().push(req);
+        Ok(Response::new(SandboxResponse { sandbox: Some(sandbox(&name)), ..Default::default() }))
+    }
+
     async fn delete_provider_profile(
         &self,
         req: tonic::Request<DeleteProviderProfileRequest>,
@@ -196,8 +225,10 @@ impl OpenShell for FakeGateway {
     }
 }
 
-/// The only fake of the `SandboxUpdates` service; later changes extend
-/// `update_sandbox` by request name (other names keep this echo).
+/// The only fake of the `SandboxUpdates` service, by request name: `sb` is at
+/// resource version 7 and records accepted updates; `leaky` fails with a
+/// message that echoes a value; `uncertain` is admitted but unresolved. Other
+/// names echo the sandbox.
 #[tonic::async_trait]
 impl SandboxUpdates for FakeGateway {
     async fn update_sandbox(
@@ -205,6 +236,29 @@ impl SandboxUpdates for FakeGateway {
         req: tonic::Request<UpdateSandboxRequest>,
     ) -> Result<Response<SandboxResponse>, Status> {
         let req = req.into_inner();
+        match req.name.as_str() {
+            "sb" if req.expected_resource_version != 7 => {
+                return Err(status_with_reason(
+                    tonic::Code::Aborted,
+                    "sandbox concurrent modification (current resource_version: 9)",
+                    "RESOURCE_VERSION_CONFLICT",
+                    "openshell.nvidia.com",
+                ));
+            }
+            "sb" => {
+                self.updates.lock().unwrap().push(req.clone());
+            }
+            "leaky" => return Err(Status::invalid_argument(format!("bad value {UPDATE_SENTINEL}"))),
+            "uncertain" => {
+                return Err(status_with_reason(
+                    tonic::Code::FailedPrecondition,
+                    "admitted",
+                    "REQUEST_OUTCOME_UNCERTAIN",
+                    "openshell.nvidia.com",
+                ));
+            }
+            _ => {}
+        }
         Ok(Response::new(SandboxResponse { sandbox: Some(sandbox(&req.name)), ..Default::default() }))
     }
 }
@@ -238,16 +292,25 @@ async fn harness(read_only: bool) -> Harness {
 }
 
 async fn harness_with(read_only: bool, updates: Updates) -> Harness {
+    harness_on(read_only, updates, true).await
+}
+
+/// A gateway from before `SandboxUpdates`: only the `OpenShell` service.
+async fn harness_without_sandbox_updates() -> Harness {
+    harness_on(false, Updates::new(None), false).await
+}
+
+async fn harness_on(read_only: bool, updates: Updates, with_sandbox_updates: bool) -> Harness {
     let fake = FakeGateway::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = OpenShellServer::new(fake.clone());
-    let updates_server = SandboxUpdatesServer::new(fake.clone());
+    let updates_server = with_sandbox_updates.then(|| SandboxUpdatesServer::new(fake.clone()));
     let discovery_server = ServiceDiscoveryServer::new(fake.clone());
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(server)
-            .add_service(updates_server)
+            .add_optional_service(updates_server)
             .add_service(discovery_server)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
@@ -600,10 +663,6 @@ async fn server_streaming_methods_of_other_services_stream() {
 /// (from `git diff d22394370 a1efbb38 -- proto/openshell.proto`).
 /// One name per line, grouped by the branch that may remove it, so PRs 3 and 4 merge cleanly.
 const NEW_AT_A1EFBB38_NOT_ALLOWLISTED: &[&str] = &[
-    // PR 3 allowlists these and removes them here:
-    "UpdateSandbox",
-    "SuspendSandbox",
-    "ResumeSandbox",
     // Never allowlisted (operator-only or secret-revealing):
     "RevealSecret",
     "GetSandboxProviderAccessToken",
@@ -699,4 +758,146 @@ async fn malformed_bodies_of_sanitized_methods_get_a_fixed_message() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid request body"}));
+}
+
+const REQUEST_ID: &str = "3f1c6c2e-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
+
+#[tokio::test]
+async fn update_sandbox_keeps_request_id_and_audits_no_values() {
+    let h = harness(false).await;
+    let body = json!({
+        "name": "sb",
+        "expected_resource_version": "7",
+        "request_id": REQUEST_ID,
+        "environment": {"values": {"API_TOKEN": "fake-value-123"}},
+    });
+    let (status, _) = send(&h.app, post("/api/gw/fake/call/UpdateSandbox?workspace=team", body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let req = h.fake.updates.lock().unwrap().pop().unwrap();
+    assert_eq!(req.request_id, REQUEST_ID);
+    assert_eq!(req.expected_resource_version, 7);
+    assert_eq!(
+        req.workspace_scope.and_then(|w| w.selection),
+        Some(workspace_selector::Selection::Workspace("team".into()))
+    );
+    let entries = h.audit.tail(10);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["method"], "UpdateSandbox");
+    assert_eq!(entries[0]["target"]["name"], "sb");
+    assert_eq!(entries[0]["result"], "ok");
+    let serialized = entries[0].to_string();
+    assert!(!serialized.contains("fake-value-123") && !serialized.contains("API_TOKEN"), "{serialized}");
+}
+
+#[tokio::test]
+async fn gateway_error_messages_of_lifecycle_methods_are_sanitized() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/UpdateSandbox", json!({"name": "leaky"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": "gateway rejected a field", "code": "InvalidArgument"}));
+    let entry = &h.audit.tail(1)[0];
+    assert_eq!(entry["result"], "InvalidArgument");
+    assert_eq!(entry["error"], "gateway rejected a field");
+
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/SuspendSandbox", json!({"name": "no-retain"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({"error": "gateway refused the request in its current state", "code": "FailedPrecondition"})
+    );
+
+    // Methods off the list are unchanged.
+    let (_, body) = send(&h.app, post("/api/gw/fake/call/DeleteSandbox", json!({"name": "forbidden"}))).await;
+    assert_eq!(body["error"], "not yours");
+    assert_eq!(h.audit.tail(1)[0]["error"], "not yours");
+
+    let audit = std::fs::read_to_string(h.audit.path()).unwrap();
+    assert!(!audit.contains(UPDATE_SENTINEL), "audit file leaks the sentinel");
+    assert!(!audit.contains("compute driver"), "audit file has the gateway message");
+}
+
+#[tokio::test]
+async fn lifecycle_error_reasons_reach_the_browser() {
+    let h = harness(false).await;
+    let body = json!({"name": "sb", "expected_resource_version": "6", "image": "img:2"});
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/UpdateSandbox", body)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({"error": "the resource changed since it was read", "code": "Aborted", "reason": "RESOURCE_VERSION_CONFLICT"})
+    );
+    assert_eq!(h.audit.tail(1)[0]["reason"], "RESOURCE_VERSION_CONFLICT");
+
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/UpdateSandbox", json!({"name": "uncertain"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["reason"], "REQUEST_OUTCOME_UNCERTAIN");
+    assert_eq!(body["error"], "the gateway has not confirmed the outcome of the request");
+}
+
+#[tokio::test]
+async fn update_sandbox_rejects_a_malformed_request_id_before_the_gateway() {
+    let h = harness(false).await;
+    let body = json!({"name": "sb", "expected_resource_version": "7", "image": "img:2", "request_id": "abc"});
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/UpdateSandbox", body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid request_id: expected a nonzero UUID");
+    assert!(h.fake.updates.lock().unwrap().is_empty());
+    assert!(h.audit.tail(1).is_empty());
+}
+
+#[tokio::test]
+async fn malformed_lifecycle_bodies_get_a_fixed_message() {
+    let h = harness(false).await;
+    let req = Request::post("/api/gw/fake/call/UpdateSandbox")
+        .header("host", HOST)
+        .header("origin", format!("http://{HOST}"))
+        .header("x-csrf-token", CSRF)
+        .body(Body::from(r#"{"name":"sb","environment":{"values":{"K":12345}}}"#))
+        .unwrap();
+    let (status, body) = send(&h.app, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({"error": "invalid request body"}));
+    assert!(!body.to_string().contains("12345"));
+    assert!(h.fake.updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn suspend_and_resume_reach_the_gateway() {
+    let h = harness(false).await;
+    let (status, _) = send(&h.app, post("/api/gw/fake/call/SuspendSandbox", json!({"name": "sb"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h.fake.suspends.lock().unwrap()[0].name, "sb");
+    let (status, _) =
+        send(&h.app, post("/api/gw/fake/call/ResumeSandbox", json!({"name": "sb", "restart_if_restore_fails": true})))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    let resumes = h.fake.resumes.lock().unwrap();
+    assert_eq!(resumes[0].name, "sb");
+    assert!(resumes[0].restart_if_restore_fails);
+}
+
+#[tokio::test]
+async fn update_sandbox_on_an_older_gateway_is_unimplemented() {
+    let h = harness_without_sandbox_updates().await;
+    let body = json!({"name": "sb", "expected_resource_version": "7", "image": "img:2"});
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/UpdateSandbox", body)).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["code"], "Unimplemented");
+    assert_eq!(body["error"], "not supported by this gateway");
+}
+
+#[tokio::test]
+async fn lifecycle_writes_are_refused_in_read_only_mode() {
+    let h = harness(true).await;
+    for (method, body) in [
+        ("SuspendSandbox", json!({"name": "sb"})),
+        ("ResumeSandbox", json!({"name": "sb"})),
+        ("UpdateSandbox", json!({"name": "sb", "expected_resource_version": "7", "image": "img:2"})),
+    ] {
+        let (status, _) = send(&h.app, post(&format!("/api/gw/fake/call/{method}"), body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+    }
+    assert!(h.fake.suspends.lock().unwrap().is_empty());
+    assert!(h.fake.resumes.lock().unwrap().is_empty());
+    assert!(h.fake.updates.lock().unwrap().is_empty());
 }
