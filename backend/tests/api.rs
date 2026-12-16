@@ -2,6 +2,8 @@
 
 mod common;
 
+use common::fake_issuer::FakeIssuer;
+
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -62,6 +64,68 @@ struct FakeGateway {
     secret_updates: Arc<Mutex<Vec<UpdateSecretRequest>>>,
     secret_deletes: Arc<Mutex<Vec<DeleteSecretRequest>>>,
     refresh_configs: Arc<Mutex<Vec<ConfigureProviderRefreshRequest>>>,
+    /// The fake issuer's base URL, set per test (profile token URLs use it).
+    issuer: Arc<Mutex<String>>,
+    rotates: Arc<Mutex<Vec<RotateProviderCredentialRequest>>>,
+    provider_gets: Arc<Mutex<Vec<GetProviderRequest>>>,
+    /// Provider ids by name (default `id-{name}`); a test replaces one to
+    /// simulate delete and re-create.
+    provider_ids: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// Replaces the platform profile's `access_token` token URL.
+    token_url_override: Arc<Mutex<Option<String>>>,
+    /// `("configure", refresh_token)` and `("rotate", provider)`, in arrival order.
+    events: Arc<Mutex<Vec<(&'static str, String)>>>,
+    /// Every `ConfigureProviderRefresh` takes (and keeps) one permit.
+    configure_gate: Gate,
+}
+
+/// A semaphore that starts open; tests close it and release calls one by one.
+#[derive(Clone)]
+struct Gate(Arc<tokio::sync::Semaphore>);
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(1 << 20)))
+    }
+}
+
+const SSO_SCOPES: [&str; 2] = ["openid", "offline_access"];
+
+fn sso_cred(name: &str, env: &[&str], token_url: &str, required: &[&str]) -> ProviderProfileCredential {
+    ProviderProfileCredential {
+        name: name.into(),
+        env_vars: env.iter().map(|s| (*s).to_owned()).collect(),
+        refresh: Some(ProviderCredentialRefresh {
+            strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+            token_url: token_url.into(),
+            scopes: SSO_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+            material: required
+                .iter()
+                .map(|m| ProviderCredentialRefreshMaterial { name: (*m).into(), required: true, ..Default::default() })
+                .collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The `corp-sso` profile in `scope`, whose `access_token` uses `access_url`.
+fn sso_profile(scope: &str, issuer: &str, access_url: &str) -> ProviderProfile {
+    let token = format!("{issuer}/token");
+    ProviderProfile {
+        id: "corp-sso".into(),
+        scope: scope.into(),
+        credentials: vec![
+            sso_cred("access_token", &["SSO_TOKEN"], access_url, &[]),
+            sso_cred("multi", &["A_TOKEN", "B_TOKEN"], &token, &[]),
+            sso_cred("user-token", &[], &token, &[]),
+            sso_cred("shared_a", &["SHARED"], &token, &[]),
+            sso_cred("SHARED", &[], &token, &[]),
+            sso_cred("confidential", &[], &token, &["client_secret"]),
+            sso_cred("other_idp", &[], "https://other.example.test/token", &[]),
+        ],
+        ..Default::default()
+    }
 }
 
 fn secret(name: &str) -> Secret {
@@ -136,7 +200,25 @@ impl OpenShell for FakeGateway {
         Ok(Response::new(SecretResponse { secret: Some(s) }))
     }
 
-    async fn get_provider(&self, _: tonic::Request<GetProviderRequest>) -> Result<Response<ProviderResponse>, Status> {
+    /// `sso*` providers live in workspace `team` with type `Corp-SSO` and a
+    /// platform profile; others are an anthropic provider.
+    async fn get_provider(
+        &self,
+        req: tonic::Request<GetProviderRequest>,
+    ) -> Result<Response<ProviderResponse>, Status> {
+        let req = req.into_inner();
+        if req.name.starts_with("sso") {
+            self.provider_gets.lock().unwrap().push(req.clone());
+            let id = self.provider_ids.lock().unwrap().get(&req.name).cloned().unwrap_or(format!("id-{}", req.name));
+            let provider = Provider {
+                metadata: Some(ObjectMeta { name: req.name, workspace: "team".into(), id, ..Default::default() }),
+                r#type: "Corp-SSO".into(),
+                profile_workspace: String::new(),
+                credentials: [("SSO_TOKEN".to_owned(), "fake-sso-credential".to_owned())].into(),
+                ..Default::default()
+            };
+            return Ok(Response::new(ProviderResponse { provider: Some(provider), ..Default::default() }));
+        }
         let provider = Provider {
             r#type: "anthropic".into(),
             credentials: [("API_KEY".to_owned(), "sk-not-a-real-key".to_owned())].into(),
@@ -236,6 +318,12 @@ impl OpenShell for FakeGateway {
             "echo" => return Err(Status::invalid_argument(format!("bad material {:?}", req.material))),
             _ => {}
         }
+        self.configure_gate.0.acquire().await.unwrap().forget();
+        if req.provider == "sso-deny" {
+            return Err(Status::permission_denied(format!("denied {SENTINEL}")));
+        }
+        let token = req.material.get("refresh_token").cloned().unwrap_or_default();
+        self.events.lock().unwrap().push(("configure", token));
         self.refresh_configs.lock().unwrap().push(req);
         Ok(Response::new(ConfigureProviderRefreshResponse::default()))
     }
@@ -284,6 +372,43 @@ impl OpenShell for FakeGateway {
         }
         self.secret_deletes.lock().unwrap().push(req);
         Ok(Response::new(DeleteSecretResponse::default()))
+    }
+
+    /// Workspace `team` sees a workspace and a platform `corp-sso` profile; the
+    /// workspace one points `access_token` at another token URL.
+    async fn list_provider_profiles(
+        &self,
+        req: tonic::Request<ListProviderProfilesRequest>,
+    ) -> Result<Response<ListProviderProfilesResponse>, Status> {
+        let req = req.into_inner();
+        let mut profiles = Vec::new();
+        if is_workspace(&req.workspace_scope, "team") {
+            let issuer = self.issuer.lock().unwrap().clone();
+            let access = self.token_url_override.lock().unwrap().clone().unwrap_or_else(|| format!("{issuer}/token"));
+            profiles.push(sso_profile("workspace", &issuer, "https://wrong.example.test/token"));
+            profiles.push(sso_profile("platform", &issuer, &access));
+        }
+        Ok(Response::new(ListProviderProfilesResponse { profiles, next_page_token: String::new() }))
+    }
+
+    /// `sso-rotate-fails` reports an error status whose text echoes a value.
+    async fn rotate_provider_credential(
+        &self,
+        req: tonic::Request<RotateProviderCredentialRequest>,
+    ) -> Result<Response<RotateProviderCredentialResponse>, Status> {
+        let req = req.into_inner();
+        self.events.lock().unwrap().push(("rotate", req.provider.clone()));
+        let status = if req.provider == "sso-rotate-fails" {
+            ProviderCredentialRefreshStatus {
+                status: "error".into(),
+                last_error: format!("boom {SENTINEL}"),
+                ..Default::default()
+            }
+        } else {
+            ProviderCredentialRefreshStatus { status: "refreshed".into(), ..Default::default() }
+        };
+        self.rotates.lock().unwrap().push(req);
+        Ok(Response::new(RotateProviderCredentialResponse { status: Some(status) }))
     }
 
     async fn delete_provider_profile(
@@ -1030,4 +1155,168 @@ async fn refresh_material_from_a_secret_reaches_the_gateway() {
     assert_eq!(req.material, [("client_id".to_owned(), "abc".to_owned())].into());
     assert_eq!(req.material_secrets, [("client_secret".to_owned(), "oauth-client".to_owned())].into());
     assert_eq!(req.secret_material_keys, ["client_id", "client_secret"]);
+}
+
+// ---- Provider OAuth authorize (PR 11) ----
+
+const CLIENT_ID: &str = "openshell-provider";
+
+/// A fake issuer whose discovery the `sso*` providers' profile matches.
+async fn sso_harness(read_only: bool) -> (Harness, FakeIssuer) {
+    let h = harness(read_only).await;
+    let iss = FakeIssuer::start().await;
+    *h.fake.issuer.lock().unwrap() = iss.issuer.clone();
+    (h, iss)
+}
+
+async fn authorize(h: &Harness, provider: &str, ws: &str, key: &str, issuer: &str) -> (StatusCode, Value) {
+    let body = json!({"credential_key": key, "issuer": issuer, "client_id": CLIENT_ID});
+    send(&h.app, post(&format!("/api/gw/fake/providers/{provider}/oauth-authorize?workspace={ws}"), body)).await
+}
+
+fn url_query(url: &str) -> std::collections::HashMap<String, String> {
+    url::Url::parse(url).unwrap().query_pairs().into_owned().collect()
+}
+
+async fn flow_status(h: &Harness, id: &str) -> Value {
+    let (status, body) = send(&h.app, get(&format!("/api/oauth/flows/{id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// Audit entries of the provider authorization's own method.
+fn authorize_entries(h: &Harness) -> Vec<Value> {
+    h.audit.tail(100).into_iter().filter(|e| e["method"] == "ProviderOAuthAuthorize").collect()
+}
+
+#[tokio::test]
+async fn authorize_start_returns_an_issuer_url() {
+    let (h, iss) = sso_harness(false).await;
+    let (status, body) = authorize(&h, "sso", "team", "access_token", &iss.issuer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["authorize_url", "flow_id"]);
+    let url = url::Url::parse(body["authorize_url"].as_str().unwrap()).unwrap();
+    assert_eq!(format!("http://{}", url.host_str().unwrap()) + &format!(":{}", url.port().unwrap()), iss.issuer);
+    assert!(!url.as_str().contains("fixed="), "the endpoint's query is stripped");
+    let q = url_query(url.as_str());
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["client_id"], CLIENT_ID);
+    assert_eq!(q["redirect_uri"], "http://127.0.0.1:8787/callback");
+    assert_eq!(q["scope"], "openid offline_access");
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert!(!q["state"].is_empty());
+    let flow = flow_status(&h, body["flow_id"].as_str().unwrap()).await;
+    assert_eq!(flow, json!({"status": "pending"}));
+    let entry = h.audit.tail(1).pop().unwrap();
+    assert_eq!(entry["method"], "ProviderOAuthAuthorize");
+    assert_eq!(entry["workspace"], "team");
+    assert_eq!(entry["target"], json!({"provider": "sso", "credential_key": "access_token", "step": "start"}));
+    assert_eq!(entry["result"], "ok");
+    let get = h.fake.provider_gets.lock().unwrap()[0].clone();
+    assert!(
+        get.workspace_scope
+            .is_some_and(|w| w.selection == Some(workspace_selector::Selection::Workspace("team".into())))
+    );
+}
+
+#[tokio::test]
+async fn token_url_mismatch_is_refused_before_any_redirect() {
+    let (h, iss) = sso_harness(false).await;
+    let (status, body) = authorize(&h, "sso", "team", "other_idp", &iss.issuer).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "the issuer's discovered token endpoint does not match the profile refresh token URL");
+    assert!(body.get("authorize_url").is_none());
+    assert!(iss.token_requests().is_empty());
+    let entry = h.audit.tail(1).pop().unwrap();
+    assert_eq!(entry["target"]["step"], "start");
+    assert_eq!(entry["result"], "Error");
+}
+
+#[tokio::test]
+async fn ambiguous_key_is_refused_before_discovery() {
+    let (h, _iss) = sso_harness(false).await;
+    // Nothing listens there: discovery would answer 502.
+    let (status, body) = authorize(&h, "sso", "team", "SHARED", "http://127.0.0.1:9").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "ambiguous credential 'SHARED' matches both 'shared_a' and 'SHARED' in profile 'corp-sso'"
+    );
+}
+
+#[tokio::test]
+async fn platform_provider_uses_the_platform_profile() {
+    let (h, iss) = sso_harness(false).await;
+    // The workspace profile names wrong.example.test; a platform provider never uses it.
+    let (status, body) = authorize(&h, "sso", "team", "access_token", &iss.issuer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_new_start_cancels_a_pending_flow_for_the_same_credential() {
+    let (h, iss) = sso_harness(false).await;
+    let (sa, a) = authorize(&h, "sso", "team", "access_token", &iss.issuer).await;
+    let (sb, b) = authorize(&h, "sso", "team", "SSO_TOKEN", &iss.issuer).await;
+    assert_eq!((sa, sb), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(flow_status(&h, a["flow_id"].as_str().unwrap()).await, json!({"status": "cancelled"}));
+    assert_eq!(flow_status(&h, b["flow_id"].as_str().unwrap()).await, json!({"status": "pending"}));
+    let outcomes: Vec<Value> =
+        authorize_entries(&h).into_iter().filter(|e| e["target"]["step"] == "complete").collect();
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0]["error"], oauth::CANCELLED_TEXT);
+    assert_eq!(outcomes[0]["target"]["credential_key"], "access_token");
+
+    let (sc, _) = authorize(&h, "sso", "team", "user-token", &iss.issuer).await;
+    assert_eq!(sc, StatusCode::OK);
+    assert_eq!(flow_status(&h, b["flow_id"].as_str().unwrap()).await, json!({"status": "pending"}));
+}
+
+#[tokio::test]
+async fn authorize_is_refused_in_read_only_mode() {
+    let (h, iss) = sso_harness(true).await;
+    let (status, body) = authorize(&h, "sso", "team", "access_token", &iss.issuer).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "the WebUI runs in read-only mode");
+    assert!(h.fake.provider_gets.lock().unwrap().is_empty());
+    assert!(iss.token_requests().is_empty());
+    assert!(h.audit.tail(10).is_empty());
+}
+
+#[tokio::test]
+async fn authorize_start_refusals() {
+    let (h, iss) = sso_harness(false).await;
+    let (status, body) = authorize(&h, "sso", "*", "access_token", &iss.issuer).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("pick one workspace: provider refresh is per workspace"))
+    );
+    let (status, body) = authorize(&h, "sso", "team", "access_token", "http://sso.example.test").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().starts_with("OIDC issuer "), "{body}");
+    let req = json!({"credential_key": "access_token", "issuer": iss.issuer, "client_id": "  "});
+    let (status, body) = send(&h.app, post("/api/gw/fake/providers/sso/oauth-authorize?workspace=team", req)).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("client id is required")));
+    let (status, body) = authorize(&h, "sso", "team", "confidential", &iss.issuer).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "browser authorization for a public client cannot supply required material 'client_secret'"
+    );
+
+    let no_csrf = Request::post("/api/gw/fake/providers/sso/oauth-authorize?workspace=team")
+        .header("host", HOST)
+        .header("origin", format!("http://{HOST}"))
+        .body(Body::from(
+            json!({"credential_key": "access_token", "issuer": iss.issuer, "client_id": CLIENT_ID}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send(&h.app, no_csrf).await.0, StatusCode::FORBIDDEN);
+
+    let h2 = harness_with_oauth(false, Updates::new(None), None).await;
+    *h2.fake.issuer.lock().unwrap() = iss.issuer.clone();
+    let (status, body) = authorize(&h2, "sso", "team", "access_token", &iss.issuer).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "browser sign-in needs the WebUI on a loopback address");
+    assert!(h2.fake.provider_gets.lock().unwrap().is_empty());
 }

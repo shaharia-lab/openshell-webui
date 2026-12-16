@@ -7,10 +7,244 @@
 //! only inside the completion handler: it never reaches a response, a log line
 //! or an audit record.
 
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_json::json;
+
 use crate::{
+    audit::{AuditLog, Entry},
     error::ApiError,
-    proto::api::{ProviderCredentialRefreshStrategy, ProviderProfile, ProviderProfileCredential},
+    oauth::{self, FlowError, FlowSpec, StartedFlow, Tokens},
+    proto::api::{
+        ListProviderProfilesResponse, ProviderCredentialRefreshStrategy, ProviderProfile, ProviderProfileCredential,
+        ProviderResponse,
+    },
+    reflect,
+    state::AppState,
+    validate,
+    workspace::Workspace,
 };
+
+/// The audit method of the start and outcome entries.
+pub const AUDIT_METHOD: &str = "ProviderOAuthAuthorize";
+
+/// The start request's body.
+#[derive(Deserialize)]
+pub struct AuthorizeInput {
+    pub credential_key: String,
+    pub issuer: String,
+    pub client_id: String,
+}
+
+/// What an authorization was started against. Completion captures it again
+/// and writes nothing unless it is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub gw: String,
+    pub ws: Workspace,
+    pub provider: String,
+    /// The gateway's stable object id: a provider deleted and created again
+    /// under the same name gets a new one. (`resource_version` is not
+    /// compared: the gateway's own refresh loop updates it.)
+    pub provider_id: String,
+    pub provider_type: String,
+    pub profile_workspace: String,
+    pub profile_id: String,
+    pub profile_scope: String,
+    /// The credential key as the user gave it.
+    pub input_key: String,
+    pub target: Target,
+    /// The gateway registration's identity (`RegistryWriter::fingerprint`).
+    pub fingerprint: Option<String>,
+}
+
+/// Reads the provider and its profile, resolves the credential and takes the
+/// gateway fingerprint.
+pub async fn capture(
+    s: &AppState,
+    gw: &str,
+    ws: &Workspace,
+    provider: &str,
+    input_key: &str,
+) -> Result<Snapshot, ApiError> {
+    let res =
+        s.gateways.call_json(gw, "GetProvider", json!({"name": provider, "workspace_scope": ws.selector()})).await?;
+    let p = reflect::from_dynamic::<ProviderResponse>(&res)?
+        .provider
+        .ok_or_else(|| ApiError::internal("unexpected gateway response"))?;
+    let meta = p.metadata.unwrap_or_default();
+    let own_ws = if meta.workspace.is_empty() { "default".to_owned() } else { meta.workspace.clone() };
+    let list = s
+        .gateways
+        .list_all(gw, "ListProviderProfiles", json!({"workspace_scope": {"workspace": own_ws}}), "profiles")
+        .await?;
+    let profiles = reflect::from_dynamic::<ListProviderProfilesResponse>(&list)?.profiles;
+    let profile = resolve_profile(Some(&profiles), &p.r#type, &p.profile_workspace, &own_ws).ok_or_else(|| {
+        ApiError::bad_request(if p.profile_workspace.is_empty() {
+            format!("no visible platform or static profile for '{}'", p.r#type)
+        } else {
+            format!(
+                "provider profile '{}' not found; import a matching profile before using this provider type",
+                p.r#type
+            )
+        })
+    })?;
+    let target = refresh_target(profile, input_key)?;
+    Ok(Snapshot {
+        gw: gw.to_owned(),
+        ws: ws.clone(),
+        provider: provider.to_owned(),
+        provider_id: meta.id,
+        provider_type: p.r#type.clone(),
+        profile_workspace: p.profile_workspace.clone(),
+        profile_id: profile.id.clone(),
+        profile_scope: profile.scope.clone(),
+        input_key: input_key.to_owned(),
+        target,
+        fingerprint: s.registry_writer.fingerprint(gw),
+    })
+}
+
+/// One active authorization per credential: the flow key and the
+/// per-credential lock key.
+pub fn flow_key(snap: &Snapshot) -> String {
+    format!("provider-oauth:{}:{}:{}:{}", snap.gw, snap.ws.label(), snap.provider, snap.target.credential_key)
+}
+
+/// Starts a browser authorization after the CLI's checks. Every outcome after
+/// the read-only check is audited (`step: "start"`).
+pub async fn start(
+    s: &AppState,
+    gw: &str,
+    ws: Workspace,
+    provider: &str,
+    input: AuthorizeInput,
+) -> Result<StartedFlow, ApiError> {
+    if s.read_only {
+        return Err(ApiError::read_only());
+    }
+    let outcome = OutcomeAudit {
+        audit: s.audit.clone(),
+        gw: gw.to_owned(),
+        ws: ws.clone(),
+        provider: provider.to_owned(),
+        credential_key: input.credential_key.clone(),
+    };
+    let result = start_checked(s, gw, &ws, provider, input, outcome.clone()).await;
+    outcome.write("start", result.as_ref().map(|_| ()));
+    result
+}
+
+async fn start_checked(
+    s: &AppState,
+    gw: &str,
+    ws: &Workspace,
+    provider: &str,
+    input: AuthorizeInput,
+    outcome: OutcomeAudit,
+) -> Result<StartedFlow, ApiError> {
+    if *ws == Workspace::All {
+        return Err(ApiError::bad_request("pick one workspace: provider refresh is per workspace"));
+    }
+    if !validate::is_name(provider) {
+        return Err(ApiError::bad_request("invalid name"));
+    }
+    if s.oauth.redirect_uri().is_none() {
+        return Err(ApiError::bad_request("browser sign-in needs the WebUI on a loopback address"));
+    }
+    let client_id = input.client_id.trim().to_owned();
+    if client_id.is_empty() {
+        return Err(ApiError::bad_request("client id is required"));
+    }
+    let issuer = input.issuer.trim();
+    token_endpoint(issuer, "issuer")?;
+    let input_key = input.credential_key.trim();
+    if input_key.is_empty() {
+        return Err(ApiError::bad_request("credential is required"));
+    }
+    let snap = capture(s, gw, ws, provider, input_key).await?;
+
+    let discovery = oauth::discover(s.oauth.http(), issuer).await?.without_authorization_query();
+    token_endpoint(discovery.authorization_endpoint.as_str(), "authorization endpoint")?;
+    if token_endpoint(discovery.token_endpoint.as_str(), "discovered token endpoint")? != snap.target.token_url {
+        return Err(ApiError::bad_request(
+            "the issuer's discovered token endpoint does not match the profile refresh token URL",
+        ));
+    }
+    let key = flow_key(&snap);
+    let scopes = snap.target.scopes.clone();
+    let completion = Completion::new(s, snap, client_id.clone());
+    s.oauth.start(FlowSpec {
+        discovery,
+        client_id,
+        scopes,
+        extra_params: vec![],
+        key: Some(key),
+        on_tokens: Box::new(move |t| Box::pin(completion.run(t))),
+        on_failure: Some(Box::new(move |text| outcome.failed(text))),
+    })
+}
+
+/// Writes the authorization's own audit entries. Targets are only
+/// `provider`, `credential_key` (as the user gave it) and `step`.
+#[derive(Clone)]
+struct OutcomeAudit {
+    audit: AuditLog,
+    gw: String,
+    ws: Workspace,
+    provider: String,
+    credential_key: String,
+}
+
+impl OutcomeAudit {
+    fn write(&self, step: &str, outcome: Result<(), &ApiError>) {
+        let target = BTreeMap::from([
+            ("provider".to_owned(), self.provider.clone()),
+            ("credential_key".to_owned(), self.credential_key.clone()),
+            ("step".to_owned(), step.to_owned()),
+        ]);
+        self.audit.record(&Entry::with_target(&self.gw, self.ws.label(), AUDIT_METHOD, target, outcome));
+    }
+
+    /// The `step: "complete"` entry.
+    fn record(&self, outcome: Result<(), &'static str>) {
+        let err = outcome.err().map(ApiError::bad_request);
+        self.write("complete", err.as_ref().map_or(Ok(()), Err));
+    }
+
+    /// The flow's `on_failure` hook: it ended before the completion handler ran.
+    fn failed(self, text: &'static str) {
+        self.record(Err(text));
+    }
+}
+
+/// The completion handler `oauth::Flows` runs with the tokens.
+pub struct Completion {
+    state: AppState,
+    snapshot: Snapshot,
+    client_id: String,
+    outcome: OutcomeAudit,
+}
+
+impl Completion {
+    pub fn new(state: &AppState, snapshot: Snapshot, client_id: String) -> Self {
+        let outcome = OutcomeAudit {
+            audit: state.audit.clone(),
+            gw: snapshot.gw.clone(),
+            ws: snapshot.ws.clone(),
+            provider: snapshot.provider.clone(),
+            credential_key: snapshot.input_key.clone(),
+        };
+        Self { state: state.clone(), snapshot, client_id, outcome }
+    }
+
+    pub async fn run(self, tokens: Tokens) -> Result<(), FlowError> {
+        // Placeholder until the completion lands.
+        let _ = (&self.state, &self.snapshot, &self.client_id, &self.outcome, tokens);
+        Ok(())
+    }
+}
 
 /// The credential a browser authorization configures.
 #[derive(Debug, Clone, PartialEq, Eq)]
