@@ -1,11 +1,13 @@
 import { zodResolver } from '@hookform/resolvers/zod'
-import { PlusIcon, RefreshCwIcon, SettingsIcon, Trash2Icon, XIcon } from 'lucide-react'
+import { LogInIcon, PlusIcon, RefreshCwIcon, SettingsIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { useState } from 'react'
 import { Controller, useFieldArray, useForm, useWatch, type Control } from 'react-hook-form'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
+import { AuthorizeDialog } from './authorize-dialog'
+import { authorizeCandidates, resolveProfile } from './oauth-authorize'
 import { refreshHealth } from './refresh-health'
 import {
   buildRefreshRequest,
@@ -18,7 +20,13 @@ import {
 } from './refresh-request'
 import { STRATEGIES } from './refresh-strategies'
 import { useRpc } from '@/api/mutations'
-import { useGwCall, useProviderProfileFor, useSecrets } from '@/api/queries'
+import {
+  useGwCall,
+  useProfiles,
+  useProviderProfileFor,
+  useSecrets,
+  useSession,
+} from '@/api/queries'
 import { submitValueSafe, useValueSafeSubmit } from '@/api/value-safe'
 import { secretErrorMessage } from '@/features/secrets/errors'
 import { isRefreshEligible } from '@/features/secrets/summary'
@@ -47,6 +55,8 @@ import type { Provider } from '@/gen/datamodel'
 import type { ProviderProfile } from '@/gen/openshell'
 import { enumLabel, formatDateTime } from '@/lib/format'
 import { CONFIG_KEY_RE, configRowsSchema } from '@/lib/validation'
+
+const OAUTH2_REFRESH = 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_REFRESH_TOKEN'
 
 const strategyLabel = (s?: string) => enumLabel(s, 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_')
 
@@ -99,10 +109,33 @@ function RefreshBody({ gw, provider }: { gw: string; provider: Provider }) {
     success: 'Refresh configuration removed.',
   })
   const keys = Object.keys(provider.credentials ?? {})
+  const [authorizing, setAuthorizing] = useState<string | null>(null)
+  const session = useSession()
+  // The provider's own workspace's profiles, resolved by the rule the backend uses.
+  const profiles = useProfiles(gw, ws)
+  const resolved = profiles.isSuccess
+    ? resolveProfile(profiles.data.profiles ?? [], provider)
+    : undefined
+  // Unknown profile: offer the provider's keys and let the backend decide.
+  const authorizeKeys = resolved ? authorizeCandidates(resolved) : keys
+  const authorizeReason =
+    session.data?.oauthRedirectUri === null
+      ? 'Browser sign-in needs the WebUI on a loopback address (127.0.0.1).'
+      : resolved && authorizeKeys.length === 0
+        ? "No credential of this provider's profile can be authorized in the browser (it needs oauth2_refresh_token refresh for a public client)."
+        : undefined
 
   return (
     <div className="space-y-4 px-4 pb-4">
-      <div className="flex justify-end">
+      <div className="flex justify-end gap-2">
+        <WriteButton
+          size="sm"
+          variant="outline"
+          disabledReason={authorizeReason}
+          onClick={() => setAuthorizing('')}
+        >
+          <LogInIcon /> Authorize in browser
+        </WriteButton>
         <WriteButton size="sm" variant="outline" onClick={() => setConfiguring('')}>
           <SettingsIcon /> Configure refresh
         </WriteButton>
@@ -120,6 +153,18 @@ function RefreshBody({ gw, provider }: { gw: string; provider: Provider }) {
                         {refreshHealth(c).label}
                       </StatusBadge>
                       <div className="ml-auto flex gap-1">
+                        {c.strategy === OAUTH2_REFRESH &&
+                          authorizeKeys.includes(c.credential_key ?? '') && (
+                            <WriteButton
+                              size="icon-sm"
+                              variant="ghost"
+                              aria-label="Reauthorize in browser"
+                              disabledReason={authorizeReason}
+                              onClick={() => setAuthorizing(c.credential_key ?? '')}
+                            >
+                              <LogInIcon />
+                            </WriteButton>
+                          )}
                         <WriteButton
                           size="sm"
                           variant="ghost"
@@ -231,6 +276,26 @@ function RefreshBody({ gw, provider }: { gw: string; provider: Provider }) {
           )
         }
       </QueryView>
+
+      <FormDialog
+        open={authorizing !== null}
+        onOpenChange={(o) => !o && setAuthorizing(null)}
+        title="Authorize in browser"
+        description="Sign in with the issuer in a new tab. The WebUI server saves the refresh token as refresh material and rotates the credential once; the token never reaches this page. Closing this dialog does not cancel a sign-in in progress."
+      >
+        {authorizing !== null && (
+          <AuthorizeDialog
+            gw={gw}
+            ws={ws}
+            provider={name}
+            keys={authorizeKeys}
+            profileKnown={!!resolved}
+            profile={resolved}
+            initialKey={authorizing}
+            onDone={() => setAuthorizing(null)}
+          />
+        )}
+      </FormDialog>
 
       <FormDialog
         open={configuring !== null}
