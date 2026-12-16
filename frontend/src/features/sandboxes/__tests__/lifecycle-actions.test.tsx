@@ -8,7 +8,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { SandboxLifecycleButtons } from '../lifecycle-buttons'
 import { SandboxActionsMenu } from '../sandbox-actions-menu'
-import { useSandbox } from '@/api/queries'
+import { fetchSandboxFresh } from '../use-sandbox-actions'
+import { baselineOf } from '../edit/update-request'
+import { qk, sandboxPath, useSandbox, useSandboxes } from '@/api/queries'
+import { createQueryClient } from '@/app/query-client'
 import type { Sandbox } from '@/gen/openshell'
 import { renderApp } from '@/test/render'
 import { GW, server, setSession } from '@/test/server'
@@ -338,6 +341,82 @@ describe('SandboxLifecycleButtons', () => {
       expect(await screen.findByRole('dialog', { name: 'Edit web' })).toBeInTheDocument()
       act(() => show(job))
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    })
+  })
+
+  describe('an environment key named __proto__ survives a refetch', () => {
+    /** Raw JSON, so the key is an own property exactly as the gateway sends it. */
+    const raw = (a: string) =>
+      `{"sandbox":{"metadata":{"id":"id-1","name":"web","workspace":"default","resource_version":"${a}"},` +
+      `"spec":{"environment":{"__proto__":"keep","A":"${a}"}},"status":{"phase":"SANDBOX_PHASE_STOPPED"}}}`
+    const serveVersions = () => {
+      let n = 0
+      server.use(
+        http.get('/api/gw/:gw/sandboxes/:name', () =>
+          HttpResponse.text(raw(String(++n)), { headers: { 'Content-Type': 'application/json' } }),
+        ),
+      )
+    }
+    const hasOwnProto = (s?: Sandbox) =>
+      !!s && baselineOf(s).environment.get('__proto__') === 'keep'
+
+    it('fetchSandboxFresh', async () => {
+      serveVersions()
+      const qc = createQueryClient()
+      const ref = { workspace: 'default', name: 'web' }
+      expect(hasOwnProto(await fetchSandboxFresh(qc, GW, ref))).toBe(true)
+      expect(hasOwnProto(await fetchSandboxFresh(qc, GW, ref))).toBe(true)
+      // The cached copy (what useSandbox shows) keeps it too.
+      const cached = qc.getQueryData<{ sandbox?: Sandbox }>(
+        qk.gwRead(GW, sandboxPath('web'), { workspace: 'default' }),
+      )
+      expect(hasOwnProto(cached?.sandbox)).toBe(true)
+    })
+
+    it('useSandbox', async () => {
+      serveVersions()
+      function Probe() {
+        const q = useSandbox(GW, 'default', 'web')
+        const s = q.data?.sandbox
+        return (
+          <>
+            <p>rv {s?.metadata?.resource_version}</p>
+            <p>{hasOwnProto(s) ? 'kept' : 'lost'}</p>
+            <button onClick={() => void q.refetch()}>refetch</button>
+          </>
+        )
+      }
+      renderApp(<Probe />)
+      expect(await screen.findByText('rv 1')).toBeInTheDocument()
+      await userEvent.setup().click(screen.getByRole('button', { name: 'refetch' }))
+      expect(await screen.findByText('rv 2')).toBeInTheDocument()
+      expect(screen.getByText('kept')).toBeInTheDocument()
+    })
+
+    it('useSandboxes', async () => {
+      let n = 0
+      const list = (v: string) => `{"sandboxes":[${raw(v).slice('{"sandbox":'.length, -1)}]}`
+      server.use(
+        http.get('/api/gw/:gw/sandboxes', () =>
+          HttpResponse.text(list(String(++n)), { headers: { 'Content-Type': 'application/json' } }),
+        ),
+      )
+      function Probe() {
+        const q = useSandboxes(GW, 'default')
+        const s = q.data?.sandboxes?.[0]
+        return (
+          <>
+            <p>rv {s?.metadata?.resource_version}</p>
+            <p>{hasOwnProto(s) ? 'kept' : 'lost'}</p>
+            <button onClick={() => void q.refetch()}>refetch</button>
+          </>
+        )
+      }
+      renderApp(<Probe />)
+      expect(await screen.findByText('rv 1')).toBeInTheDocument()
+      await userEvent.setup().click(screen.getByRole('button', { name: 'refetch' }))
+      expect(await screen.findByText('rv 2')).toBeInTheDocument()
+      expect(screen.getByText('kept')).toBeInTheDocument()
     })
   })
 })

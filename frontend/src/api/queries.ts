@@ -114,6 +114,7 @@ export function useSandboxes(gw: string, ws: string) {
     { workspace: ws },
     {
       placeholderData: undefined,
+      structuralSharing: false, // see useSandbox
       refetchInterval: (q) => (q.state.data?.sandboxes?.some(changing) ? TRANSITION_POLL_MS : base),
     },
   )
@@ -127,6 +128,9 @@ export function useSandbox(gw: string, ws: string, name: string) {
     { workspace: ws },
     {
       placeholderData: undefined,
+      // Structural sharing rebuilds objects by assignment, which drops an own
+      // `__proto__` key (a valid environment or label key) when anything changes.
+      structuralSharing: false,
       refetchInterval: (q) => (changing(q.state.data?.sandbox) ? TRANSITION_POLL_MS : base),
     },
   )

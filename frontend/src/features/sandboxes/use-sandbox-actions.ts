@@ -40,6 +40,8 @@ export async function fetchSandboxFresh(
       queryKey: qk.gwRead(gw, path, params),
       queryFn: () => api.get<pb.SandboxResponse>(gw, path, params),
       staleTime: 0,
+      // Same options as useSandbox: keeps an own `__proto__` map key intact.
+      structuralSharing: false,
     })
     return res.sandbox
   } catch (err) {
