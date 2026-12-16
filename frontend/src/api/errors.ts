@@ -24,3 +24,11 @@ export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
   return String(err)
 }
+
+/** The gateway does not implement the method (e.g. an older gateway). */
+export const isUnimplemented = (err: unknown): boolean =>
+  err instanceof ApiError && err.code === 'Unimplemented'
+
+/** The gateway refused the caller's access. */
+export const isPermissionDenied = (err: unknown): boolean =>
+  err instanceof ApiError && err.code === 'PermissionDenied'

@@ -1,6 +1,6 @@
 import { stringify } from 'yaml'
 
-import { ApiError } from '@/api/errors'
+import { isUnimplemented } from '@/api/errors'
 import type { GetSandboxPolicyStatusResponse, PolicyMergeOperation } from '@/gen/openshell'
 import type {
   GetSandboxConfigResponse,
@@ -297,11 +297,7 @@ export function policyKind(
   }
   if (status.isPending || effective.isPending) return 'loading'
   if (status.isError) return 'error'
-  if (effective.isError) {
-    const unimplemented =
-      effective.error instanceof ApiError && effective.error.code === 'Unimplemented'
-    if (!unimplemented) return 'error'
-  }
+  if (effective.isError && !isUnimplemented(effective.error)) return 'error'
   return 'yaml'
 }
 
