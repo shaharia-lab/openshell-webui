@@ -34,6 +34,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/gateway/codec.rs` | `DynamicCodec` for `DynamicMessage` |
 | `src/gateway/mod.rs` | `Gateways`: connection pool, `call`, `call_json`, `list_all` |
 | `src/oauth/` | Browser sign-in: `discover` (OIDC discovery), PKCE S256, the code exchange, and `Flows`, the in-memory flow store with keys, deadlines and single completion |
+| `src/provider_oauth.rs` | Provider OAuth authorization (`provider refresh authorize`): the CLI's credential target rules, the profile resolution shared with the frontend, the start snapshot, `CredentialLocks` and the completion handler that saves refresh material and rotates once |
 | `src/local/` | `docker.rs` container stats, `gateway_log.rs` local gateway log, `command.rs` CLI runner |
 | `src/http/mod.rs` | Router, layers, security headers, CSP |
 | `src/http/guard.rs` | Host, `Sec-Fetch-Site`, Origin and CSRF checks |
@@ -44,6 +45,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/http/files.rs` | File browser routes |
 | `src/http/local.rs` | Local containers and gateway log routes |
 | `src/http/oauth.rs` | `GET /callback` (static pages) and the flow status route |
+| `src/http/provider_oauth.rs` | `POST /api/gw/{gw}/providers/{name}/oauth-authorize` |
 | `src/http/proto_json.rs` | `ProtoJson`, the redacting response type |
 | `src/http/assets.rs` | Embedded frontend and SPA fallback |
 
@@ -68,6 +70,7 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/session` | `calls.rs` | CSRF token, read-only flag, `registry_writable` (writable probe on every call), `oauth_redirect_uri` (`null` unless the WebUI listens on `127.0.0.1`) |
 | `GET /callback` | `oauth.rs` | OAuth redirect target, outside `/api`. Static HTML without script: 200 complete, 403 unknown/used/expired/cancelled `state`, 400 failed, 409 cancelled during completion. `HEAD` answers 200 and touches no flow |
 | `GET /api/oauth/flows/{id}` | `oauth.rs` | `{status: pending\|completing\|succeeded\|failed\|expired\|cancelled, error?}`; 404 `unknown sign-in` for unknown or malformed ids |
+| `POST /api/gw/{gw}/providers/{name}/oauth-authorize?workspace=` | `provider_oauth.rs` | Body `{credential_key, issuer, client_id}` → `{flow_id, authorize_url}`. Refused in `--read-only`, for `?workspace=*` and without a loopback redirect URI. Audited as `ProviderOAuthAuthorize` (`step: start` and `complete`) |
 | `GET /api/about` | `calls.rs` | WebUI version, CLI version, update check |
 | `GET /api/gateways` | `reads.rs` | Registered gateways |
 | `GET /api/gw/{gw}/health` | `reads.rs` | `Health` |

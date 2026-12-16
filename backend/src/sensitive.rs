@@ -51,6 +51,22 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("secretInUse", "secret is referenced by a provider refresh configuration"),
     ("noStorage", "gateway has no credential storage"),
     ("namedOnly", crate::http::reads::NAMED_WORKSPACE_ONLY),
+    // Provider OAuth authorization (PR 11).
+    (
+        "oauthNoRefreshToken",
+        "the issuer returned no refresh token. Check the client's scopes and consent settings (some issuers need \
+         offline_access in the credential's refresh scopes) and authorize again",
+    ),
+    (
+        "oauthSavedRotateFailed",
+        "Refresh material was saved, but the first rotation did not complete. Check the refresh status and press \
+         Rotate now.",
+    ),
+    (
+        "oauthChanged",
+        "The provider, its profile or the gateway registration changed during sign-in. Nothing was saved; authorize \
+         again.",
+    ),
 ];
 
 /// Whether `method`'s gateway errors are replaced by fixed texts.
@@ -67,9 +83,14 @@ pub fn text(key: &str) -> &'static str {
     TEXTS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v).unwrap_or_else(|| panic!("no fixed error text {key}"))
 }
 
+/// The fixed text `sanitize` would give `err`.
+pub fn fixed_text(method: &str, err: &ApiError) -> &'static str {
+    method_text(method, err).unwrap_or_else(|| generic_text(err))
+}
+
 /// Replaces the message with a fixed text; keeps status, gRPC code and reason.
 pub fn sanitize(method: &str, err: ApiError) -> ApiError {
-    let message = method_text(method, &err).unwrap_or_else(|| generic_text(&err));
+    let message = fixed_text(method, &err);
     ApiError { message: message.to_owned(), ..err }
 }
 
@@ -278,6 +299,23 @@ mod tests {
         // Secret texts apply only to the secret methods (DeleteSandbox is not sanitized at all).
         assert_eq!(sanitize(TEST_METHOD, stale()).message, text("precondition"));
         assert_eq!(text("namedOnly"), crate::http::reads::NAMED_WORKSPACE_ONLY);
+    }
+
+    #[test]
+    fn fixed_text_matches_sanitize() {
+        let cases = [
+            ("UpdateSecret", ApiError::from(Status::failed_precondition("secret resource version is 5, not 4"))),
+            ("DeleteSecret", ApiError::from(Status::aborted(format!("conflict {SECRET}")))),
+            ("CreateSecret", ApiError::from(Status::aborted(format!("interrupted {SECRET}")))),
+            ("CreateSecret", ApiError::from(Status::invalid_argument(format!("bad value {SECRET}")))),
+            ("UpdateSecret", ApiError::internal(format!("connect error to 10.0.0.1 {SECRET}"))),
+            ("ConfigureProviderRefresh", ApiError::from(Status::permission_denied(format!("denied {SECRET}")))),
+            ("ConfigureProviderRefresh", ApiError::from(Status::failed_precondition("x"))),
+        ];
+        for (m, e) in cases {
+            assert_eq!(fixed_text(m, &e), sanitize(m, e.clone()).message, "{m} {e:?}");
+        }
+        assert_eq!(fixed_text("ConfigureProviderRefresh", &from(Code::PermissionDenied)), "permission denied");
     }
 
     #[test]

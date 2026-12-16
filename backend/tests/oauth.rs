@@ -519,6 +519,7 @@ fn web(t: FlowTimeouts) -> Web {
         updates: Updates::new(None),
         oauth: flows(t),
         registry_writer: RegistryWriter::new(dir.path().to_path_buf()),
+        credential_locks: Default::default(),
     });
     Web { app: router(state.clone()), state, dir }
 }

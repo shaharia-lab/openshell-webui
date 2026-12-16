@@ -7,7 +7,10 @@
 //! only inside the completion handler: it never reaches a response, a log line
 //! or an audit record.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Weak},
+};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -17,10 +20,12 @@ use crate::{
     error::ApiError,
     oauth::{self, FlowError, FlowSpec, StartedFlow, Tokens},
     proto::api::{
-        ListProviderProfilesResponse, ProviderCredentialRefreshStrategy, ProviderProfile, ProviderProfileCredential,
-        ProviderResponse,
+        ConfigureProviderRefreshRequest, ListProviderProfilesResponse, ProviderCredentialRefreshStrategy,
+        ProviderProfile, ProviderProfileCredential, ProviderResponse, RotateProviderCredentialRequest,
+        RotateProviderCredentialResponse,
     },
     reflect,
+    sensitive::{self, text},
     state::AppState,
     validate,
     workspace::Workspace,
@@ -239,10 +244,118 @@ impl Completion {
         Self { state: state.clone(), snapshot, client_id, outcome }
     }
 
+    /// Saves the refresh token as refresh material and rotates once. Writes
+    /// nothing unless the start snapshot is unchanged and the flow was not
+    /// cancelled. Records the outcome entry; every error is a fixed text.
     pub async fn run(self, tokens: Tokens) -> Result<(), FlowError> {
-        // Placeholder until the completion lands.
-        let _ = (&self.state, &self.snapshot, &self.client_id, &self.outcome, tokens);
-        Ok(())
+        let result = self.commit(tokens).await;
+        self.outcome.record(result.map_err(|e| e.0));
+        result
+    }
+
+    async fn commit(&self, tokens: Tokens) -> Result<(), FlowError> {
+        let Some(refresh_token) = tokens.refresh_token.filter(|t| !t.trim().is_empty()) else {
+            return Err(FlowError(text("oauthNoRefreshToken")));
+        };
+        let snap = &self.snapshot;
+        let _guard = self.state.credential_locks.lock(&flow_key(snap)).await;
+        match capture(&self.state, &snap.gw, &snap.ws, &snap.provider, &snap.input_key).await {
+            Ok(now) if now == *snap => {}
+            _ => return Err(FlowError(text("oauthChanged"))),
+        }
+        // A newer start for this credential or a cancel landed while we waited.
+        if oauth::flow_cancelled() {
+            return Err(FlowError(oauth::CANCELLED_TEXT));
+        }
+        let key = snap.target.credential_key.clone();
+        let configure = ConfigureProviderRefreshRequest {
+            workspace_scope: Some(snap.ws.selector_proto()),
+            provider: snap.provider.clone(),
+            credential_key: key.clone(),
+            strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
+            material: HashMap::from([
+                ("client_id".to_owned(), self.client_id.clone()),
+                ("refresh_token".to_owned(), refresh_token),
+            ]),
+            secret_material_keys: vec!["refresh_token".to_owned()],
+            ..Default::default()
+        };
+        let result = self.write("ConfigureProviderRefresh", reflect::to_dynamic(&configure, CONFIGURE)).await;
+        drop(configure);
+        let result = result.map_err(|e| sensitive::guard("ConfigureProviderRefresh", e));
+        self.audit("ConfigureProviderRefresh", &key, result.as_ref().map(|_| ()));
+        if let Err(e) = result {
+            return Err(FlowError(sensitive::fixed_text("ConfigureProviderRefresh", &e)));
+        }
+
+        let rotate = RotateProviderCredentialRequest {
+            workspace_scope: Some(snap.ws.selector_proto()),
+            provider: snap.provider.clone(),
+            credential_key: key.clone(),
+            ..Default::default()
+        };
+        let refreshed = match self.write("RotateProviderCredential", reflect::to_dynamic(&rotate, ROTATE)).await {
+            // Never the gateway's text: the audit gets the generic text for its code.
+            Err(e) => Err(ApiError { message: sensitive::fixed_text("RotateProviderCredential", &e).to_owned(), ..e }),
+            Ok(res) => match reflect::from_dynamic::<RotateProviderCredentialResponse>(&res) {
+                Ok(RotateProviderCredentialResponse { status: Some(st) })
+                    if st.last_error.is_empty() && st.status == "refreshed" =>
+                {
+                    Ok(())
+                }
+                _ => Err(ApiError::bad_request(text("oauthSavedRotateFailed"))),
+            },
+        };
+        self.audit("RotateProviderCredential", &key, refreshed.as_ref().map(|_| ()));
+        refreshed.map_err(|_| FlowError(text("oauthSavedRotateFailed")))
+    }
+
+    async fn write(
+        &self,
+        method: &str,
+        request: prost_reflect::DynamicMessage,
+    ) -> Result<prost_reflect::DynamicMessage, ApiError> {
+        let method = reflect::method(method)?;
+        self.state.gateways.call(&self.snapshot.gw, &method, request, self.state.write_timeout).await
+    }
+
+    /// A gateway write's entry: only `provider` and `credential_key`.
+    fn audit(&self, method: &str, key: &str, outcome: Result<(), &ApiError>) {
+        let target = BTreeMap::from([
+            ("provider".to_owned(), self.snapshot.provider.clone()),
+            ("credential_key".to_owned(), key.to_owned()),
+        ]);
+        let snap = &self.snapshot;
+        self.state.audit.record(&Entry::with_target(&snap.gw, snap.ws.label(), method, target, outcome));
+    }
+}
+
+const CONFIGURE: &str = "openshell.v1.ConfigureProviderRefreshRequest";
+const ROTATE: &str = "openshell.v1.RotateProviderCredentialRequest";
+
+/// Per-credential async locks, keyed by [`flow_key`]: Configure + Rotate of
+/// one credential never interleave with another completion in this process.
+#[derive(Clone, Default)]
+pub struct CredentialLocks {
+    map: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+}
+
+impl CredentialLocks {
+    pub async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut map = self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Forget locks nobody holds or waits for.
+            map.retain(|_, w| w.strong_count() > 0);
+            match map.get(key).and_then(Weak::upgrade) {
+                Some(m) => m,
+                None => {
+                    let m = Arc::new(tokio::sync::Mutex::new(()));
+                    map.insert(key.to_owned(), Arc::downgrade(&m));
+                    m
+                }
+            }
+        };
+        mutex.lock_owned().await
     }
 }
 
@@ -414,6 +527,18 @@ mod tests {
 
     fn key(p: &ProviderProfile, k: &str) -> Result<String, String> {
         refresh_target(p, k).map(|t| t.credential_key).map_err(|e| e.message)
+    }
+
+    #[tokio::test]
+    async fn credential_locks_serialize_one_key_only() {
+        let locks = CredentialLocks::default();
+        let first = locks.lock("k").await;
+        let mut second = Box::pin(locks.lock("k"));
+        assert!(futures::poll!(second.as_mut()).is_pending(), "a second lock on k waits");
+        let other = tokio::time::timeout(std::time::Duration::from_secs(1), locks.lock("j")).await;
+        assert!(other.is_ok(), "another key does not wait");
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(1), second).await.expect("k is free again");
     }
 
     #[test]
