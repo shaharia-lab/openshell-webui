@@ -584,6 +584,51 @@ async fn session_reports_oauth_unavailable() {
     assert!(h.state.oauth.redirect_uri().is_none());
 }
 
+/// Loading the session (any page load) must not touch the CLI configuration.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_changes_nothing_on_disk() {
+    use std::time::SystemTime;
+
+    /// Every path under `dir` (and `dir` itself) with its modification time.
+    fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, SystemTime)> {
+        let mut out = vec![(dir.to_path_buf(), std::fs::metadata(dir).unwrap().modified().unwrap())];
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                out.extend(snapshot(&path));
+            } else {
+                out.push((path.clone(), std::fs::metadata(&path).unwrap().modified().unwrap()));
+            }
+        }
+        out.sort();
+        out
+    }
+    // An old time, so that any change shows whatever the clock resolution.
+    let age = |dir: &std::path::Path| {
+        std::fs::File::open(dir).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)).unwrap()
+    };
+
+    for read_only in [true, false] {
+        let h = harness(read_only).await;
+        let root = h.dir.path();
+        let gws = root.join("gateways");
+        age(&gws);
+        age(root);
+        let before = snapshot(root);
+        let (_, body) = send(&h.app, get("/api/session")).await;
+        assert_eq!(body["registry_writable"], true, "read_only: {read_only}");
+        assert_eq!(snapshot(root), before, "existing gateways/, read_only: {read_only}");
+
+        std::fs::remove_dir_all(&gws).unwrap();
+        age(root);
+        let before = snapshot(root);
+        let (_, body) = send(&h.app, get("/api/session")).await;
+        assert_eq!(body["registry_writable"], true, "read_only: {read_only}");
+        assert_eq!(snapshot(root), before, "no gateways/, read_only: {read_only}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn session_reports_a_read_only_registry() {

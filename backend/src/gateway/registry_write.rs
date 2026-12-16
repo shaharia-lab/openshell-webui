@@ -209,6 +209,18 @@ fn remove_file(path: &Path) -> WResult<()> {
     }
 }
 
+/// True when this process may create entries in `dir`, judged by the
+/// permissions and the mount alone: changes nothing on disk.
+fn can_create_in(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, AtFlags, CWD, accessat};
+        dir.is_dir() && accessat(CWD, dir, Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+    }
+    #[cfg(not(unix))]
+    std::fs::metadata(dir).is_ok_and(|md| md.is_dir() && !md.permissions().readonly())
+}
+
 fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_file())
 }
@@ -262,7 +274,7 @@ impl RegistryWriter {
         v
     }
 
-    /// The writable probe: refuses symlinked root or `gateways/`, creates
+    /// The writable probe before a mutation: refuses symlinked root or `gateways/`, creates
     /// `gateways/` (0700) only under an existing root, then creates and
     /// removes a temp file in it.
     fn probe(&self) -> WResult<()> {
@@ -286,10 +298,20 @@ impl RegistryWriter {
         }
     }
 
-    /// True when the WebUI can write the registry. Runs the symlink check and
-    /// the probe on every call.
+    /// True when the WebUI could write the registry: no symlinked root or
+    /// `gateways/`, and entries can be created in `gateways/` (or in the
+    /// existing root when `gateways/` is missing). Checked on every call and
+    /// changes nothing on disk; each mutation still runs the real probe.
     pub fn is_writable(&self) -> bool {
-        self.probe().is_ok()
+        let gws = self.gateways_dir();
+        if check_no_symlinks(&[self.root().to_path_buf(), gws.clone()]).is_err() {
+            return false;
+        }
+        match std::fs::symlink_metadata(&gws) {
+            Ok(_) => can_create_in(&gws),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => can_create_in(self.root()),
+            Err(_) => false,
+        }
     }
 
     /// True when `file` of gateway `name` is a regular file and nothing on
@@ -544,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn writable_probe_creates_gateways_dir_only_under_an_existing_root() {
+    fn the_writable_check_creates_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = RegistryWriter::new(tmp.path().join("nope"));
         assert!(!missing.is_writable());
@@ -552,10 +574,39 @@ mod tests {
 
         let w = RegistryWriter::new(tmp.path().to_path_buf());
         assert!(!tmp.path().join("gateways").exists());
-        assert!(w.is_writable());
-        assert!(tmp.path().join("gateways").is_dir());
-        assert!(file_names(&tmp.path().join("gateways")).is_empty(), "the probe file is removed");
-        assert!(w.is_writable());
+        assert!(w.is_writable(), "gateways/ could be created");
+        assert!(file_names(tmp.path()).is_empty(), "nothing is created");
+
+        fs::write(tmp.path().join("gateways"), b"x").unwrap();
+        assert!(!w.is_writable(), "gateways/ is not a directory");
+    }
+
+    #[tokio::test]
+    async fn a_write_creates_gateways_dir_only_under_an_existing_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = RegistryWriter::new(tmp.path().join("nope"));
+        assert_eq!(status(missing.transaction_exclusive("gw-1").await.create_gateway()), StatusCode::FORBIDDEN);
+        assert!(!tmp.path().join("nope").exists());
+
+        let w = RegistryWriter::new(tmp.path().to_path_buf());
+        w.transaction_exclusive("gw-1").await.create_gateway().unwrap();
+        assert_eq!(file_names(&tmp.path().join("gateways")), ["gw-1"], "the probe file is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_root_without_gateways_dir_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, w) = setup();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let skip = ignores_permissions(tmp.path());
+        let writable = w.is_writable();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        if skip {
+            eprintln!("skipped: running with permission overrides (root)");
+            return;
+        }
+        assert!(!writable);
     }
 
     #[cfg(unix)]

@@ -61,7 +61,7 @@ Features that need OAuth tokens (provider refresh, gateway login) run the author
 
 - It writes a fixed set of names: per gateway `metadata.json`, `oidc_token.json` (0600), `oidc_login_prompt_required` (0600), `mtls/{ca.crt,tls.crt,tls.key}` (`tls.key` 0600), plus the root `active_gateway`. Directories are 0700. Every write is a temp file plus `rename` in the same directory.
 - It refuses when the config root, `gateways/`, the gateway directory, `mtls/` or the target file is a symbolic link, checked before the writable probe and before every write. Races with other local processes that swap in a link between the check and the write are not prevented; an attacker who can do that already runs as your user.
-- The writable probe creates and removes a temp file in `gateways/` on every check, so a read-only mount (the Docker image's `:ro`) reports `registry_writable: false`.
+- `registry_writable` in `GET /api/session` comes from a permission check (`faccessat`) that changes nothing on disk, so loading the page never creates `gateways/`, with or without `--read-only`. A read-only mount (the Docker image's `:ro`) reports `false`. Each write first runs a real probe, which creates `gateways/` if it is missing and creates and removes a temp file in it.
 - Every change runs inside a `RegistryTxn`, which holds a per-gateway lock plus the registry lock (shared, or exclusive for create, remove and `active_gateway`), so token and marker changes, add, remove and logout are each one operation inside the WebUI.
 - The OIDC token reader (`backend/src/gateway/oidc_token.rs`) reads only a regular file of at most 64 KiB. A symlinked `oidc_token.json` is now refused (reported as unreadable), where earlier versions followed it.
 

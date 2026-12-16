@@ -65,7 +65,7 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 
 | Method and path | Handler | Purpose |
 |---|---|---|
-| `GET /api/session` | `calls.rs` | CSRF token, read-only flag, `registry_writable` (writable probe on every call), `oauth_redirect_uri` (`null` unless the WebUI listens on `127.0.0.1`) |
+| `GET /api/session` | `calls.rs` | CSRF token, read-only flag, `registry_writable` (checked on every call, changes nothing on disk), `oauth_redirect_uri` (`null` unless the WebUI listens on `127.0.0.1`) |
 | `GET /callback` | `oauth.rs` | OAuth redirect target, outside `/api`. Static HTML without script: 200 complete, 403 unknown/used/expired/cancelled `state`, 400 failed, 409 cancelled during completion. `HEAD` answers 200 and touches no flow |
 | `GET /api/oauth/flows/{id}` | `oauth.rs` | `{status: pending\|completing\|succeeded\|failed\|expired\|cancelled, error?}`; 404 `unknown sign-in` for unknown or malformed ids |
 | `GET /api/about` | `calls.rs` | WebUI version, CLI version, update check |
