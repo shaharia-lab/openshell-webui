@@ -1014,6 +1014,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "futures",
@@ -1031,6 +1032,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2",
  "subtle",
  "tempfile",
  "thiserror",

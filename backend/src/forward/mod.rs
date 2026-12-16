@@ -5,6 +5,7 @@
 mod conn;
 mod registry;
 
+pub(crate) use conn::InboundGate;
 pub use conn::{ConnCtx, ForwardError};
 pub use registry::Forwards;
 
@@ -60,6 +61,9 @@ pub mod texts {
     pub const NO_SUCH_FORWARD: &str = "no such port forward";
     pub const SHUT_DOWN: &str = "the WebUI is shutting down";
     pub const TOO_MANY_CONNECTIONS: &str = "too many connections; extra ones were closed";
+    pub const HOST_KEY_MISMATCH: &str = "the sandbox presented an SSH host key that does not match the fingerprint the gateway published; the connection was closed";
+    pub const HANDSHAKE_UNCHECKABLE: &str =
+        "the sandbox's SSH handshake could not be checked; the connection was closed";
 }
 
 fn default_host() -> String {
