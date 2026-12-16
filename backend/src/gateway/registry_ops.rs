@@ -17,7 +17,7 @@ use super::{
     registry::env_override,
     registry_write::{GatewayFile, RegistryTxn, RegistryWriteError, RegistryWriter},
 };
-use crate::{error::ApiError, reflect};
+use crate::{error::ApiError, oauth, reflect};
 
 pub const INVALID_BODY: &str = "the request body is not a valid gateway registration";
 pub const EDGE_UNSUPPORTED: &str =
@@ -241,6 +241,47 @@ fn write_files(
         txn.write_active(Some(&v.name))?;
     }
     Ok(())
+}
+
+/// Removes a registration (`openshell gateway remove`): cancels a pending
+/// browser login for it, then deletes its directory and clears
+/// `active_gateway` when it names it. Unlike the CLI, `mtls/` goes too.
+pub async fn remove(gws: &Gateways, w: &RegistryWriter, flows: &oauth::Flows, name: &str) -> Result<(), ApiError> {
+    endpoint::check_name(name)?;
+    // Same order as logout (PR 12): cancel, then the transaction.
+    flows.cancel_key(&format!("gateway-login:{name}"));
+    let txn = w.transaction_exclusive(name).await;
+    if !w.is_writable() {
+        return Err(RegistryWriteError::NotWritable.into());
+    }
+    // `exists` is false through a link; report the link, not "not registered".
+    let dir = gws.registry().dir().join("gateways").join(name);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(RegistryWriteError::Symlink.into());
+    }
+    // The CLI's rule: an entry is a gateway with metadata (parseable or not).
+    if !txn.exists(GatewayFile::Metadata) {
+        return Err(RegistryWriteError::NotFound.into());
+    }
+    let result = txn.remove_gateway();
+    gws.forget(name);
+    drop(txn);
+    result
+}
+
+/// Makes `name` the CLI's active gateway (`openshell gateway select`).
+/// Returns the `OPENSHELL_GATEWAY` value when it overrides this choice.
+pub async fn set_default(gws: &Gateways, w: &RegistryWriter, name: &str) -> Result<Option<String>, ApiError> {
+    endpoint::check_name(name)?;
+    let txn = w.transaction_exclusive(name).await;
+    if !w.is_writable() {
+        return Err(RegistryWriteError::NotWritable.into());
+    }
+    // The CLI selects only a gateway whose metadata loads.
+    gws.registry().get(name)?;
+    txn.write_active(Some(name))?;
+    gws.forget(name);
+    Ok(override_notice(env_override(), name))
 }
 
 /// The `OPENSHELL_GATEWAY` value when it names a gateway other than `name`:
@@ -530,6 +571,99 @@ mod tests {
             "client_id": "a b"})))
         .unwrap_err();
         assert_eq!(e.message, endpoint::BAD_OIDC_FIELD);
+    }
+
+    async fn registered(r: &Reg, name: &str) {
+        let v = validated(json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": name}));
+        let txn = r.w.transaction_exclusive(name).await;
+        register(&r.w, &txn, r.tmp.path(), &[], &v, false).unwrap();
+    }
+
+    fn flows() -> oauth::Flows {
+        oauth::Flows::new(None)
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_the_dir_and_clears_active() {
+        let r = reg();
+        registered(&r, "gw-1").await;
+        existing_mtls(&r, "gw-1");
+        fs::write(r.tmp.path().join("active_gateway"), "gw-1").unwrap();
+        r.gws.client("gw-1").unwrap();
+        remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap();
+        assert!(!r.gw("gw-1").exists());
+        assert_eq!(r.active(), None);
+        assert!(!r.gws.is_cached("gw-1"));
+    }
+
+    #[tokio::test]
+    async fn remove_keeps_active_when_it_names_another_gateway() {
+        let r = reg();
+        registered(&r, "gw-1").await;
+        fs::write(r.tmp.path().join("active_gateway"), "gw-2").unwrap();
+        remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap();
+        assert_eq!(r.active().as_deref(), Some("gw-2"));
+    }
+
+    #[tokio::test]
+    async fn remove_unknown_is_not_found() {
+        let r = reg();
+        let e = remove(&r.gws, &r.w, &flows(), "nope").await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::NOT_FOUND, RegistryWriteError::NotFound.text()));
+        // A directory holding only mtls/ is not an entry.
+        existing_mtls(&r, "half");
+        let e = remove(&r.gws, &r.w, &flows(), "half").await.unwrap_err();
+        assert_eq!(e.status, StatusCode::NOT_FOUND);
+        assert_existing_mtls(&r, "half");
+        let e = remove(&r.gws, &r.w, &flows(), "..").await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::BAD_REQUEST, RegistryWriteError::InvalidName.text()));
+    }
+
+    #[tokio::test]
+    async fn remove_waits_for_a_held_transaction() {
+        let r = reg();
+        registered(&r, "gw-1").await;
+        let held = r.w.transaction("gw-1").await;
+        let (gws, w) = (r.gws.clone(), r.w.clone());
+        let task = tokio::spawn(async move { remove(&gws, &w, &flows(), "gw-1").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        assert!(r.gw("gw-1").exists());
+        drop(held);
+        task.await.unwrap().unwrap();
+        assert!(!r.gw("gw-1").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_refuses_a_symlinked_gateway_dir() {
+        let r = reg();
+        let elsewhere = r.tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("metadata.json"), r#"{"name":"x","gateway_endpoint":"http://127.0.0.1:1"}"#).unwrap();
+        fs::create_dir_all(r.tmp.path().join("gateways")).unwrap();
+        std::os::unix::fs::symlink("../elsewhere", r.gw("x")).unwrap();
+        let e = remove(&r.gws, &r.w, &flows(), "x").await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::CONFLICT, RegistryWriteError::Symlink.text()));
+        assert!(elsewhere.join("metadata.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn set_default_writes_active_gateway() {
+        let r = reg();
+        registered(&r, "gw-1").await;
+        set_default(&r.gws, &r.w, "gw-1").await.unwrap();
+        assert_eq!(r.active().unwrap().trim(), "gw-1");
+    }
+
+    #[tokio::test]
+    async fn set_default_unknown_is_not_found() {
+        let r = reg();
+        let e = set_default(&r.gws, &r.w, "nope").await.unwrap_err();
+        assert_eq!(e.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.active(), None);
+        let e = set_default(&r.gws, &r.w, "../x").await.unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
     }
 
     #[test]
