@@ -27,9 +27,6 @@ import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
 
-/** Must match the backend's listing cap. */
-const LISTING_CAP = 2000
-
 /** Picks a folder under one of the WebUI's mount roots. */
 export function FolderPickerDialog({
   open,
@@ -179,7 +176,7 @@ function Browser({ onSelect }: { onSelect: (path: string) => void }) {
       </div>
       {current && dirs.data.truncated && (
         <p className="text-xs text-muted-foreground">
-          This folder has more than {LISTING_CAP} subfolders; only {LISTING_CAP} are shown.
+          This folder is too large to list in full; only some of its subfolders are shown.
         </p>
       )}
 

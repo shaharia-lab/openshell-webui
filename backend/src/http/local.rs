@@ -55,10 +55,16 @@ struct DirsQuery {
 
 async fn dirs(State(s): State<AppState>, Query(q): Query<DirsQuery>) -> ApiResult<Json<Listing>> {
     let path = q.path.ok_or_else(|| ApiError::bad_request("path is required"))?;
-    // Directory reads block, so keep them off the async workers.
+    // Directory reads block, so keep them off the async workers, and run only
+    // a few at once. The permit moves into the blocking task, so it is held
+    // until the read ends even if the request is dropped.
     let host_dirs = s.host_dirs.clone();
-    tokio::task::spawn_blocking(move || host_dirs.list(Path::new(&path)))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map(Json)
+    let permit = host_dirs.listing_permit().await;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        host_dirs.list(Path::new(&path))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map(Json)
 }

@@ -186,10 +186,12 @@ request GPUs on a VM gateway, the WebUI removes the mounts you added.
 
 Click **+ Add mount** to open the folder picker. It starts with the mount roots. Open a folder to
 see its subfolders; the path above the list goes back up, never above the root. Folders you
-can't read are greyed out. Symlinks are marked and can't be picked; pick the folder they point
-to instead. Folders whose names start with `.` appear only with **Show hidden**. A folder with
-more than 2000 subfolders shows only 2000 of them, not necessarily the first by name, with
-"This folder has more than 2000 subfolders; only 2000 are shown." **Select this folder** picks
+can't read are greyed out. Symlinks are marked and can't be opened or picked, wherever they
+point; pick the folder they point to instead. Folders whose names start with `.` appear only
+with **Show hidden**. The picker reads at most 20,000 entries (files included) and shows at
+most 2000 subfolders of one folder; past either limit it shows some of them, not necessarily
+the first by name, with "This folder is too large to list in full; only some of its
+subfolders are shown." **Select this folder** picks
 the folder shown, once its listing has loaded. If the folder was removed or can't be read, the
 picker shows the error and **Select this folder** stays off.
 

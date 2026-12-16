@@ -4,14 +4,21 @@
 //! subdirectories of a folder inside a root, and `check` accepts a folder only
 //! when it is inside a root and already canonical, so a symlink or `..`
 //! component can never move a mount outside the roots.
+//!
+//! Paths are walked from the root one component at a time without following
+//! symlinks, so no answer depends on anything outside the roots: a path
+//! outside them, a `..` and a symlink each get one fixed error, whether or not
+//! their destination exists.
 
 use std::{
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::Context;
 use serde::Serialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::ApiError;
 
@@ -19,6 +26,7 @@ use crate::error::ApiError;
 #[derive(Clone, Debug)]
 pub struct HostDirs {
     roots: Vec<PathBuf>,
+    listings: Arc<Semaphore>,
 }
 
 #[derive(Serialize)]
@@ -48,8 +56,19 @@ pub struct Listing {
 /// listing is marked truncated.
 const MAX_ENTRIES: usize = 2000;
 
+/// The most directory entries (files included) one listing reads, so a folder
+/// of millions of files costs a bounded amount of work.
+const MAX_SCANNED: usize = 20_000;
+
+/// The most listings that run at once; more wait their turn rather than tie
+/// up blocking threads.
+const MAX_CONCURRENT_LISTINGS: usize = 4;
+
 /// The one answer for any path outside the roots, whether or not it exists.
 pub const OUTSIDE_ROOTS: &str = "path is outside the allowed mount roots";
+
+/// The one answer for a path through a symlink, wherever it points.
+pub const SYMLINK: &str = "path goes through a symlink; pick the folder it points to instead";
 
 impl HostDirs {
     /// Canonicalizes and deduplicates `roots`. A root that is missing or not
@@ -66,7 +85,13 @@ impl HostDirs {
                 out.push(canon);
             }
         }
-        Ok(HostDirs { roots: out })
+        Ok(HostDirs { roots: out, listings: Arc::new(Semaphore::new(MAX_CONCURRENT_LISTINGS)) })
+    }
+
+    /// Waits for a listing slot. Hold the permit until the listing finishes,
+    /// including inside the blocking task, so cancelled requests still count.
+    pub async fn listing_permit(&self) -> OwnedSemaphorePermit {
+        self.listings.clone().acquire_owned().await.expect("the listing semaphore is never closed")
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -81,31 +106,40 @@ impl HostDirs {
             .collect()
     }
 
-    /// The subdirectories (and symlinks to directories) of `path`, which must
-    /// resolve to a directory inside a root.
+    /// The subdirectories and symlinks of `path`, which must be a directory
+    /// inside a root. Symlinks are listed without following them, so the
+    /// listing says nothing about where they point.
     pub fn list(&self, path: &Path) -> Result<Listing, ApiError> {
+        self.list_capped(path, MAX_ENTRIES, MAX_SCANNED)
+    }
+
+    fn list_capped(&self, path: &Path, max_entries: usize, max_scanned: usize) -> Result<Listing, ApiError> {
         let dir = self.resolve(path)?;
         let read = std::fs::read_dir(&dir).map_err(|e| io_error(e, path))?;
         let mut entries = Vec::new();
         let mut truncated = false;
-        for entry in read {
+        for (scanned, entry) in read.enumerate() {
+            if scanned == max_scanned {
+                truncated = true;
+                break;
+            }
             let Ok(entry) = entry else { continue };
+            // `file_type` does not follow symlinks.
             let Ok(file_type) = entry.file_type() else { continue };
-            let child = entry.path();
             let symlink = file_type.is_symlink();
-            let is_dir = if symlink { child.metadata().is_ok_and(|m| m.is_dir()) } else { file_type.is_dir() };
-            if !is_dir {
+            if !symlink && !file_type.is_dir() {
                 continue;
             }
             // A name that is not UTF-8 cannot round-trip through JSON.
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-            if entries.len() == MAX_ENTRIES {
+            if entries.len() == max_entries {
                 truncated = true;
                 break;
             }
+            let child = entry.path();
             entries.push(DirEntry {
                 hidden: name.starts_with('.'),
-                readable: std::fs::read_dir(&child).is_ok(),
+                readable: !symlink && std::fs::read_dir(&child).is_ok(),
                 path: child.to_string_lossy().into_owned(),
                 name,
                 symlink,
@@ -131,8 +165,14 @@ impl HostDirs {
         Ok(canon)
     }
 
-    /// Validates `path`, canonicalizes it and checks that the result is a
-    /// directory inside a root.
+    /// Checks that `path` names a directory inside a root and returns it in
+    /// canonical form.
+    ///
+    /// Containment is decided from the spelling alone: `path` must start with
+    /// a root and contain no `..`. Only then is the filesystem touched, one
+    /// component at a time from the root with `symlink_metadata`, stopping at
+    /// the first symlink. Nothing outside the roots is ever looked up, so no
+    /// answer depends on whether something outside them exists.
     fn resolve(&self, path: &Path) -> Result<PathBuf, ApiError> {
         if !path.is_absolute() {
             return Err(ApiError::bad_request("the path must be absolute"));
@@ -143,32 +183,38 @@ impl HostDirs {
         if !self.is_enabled() {
             return Err(ApiError::forbidden("no host folders are configured for mounts"));
         }
-        let canon = match std::fs::canonicalize(path) {
-            Ok(canon) => canon,
-            // Decide containment before saying why it failed, so a path
-            // outside the roots gets the same answer whether it exists or not.
-            Err(e) if self.nearest_existing_inside(path) => return Err(io_error(e, path)),
-            Err(_) => return Err(ApiError::forbidden(OUTSIDE_ROOTS)),
-        };
-        if !self.inside(&canon) {
+        if path.components().any(|c| c == Component::ParentDir) {
             return Err(ApiError::forbidden(OUTSIDE_ROOTS));
         }
-        let meta = std::fs::metadata(&canon).map_err(|e| io_error(e, path))?;
-        if !meta.is_dir() {
-            return Err(ApiError::bad_request(format!("{} is not a directory", path.display())));
+        // `components` drops `.`, repeated and trailing slashes.
+        let wanted: PathBuf = path.components().collect();
+        let Some(root) = self.roots.iter().find(|r| wanted.starts_with(r)) else {
+            return Err(ApiError::forbidden(OUTSIDE_ROOTS));
+        };
+        // The root itself must still be the directory configured at startup,
+        // not something swapped in since.
+        match std::fs::symlink_metadata(root) {
+            Ok(m) if m.is_dir() => {}
+            _ => return Err(ApiError::forbidden(OUTSIDE_ROOTS)),
         }
-        Ok(canon)
-    }
-
-    fn inside(&self, canon: &Path) -> bool {
-        self.roots.iter().any(|r| canon.starts_with(r))
-    }
-
-    /// Whether the longest prefix of `path` that still resolves lies inside a
-    /// root. Resolution fails at the first component after that prefix, so
-    /// this says where the failure happened.
-    fn nearest_existing_inside(&self, path: &Path) -> bool {
-        path.ancestors().skip(1).find_map(|a| std::fs::canonicalize(a).ok()).is_some_and(|c| self.inside(&c))
+        let rest = wanted.strip_prefix(root).expect("starts_with was checked");
+        let mut dir = root.clone();
+        for part in rest.components() {
+            dir.push(part);
+            let meta = std::fs::symlink_metadata(&dir).map_err(|e| io_error(e, path))?;
+            if meta.file_type().is_symlink() {
+                return Err(ApiError::forbidden(SYMLINK));
+            }
+            if !meta.is_dir() {
+                return Err(ApiError::bad_request(format!("{} is not a directory", path.display())));
+            }
+        }
+        // Belt and braces against a root's parent being swapped for a
+        // symlink: the walked path must still be its own canonical form.
+        match std::fs::canonicalize(&dir) {
+            Ok(canon) if canon == dir => Ok(dir),
+            _ => Err(ApiError::forbidden(OUTSIDE_ROOTS)),
+        }
     }
 }
 
@@ -281,8 +327,44 @@ mod tests {
         assert_eq!(names(&l), ["link"]);
         assert!(l.entries[0].symlink);
         assert_eq!(l.entries[0].path, s(&f.root.join("link")));
-        outside(f.dirs.list(&f.root.join("link")));
-        outside(f.dirs.check(&f.root.join("link")));
+        assert!(!l.entries[0].readable);
+        symlinked(f.dirs.list(&f.root.join("link")));
+        symlinked(f.dirs.check(&f.root.join("link")));
+    }
+
+    fn symlinked(r: Result<impl Sized, ApiError>) {
+        match r {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => {
+                assert_eq!(e.status, StatusCode::FORBIDDEN);
+                assert_eq!(e.message, SYMLINK);
+            }
+        }
+    }
+
+    /// Links to an existing outside folder, a missing outside path, an outside
+    /// file and a folder inside the root: none is followed, so all four look
+    /// the same in a listing and get the same answer when opened.
+    #[test]
+    fn symlinks_reveal_nothing_about_their_destination() {
+        let f = fixture();
+        fs::create_dir(f.root.join("a")).unwrap();
+        fs::write(f.outside.join("file.txt"), "x").unwrap();
+        symlink(&f.outside, f.root.join("l1")).unwrap();
+        symlink(f.outside.join("missing"), f.root.join("l2")).unwrap();
+        symlink(f.outside.join("file.txt"), f.root.join("l3")).unwrap();
+        symlink(f.root.join("a"), f.root.join("l4")).unwrap();
+        let l = f.dirs.list(&f.root).unwrap();
+        assert_eq!(names(&l), ["a", "l1", "l2", "l3", "l4"]);
+        for e in &l.entries[1..] {
+            assert!(e.symlink && !e.readable, "{}", e.name);
+        }
+        for link in ["l1", "l2", "l3", "l4"] {
+            for p in [f.root.join(link), f.root.join(link).join("missing"), f.root.join(link).join("sub")] {
+                symlinked(f.dirs.list(&p));
+                symlinked(f.dirs.check(&p));
+            }
+        }
     }
 
     #[test]
@@ -355,7 +437,7 @@ mod tests {
             f.outside.join("locked/inner"),
             f.base.join("file.txt"),
             f.root.join("../outside/missing"),
-            f.root.join("link/missing"),
+            f.root.join("../outside"),
         ];
         fs::write(f.base.join("file.txt"), "x").unwrap();
         for p in &probes {
@@ -412,6 +494,35 @@ mod tests {
         assert_eq!(l.entries.len(), 2000);
         assert!(l.truncated);
         assert!(l.entries.windows(2).all(|w| w[0].name < w[1].name));
+    }
+
+    #[test]
+    fn scanning_stops_in_file_heavy_folders() {
+        let f = fixture();
+        for i in 0..50 {
+            fs::write(f.root.join(format!("f{i:02}")), "x").unwrap();
+        }
+        fs::create_dir(f.root.join("dir")).unwrap();
+        let l = f.dirs.list_capped(&f.root, MAX_ENTRIES, 10).unwrap();
+        assert!(l.truncated);
+        assert!(l.entries.len() <= 1);
+        let l = f.dirs.list_capped(&f.root, MAX_ENTRIES, 1000).unwrap();
+        assert!(!l.truncated);
+        assert_eq!(names(&l), ["dir"]);
+    }
+
+    #[tokio::test]
+    async fn listings_are_limited_in_number() {
+        let f = fixture();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_LISTINGS {
+            held.push(f.dirs.listing_permit().await);
+        }
+        let more = f.dirs.listing_permit();
+        tokio::pin!(more);
+        assert!(futures::poll!(more.as_mut()).is_pending());
+        held.pop();
+        let _permit = more.await;
     }
 
     #[test]

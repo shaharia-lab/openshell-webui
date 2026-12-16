@@ -48,10 +48,14 @@ The CSRF token is 32 random bytes made at startup (`state::random_token`). The b
 machine that runs the WebUI, so it can offer them as sandbox bind mounts. The feature is off unless
 the operator passes `--mount-root`.
 
-- Read-only: only subdirectory names are returned, never file names or contents.
-- Contained: `HostDirs` canonicalizes the roots at startup and a requested path must lie inside one.
-  `..` and symlinks that leave a root are refused, and an outside path gets the same 403 whether or
-  not it exists, so the listing does not reveal what exists elsewhere.
+- Read-only: only subdirectory and symlink names are returned, never file names or contents.
+- Contained: `HostDirs` canonicalizes the roots at startup. A requested path must be spelled as a
+  root followed by plain components (no `..`); it is then walked from the root with
+  `symlink_metadata`, one component at a time. Nothing outside the roots is looked up: symlinks are
+  listed without being followed, a path through any symlink gets one fixed 403, and an outside path
+  another, whether or not their destinations exist, so the picker reveals nothing elsewhere.
+- Bounded: one listing reads at most 20,000 entries and returns at most 2000 subfolders, and at most
+  four listings run at once; others wait.
 - Fail closed: a missing or non-directory root stops startup.
 - Both routes pass the Host and cross-site guard like every other `/api/*` GET.
 
