@@ -177,6 +177,28 @@ describe('SecretsPage', () => {
     expect(screen.queryByRole('button', { name: /Retry/ })).toBeNull()
   })
 
+  for (const [code, status, text] of [
+    ['PermissionDenied', 403, "You don't have access to workspace secrets in this workspace."],
+    ['Unimplemented', 501, 'Workspace secrets are not supported by this gateway.'],
+  ] as const) {
+    it(`hides cached secrets and closes dialogs after ${code} on refetch`, async () => {
+      listSecrets([refreshSecret])
+      getSecret('3')
+      const { client } = renderApp(<SecretsPage />, { route: '/secrets' })
+      const user = userEvent.setup()
+      await user.click(await rowButton('Replace value of db'))
+      await screen.findByRole('dialog')
+      server.use(
+        http.get('/api/gw/:gw/secrets', () => HttpResponse.json({ error: 'x', code }, { status })),
+      )
+      await act(() => client.refetchQueries({ queryKey: ['gw'] }))
+      expect(await screen.findByText(text)).toBeInTheDocument()
+      expect(screen.queryByText('db')).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Delete secret db' })).toBeNull()
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    })
+  }
+
   it('disables writes in read-only mode', async () => {
     setSession({ read_only: true })
     listSecrets()

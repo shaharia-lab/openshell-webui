@@ -242,8 +242,13 @@ function SecretsBody({
     [confirm, deleteSecret, gw, ws, refetchList],
   )
 
+  // Permanent errors come before cached data: after a refetch fails with one,
+  // TanStack keeps the old list, which must not stay visible or writable.
+  const unsupported = isUnimplemented(secrets.error)
+  const denied = isPermissionDenied(secrets.error)
+  const lost = unsupported || denied
   let body: React.ReactNode
-  if (secrets.data === undefined && isUnimplemented(secrets.error)) {
+  if (unsupported) {
     body = (
       <Card>
         <EmptyState
@@ -253,7 +258,7 @@ function SecretsBody({
         />
       </Card>
     )
-  } else if (secrets.data === undefined && isPermissionDenied(secrets.error)) {
+  } else if (denied) {
     body = (
       <Card>
         <EmptyState
@@ -310,12 +315,19 @@ function SecretsBody({
   return (
     <>
       {body}
-      <CreateSecretDialog gw={gw} ws={ws} open={creating} onOpenChange={setCreating} />
-      <EditSecretDialog gw={gw} ws={ws} name={editing} onOpenChange={() => setEditing(null)} />
+      {/* Access lost (or support gone): every dialog closes. A permanent error
+          is only left by a scope change, which remounts this body. */}
+      <CreateSecretDialog gw={gw} ws={ws} open={creating && !lost} onOpenChange={setCreating} />
+      <EditSecretDialog
+        gw={gw}
+        ws={ws}
+        name={lost ? null : editing}
+        onOpenChange={() => setEditing(null)}
+      />
       <ReplaceValueDialog
         gw={gw}
         ws={ws}
-        name={replacing}
+        name={lost ? null : replacing}
         onOpenChange={() => setReplacing(null)}
       />
     </>
