@@ -235,12 +235,22 @@ export function useProviderProfileFor(gw: string, provider: Provider) {
   const profileWs = provider.profile_workspace ?? ''
   const valid = profileWs === '' || profileWs === (provider.metadata?.workspace || 'default')
   const id = provider.type ?? ''
+  // An explicit scope in the key: a workspace named "platform" is not platform scope.
+  const scope = profileWs
+    ? ({ kind: 'workspace', workspace: profileWs } as const)
+    : ({ kind: 'platform' } as const)
   return useQuery({
-    queryKey: ['gw', gw, 'call', 'GetProviderProfile', profileWs || 'platform', { id }],
-    queryFn: () =>
-      profileWs
-        ? api.call(gw, 'GetProviderProfile', { id }, profileWs)
-        : api.call(gw, 'GetProviderProfile', { id }, '', true),
+    queryKey: ['gw', gw, 'call', 'GetProviderProfile', scope, { id }],
+    queryFn: async () => {
+      const res = profileWs
+        ? await api.call(gw, 'GetProviderProfile', { id }, profileWs)
+        : await api.call(gw, 'GetProviderProfile', { id }, '', true)
+      // The gateway names the scope it answered from (empty on older gateways):
+      // a different one is unresolvable, never used for compatibility.
+      const got = res.profile?.scope
+      if (got && got !== scope.kind) throw new Error('The profile came from another scope.')
+      return res
+    },
     enabled: !!gw && !!id && valid,
     placeholderData: undefined,
     retry: false,

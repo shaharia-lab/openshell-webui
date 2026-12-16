@@ -4,7 +4,7 @@ import { http, HttpResponse, delay } from 'msw'
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { qk, useSecret, useSecrets } from '../queries'
+import { qk, useProviderProfileFor, useSecret, useSecrets } from '../queries'
 import { ALL_WORKSPACES } from '../types'
 import { createQueryClient } from '@/app/query-client'
 import { usePreferences } from '@/lib/preferences'
@@ -123,5 +123,91 @@ describe('useSecret', () => {
     const { result } = renderHook(() => useSecret('gw', 'team', 'db'), { wrapper: wrap(client) })
     await waitFor(() => expect(result.current.isFetchedAfterMount).toBe(true))
     expect(result.current.data?.secret?.metadata?.resource_version).toBe('4')
+  })
+})
+
+describe('useProviderProfileFor', () => {
+  /** GetProviderProfile answers per scope: platform (`?scope=platform`) or the named workspace. */
+  function profiles(scopeOf: (kind: 'platform' | 'workspace') => string | undefined = (k) => k) {
+    const seen: URL[] = []
+    server.use(
+      http.post('/api/gw/:gw/call/GetProviderProfile', ({ request }) => {
+        const url = new URL(request.url)
+        seen.push(url)
+        const kind = url.searchParams.get('scope') === 'platform' ? 'platform' : 'workspace'
+        const ws = url.searchParams.get('workspace')
+        return HttpResponse.json({
+          profile: {
+            id: 'github',
+            scope: scopeOf(kind),
+            credentials: [
+              { name: 'TOKEN', refresh: { token_url: `https://${ws ?? 'platform-scope'}.test/t` } },
+            ],
+          },
+        })
+      }),
+    )
+    return seen
+  }
+  const tokenUrl = (d: unknown) =>
+    (d as { profile?: { credentials?: { refresh?: { token_url?: string } }[] } } | undefined)
+      ?.profile?.credentials?.[0]?.refresh?.token_url
+
+  it('platform_workspace_does_not_share_platform_profile_cache', async () => {
+    const seen = profiles()
+    const client = createQueryClient()
+    const platform = renderHook(
+      () => useProviderProfileFor('gw', { type: 'github', metadata: { workspace: 'team' } }),
+      { wrapper: wrap(client) },
+    )
+    await waitFor(() => expect(tokenUrl(platform.result.current.data)).toBeDefined())
+    expect(tokenUrl(platform.result.current.data)).toBe('https://platform-scope.test/t')
+    // A workspace literally named "platform" is a different scope.
+    const named = renderHook(
+      () =>
+        useProviderProfileFor('gw', {
+          type: 'github',
+          profile_workspace: 'platform',
+          metadata: { workspace: 'platform' },
+        }),
+      { wrapper: wrap(client) },
+    )
+    await waitFor(() => expect(seen).toHaveLength(2))
+    expect(seen[1].searchParams.get('workspace')).toBe('platform')
+    expect(seen[1].searchParams.has('scope')).toBe(false)
+    await waitFor(() => expect(tokenUrl(named.result.current.data)).toBe('https://platform.test/t'))
+    expect(tokenUrl(platform.result.current.data)).toBe('https://platform-scope.test/t')
+  })
+
+  it('does not use a profile whose scope does not match the request', async () => {
+    // The gateway names the scope it answered from; a mismatch is unresolvable.
+    profiles((k) => (k === 'platform' ? 'workspace' : 'platform'))
+    const client = createQueryClient()
+    const platform = renderHook(
+      () => useProviderProfileFor('gw', { type: 'github', metadata: { workspace: 'team' } }),
+      { wrapper: wrap(client) },
+    )
+    const named = renderHook(
+      () =>
+        useProviderProfileFor('gw', {
+          type: 'github',
+          profile_workspace: 'team',
+          metadata: { workspace: 'team' },
+        }),
+      { wrapper: wrap(client) },
+    )
+    await waitFor(() => expect(platform.result.current.isError).toBe(true))
+    await waitFor(() => expect(named.result.current.isError).toBe(true))
+    expect(platform.result.current.data).toBeUndefined()
+    expect(named.result.current.data).toBeUndefined()
+  })
+
+  it('accepts a profile without a scope (older gateways)', async () => {
+    profiles(() => undefined)
+    const { result } = renderHook(
+      () => useProviderProfileFor('gw', { type: 'github', metadata: { workspace: 'team' } }),
+      { wrapper: wrap(createQueryClient()) },
+    )
+    await waitFor(() => expect(tokenUrl(result.current.data)).toBe('https://platform-scope.test/t'))
   })
 })
