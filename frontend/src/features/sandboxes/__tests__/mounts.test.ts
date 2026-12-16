@@ -5,6 +5,7 @@ import {
   mountLimit,
   mountRowsSchema,
   mountsAllowed,
+  mountErrorHint,
   mountsDriverConfig,
   type MountRow,
 } from '../create/mounts'
@@ -28,6 +29,12 @@ describe('mounts model', () => {
       docker: {
         mounts: [{ type: 'bind', source: '/h/WS/a', target: '/sandbox/a', read_only: false }],
       },
+    })
+  })
+
+  it('strips a trailing slash from targets', () => {
+    expect(mountsDriverConfig('vm', [row({ target: '/sandbox/a/' })])).toEqual({
+      vm: { mounts: [{ type: 'bind', source: '/h/WS/a', target: '/sandbox/a', read_only: true }] },
     })
   })
 
@@ -81,5 +88,28 @@ describe('mountsAllowed', () => {
   })
   it('docker_mounts_remain_available_with_gpu', () => {
     expect(mountsAllowed({ ...base, driver: 'docker', gpu: true })).toBe(true)
+  })
+})
+
+describe('mountErrorHint', () => {
+  it('names allow_driver_config', () => {
+    const h = mountErrorHint('caller driver config is disabled; set allow_driver_config', 'vm')
+    expect(h).toContain('allow_driver_config = true')
+    expect(h).toContain('[openshell.drivers.vm]')
+  })
+  it('names enable_bind_mounts', () => {
+    expect(mountErrorHint('Bind mounts are disabled', 'docker')).toContain(
+      'enable_bind_mounts = true',
+    )
+    expect(mountErrorHint('set enable_bind_mounts', 'vm')).toContain('[openshell.drivers.vm]')
+  })
+  it('names resource admission and its trade-off', () => {
+    const h = mountErrorHint('rejected by resource admission', 'vm')
+    expect(h).toContain('[openshell.drivers.vm.resource_admission]')
+    expect(h).toContain('enabled = false')
+    expect(h).toContain('for all clients')
+  })
+  it('is null for other errors', () => {
+    expect(mountErrorHint('sandbox agent-1 already exists', 'vm')).toBeNull()
   })
 })

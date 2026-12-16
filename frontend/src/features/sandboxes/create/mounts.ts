@@ -96,9 +96,29 @@ export function mountsDriverConfig(
       mounts: rows.map((r) => ({
         type: 'bind',
         source: r.source,
-        target: r.target,
+        // The gateway rejects empty path segments, so /sandbox/a/ goes as /sandbox/a.
+        target: stripSlash(r.target),
         read_only: r.readOnly,
       })),
     },
   }
+}
+
+const restart = 'in `gateway.toml`, then restart the gateway.'
+
+/**
+ * A hint naming the gateway setting behind a CreateSandbox error about mounts,
+ * or null. No upstream error strings are pinned here, so it matches loosely on
+ * the setting names.
+ */
+export function mountErrorHint(message: string, driver: string): string | null {
+  const m = message.toLowerCase()
+  const section = `[openshell.drivers.${driver || '<driver>'}]`
+  if (m.includes('allow_driver_config'))
+    return `This gateway doesn't accept driver config, which mounts need. Set \`allow_driver_config = true\` under \`${section}\` ${restart}`
+  if (m.includes('enable_bind_mounts') || m.includes('bind mount'))
+    return `This gateway doesn't allow bind mounts. Set \`enable_bind_mounts = true\` under \`${section}\` ${restart}`
+  if (m.includes('admission'))
+    return `The gateway's resource admission rejected the mounts. Set \`enabled = false\` under \`${section.slice(0, -1)}.resource_admission]\` ${restart} This turns off the gateway's resource admission checks for all clients, not only this WebUI.`
+  return null
 }

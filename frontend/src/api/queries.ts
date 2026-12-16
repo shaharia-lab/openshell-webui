@@ -180,6 +180,8 @@ export const useDirs = (path: string | null) =>
     queryKey: qk.local('dirs', { path }),
     queryFn: () => api.dirs(path!),
     placeholderData: undefined,
+    // Re-list a folder each time it is opened, so a removed folder can't be picked from cache.
+    staleTime: 0,
     refetchInterval: false,
     refetchOnWindowFocus: false,
     retry: false,
