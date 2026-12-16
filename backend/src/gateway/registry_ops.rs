@@ -5,6 +5,7 @@
 
 use std::{path::PathBuf, time::Duration};
 
+use axum::http::StatusCode;
 use prost_reflect::DynamicMessage;
 use serde::{Deserialize, Serialize};
 use tonic::Code;
@@ -26,6 +27,7 @@ pub const SCHEME_MISMATCH_HTTP: &str = "plaintext gateways need an http:// endpo
 pub const SCHEME_MISMATCH_HTTPS: &str = "mTLS and OIDC gateways need an https:// endpoint";
 pub const NO_TLS: &str = "mTLS certificates were not found. Start the gateway package so it provisions client TLS \
                           material, then try again";
+pub const ROLLBACK_INCOMPLETE: &str = "the gateway was not added, and undoing the failed add did not fully succeed: files may have been left behind in the gateway's directory in the OpenShell CLI configuration";
 pub const UNREACHABLE: &str = "the gateway did not answer a health check; it was added anyway. Check that it is running and the endpoint is correct";
 
 /// How the gateway authenticates clients. Any other `mode` is refused.
@@ -178,7 +180,8 @@ const MTLS_FILES: [GatewayFile; 3] = [GatewayFile::MtlsCa, GatewayFile::MtlsCert
 /// after the gateway directory exists, rolls back: a fresh entry (its
 /// directory did not exist before) is removed entirely, which also clears a stale
 /// `active_gateway` naming it; otherwise the written files are restored or
-/// removed and `metadata.json` is removed.
+/// removed and `metadata.json` is removed. A rollback that fails partly is
+/// reported as [`ROLLBACK_INCOMPLETE`]; the cause is then only logged.
 fn register(
     w: &RegistryWriter,
     txn: &RegistryTxn,
@@ -196,20 +199,33 @@ fn register(
     txn.create_gateway()?;
     let mut written = Vec::new();
     let result = write_files(txn, &gw_dir, tls_dirs, v, set_default, &mut written);
-    if result.is_err() {
-        if fresh {
-            let _ = txn.remove_gateway();
-        } else {
-            for (file, previous) in written.iter().rev() {
-                let _ = match previous {
-                    Some(bytes) => txn.write(*file, bytes),
-                    None => txn.remove(*file),
-                };
-            }
-            let _ = txn.remove(GatewayFile::Metadata);
+    let Err(cause) = result else { return Ok(()) };
+    let failed = roll_back(txn, fresh, &written);
+    if failed.is_empty() {
+        return Err(cause);
+    }
+    tracing::warn!(gateway = %v.name, cause = %cause.message, ?failed, "could not fully undo a failed gateway add");
+    Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, ROLLBACK_INCOMPLETE))
+}
+
+/// Undoes a failed add, going on past a failed step. Returns the fixed error
+/// text of each step that failed. When a fresh directory cannot be removed
+/// whole, its files are removed one by one.
+fn roll_back(txn: &RegistryTxn, fresh: bool, written: &Written) -> Vec<String> {
+    let mut failed = Vec::new();
+    if fresh {
+        match txn.remove_gateway() {
+            Ok(()) => return failed,
+            Err(e) => failed.push(e.message),
         }
     }
-    result
+    let restores = written.iter().rev().map(|(file, previous)| match previous {
+        Some(bytes) => txn.write(*file, bytes),
+        None => txn.remove(*file),
+    });
+    let steps = restores.chain(std::iter::once_with(|| txn.remove(GatewayFile::Metadata)));
+    failed.extend(steps.filter_map(|r| r.err()).map(|e| e.message));
+    failed
 }
 
 /// Each written mTLS file with its previous bytes (`None`: it did not exist).
@@ -336,7 +352,6 @@ fn probe_target(gw: &Gateway) -> Gateway {
 mod tests {
     use std::fs;
 
-    use axum::http::StatusCode;
     use serde_json::json;
 
     use super::*;
@@ -526,6 +541,52 @@ mod tests {
         assert_eq!(e.message, NO_TLS);
         assert_eq!(fs::read_to_string(r.gw("openshell").join("edge_token")).unwrap(), "fake-edge-token");
         assert!(!r.gw("openshell").join("metadata.json").exists());
+    }
+
+    #[tokio::test]
+    async fn rollback_continues_past_a_failed_restore() {
+        let r = reg();
+        existing_mtls(&r, "openshell");
+        fs::write(r.gw("openshell").join("metadata.json"), "{}").unwrap();
+        let written: Written = MTLS_FILES
+            .into_iter()
+            .zip(["ca.crt", "tls.crt", "tls.key"].map(|f| format!("fake-existing-{f}").into()))
+            .map(|(f, b)| (f, Some(b)))
+            .collect();
+        let txn = r.w.transaction_exclusive("openshell").await;
+        for f in MTLS_FILES {
+            txn.write(f, b"fake-imported").unwrap();
+        }
+        // The middle step fails: a file cannot be renamed over a directory.
+        let cert = r.gw("openshell").join("mtls/tls.crt");
+        fs::remove_file(&cert).unwrap();
+        fs::create_dir(&cert).unwrap();
+        assert_eq!(roll_back(&txn, false, &written), [RegistryWriteError::Io.text()]);
+        for f in ["ca.crt", "tls.key"] {
+            let text = fs::read_to_string(r.gw("openshell").join("mtls").join(f)).unwrap();
+            assert_eq!(text, format!("fake-existing-{f}"));
+        }
+        assert!(!r.gw("openshell").join("metadata.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incomplete_rollback_is_reported() {
+        let r = reg();
+        let local = r.tmp.path().join("local-tls");
+        local_bundle(&local, Some(b"fake-local-key"));
+        // The link refuses both the write of `active_gateway` and the removal
+        // of the new directory.
+        fs::write(r.tmp.path().join("target"), "other").unwrap();
+        std::os::unix::fs::symlink("target", r.tmp.path().join("active_gateway")).unwrap();
+        let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
+        let e = add(&r.gws, &r.w, &[local], v, true).await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, ROLLBACK_INCOMPLETE));
+        assert!(r.gws.registry().list().unwrap().is_empty(), "the rest of the rollback still ran");
+        for f in MTLS_FILES {
+            assert!(!r.gw("openshell").join(f.relative_path()).exists(), "{f:?}");
+        }
+        assert_eq!(fs::read_to_string(r.tmp.path().join("target")).unwrap(), "other");
     }
 
     #[tokio::test]

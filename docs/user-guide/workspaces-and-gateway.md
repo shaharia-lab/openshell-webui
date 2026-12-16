@@ -116,6 +116,10 @@ After the add, the WebUI asks the gateway for its health once (5 seconds). If it
 answer, the gateway is still added, with the warning **the gateway did not answer a health
 check; it was added anyway**. A name that already exists is refused: remove it first.
 
+A failed add is undone. If undoing it fails too, the WebUI reports **the gateway was not added,
+and undoing the failed add did not fully succeed**: check `~/.config/openshell/gateways/<name>/`
+for files left behind. The WebUI's log names the cause.
+
 Not supported here: `ssh://` remote gateways and Cloudflare edge gateways. Register them with
 `openshell gateway add` in a terminal. They need an SSH session or a browser flow that only the
 CLI runs.
