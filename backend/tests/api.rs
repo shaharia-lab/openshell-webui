@@ -1262,3 +1262,134 @@ async fn stream_openings_are_limited_per_forward() {
     assert!(reads_eof(&mut two, Duration::from_secs(1)).await);
     eventually(|| fw.live_tasks() == 0).await;
 }
+
+fn delete(path: &str) -> Request<Body> {
+    Request::delete(path)
+        .header("host", HOST)
+        .header("origin", format!("http://{HOST}"))
+        .header("x-csrf-token", CSRF)
+        .body(Body::empty())
+        .unwrap()
+}
+
+const FORWARDS_SB: &str = "/api/gw/fake/sandboxes/sb/forwards";
+
+#[tokio::test]
+async fn forward_routes_start_list_and_stop() {
+    let h = harness(false).await;
+    let (status, body) =
+        send(&h.app, post(&format!("{FORWARDS_SB}?workspace=team"), json!({"kind":"tcp","target_port":8080}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspace"], "team");
+    assert_eq!(body["target"], json!({"kind":"tcp","target_host":"127.0.0.1","target_port":8080}));
+    let addr = body["local_addr"].as_str().unwrap().to_owned();
+    assert_eq!(round_trip(&addr, b"hi".to_vec()).await, b"hi");
+    let id = body["id"].as_str().unwrap().to_owned();
+    let (status, list) = send(&h.app, get("/api/forwards")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().iter().map(|f| f["id"].clone()).collect::<Vec<_>>(), vec![json!(id)]);
+    assert_eq!(send(&h.app, delete(&format!("/api/forwards/{id}"))).await, (StatusCode::OK, json!({})));
+    assert_eq!(send(&h.app, get("/api/forwards")).await, (StatusCode::OK, json!([])));
+    assert_eq!(
+        send(&h.app, delete(&format!("/api/forwards/{id}"))).await,
+        (StatusCode::NOT_FOUND, json!({"error": "no such port forward"}))
+    );
+}
+
+#[tokio::test]
+async fn a_non_loopback_target_is_refused_before_any_rpc() {
+    let h = harness(false).await;
+    let cases = [
+        (FORWARDS_SB.to_owned(), json!({"kind":"tcp","target_host":"10.0.0.5","target_port":80}), texts::TARGET_HOST),
+        (FORWARDS_SB.to_owned(), json!({"kind":"tcp","target_port":0}), texts::TARGET_PORT),
+        (FORWARDS_SB.to_owned(), json!({"kind":"tcp","target_port":70000}), "invalid request body"),
+        (FORWARDS_SB.to_owned(), json!({"target_port":80}), "invalid request body"),
+        (format!("{FORWARDS_SB}?workspace=*"), json!({"kind":"tcp","target_port":80}), texts::ONE_WORKSPACE),
+        (
+            "/api/gw/fake/sandboxes/..%2Fx/forwards".to_owned(),
+            json!({"kind":"tcp","target_port":80}),
+            "invalid sandbox name",
+        ),
+    ];
+    for (path, body, text) in cases {
+        let (status, got) = send(&h.app, post(&path, body.clone())).await;
+        assert_eq!((status, got), (StatusCode::BAD_REQUEST, json!({ "error": text })), "{path} {body}");
+    }
+    assert_eq!(h.fake.get_sandbox_calls.load(Ordering::SeqCst), 0);
+    assert!(h.fake.forward_inits.lock().unwrap().is_empty());
+    assert!(h.audit.tail(1).is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_local_port_is_409_over_http() {
+    let h = harness(false).await;
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let (status, body) =
+        send(&h.app, post(FORWARDS_SB, json!({"kind":"tcp","target_port":8080,"local_port":port}))).await;
+    assert_eq!((status, body), (StatusCode::CONFLICT, json!({"error": "the local port is already in use"})));
+    let entry = &h.audit.tail(1)[0];
+    assert_eq!(entry["method"], "ForwardStart");
+    assert_eq!(entry["result"], "Error");
+    assert_eq!(entry["error"], texts::LOCAL_PORT_IN_USE);
+    assert_eq!(entry["target"]["local_port"], port.to_string());
+}
+
+#[tokio::test]
+async fn read_only_refuses_start_and_stop() {
+    let h = harness(true).await;
+    let ro = json!({"error": "the WebUI runs in read-only mode"});
+    assert_eq!(
+        send(&h.app, post(FORWARDS_SB, json!({"kind":"tcp","target_port":8080}))).await,
+        (StatusCode::FORBIDDEN, ro.clone())
+    );
+    assert_eq!(send(&h.app, delete("/api/forwards/x")).await, (StatusCode::FORBIDDEN, ro));
+    assert_eq!(send(&h.app, get("/api/forwards")).await, (StatusCode::OK, json!([])));
+    assert!(h.state.forwards.list().is_empty());
+    assert!(h.audit.tail(1).is_empty());
+}
+
+#[tokio::test]
+async fn forward_writes_need_origin_and_csrf() {
+    let h = harness(false).await;
+    let mut no_token = post(FORWARDS_SB, json!({"kind":"tcp","target_port":8080}));
+    no_token.headers_mut().remove("x-csrf-token");
+    assert_eq!(send(&h.app, no_token).await.0, StatusCode::FORBIDDEN);
+    let mut no_origin = delete("/api/forwards/x");
+    no_origin.headers_mut().remove("origin");
+    assert_eq!(send(&h.app, no_origin).await.0, StatusCode::FORBIDDEN);
+    assert!(h.state.forwards.list().is_empty());
+}
+
+#[tokio::test]
+async fn forward_audit_records_target_only() {
+    let h = harness(false).await;
+    let body = json!({"kind":"tcp","target_port":8080,"note":SENTINEL,"authorization_token":SENTINEL});
+    let (status, f) = send(&h.app, post(FORWARDS_SB, body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = f["id"].as_str().unwrap();
+    assert_eq!(send(&h.app, delete(&format!("/api/forwards/{id}"))).await.0, StatusCode::OK);
+    assert!(!std::fs::read_to_string(h.audit.path()).unwrap().contains(SENTINEL));
+    let entries = h.audit.tail(2);
+    let methods: Vec<&str> = entries.iter().map(|e| e["method"].as_str().unwrap()).collect();
+    assert_eq!(methods, ["ForwardStart", "ForwardStop"]);
+    let allowed: HashSet<&str> = ["time", "gateway", "workspace", "method", "target", "result"].into();
+    let port = f["local_addr"].as_str().unwrap().rsplit(':').next().unwrap().to_owned();
+    for e in &entries {
+        assert!(e.as_object().unwrap().keys().all(|k| allowed.contains(k.as_str())), "{e}");
+        let keys: HashSet<&str> = e["target"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["sandbox", "target", "local_port"].into());
+        assert_eq!(e["target"]["target"], "tcp:127.0.0.1:8080");
+        assert_eq!(e["target"]["sandbox"], "sb");
+        assert_eq!(e["target"]["local_port"], port);
+    }
+}
+
+#[tokio::test]
+async fn forward_tcp_is_refused_on_the_call_endpoint() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/ForwardTcp", json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body["error"].as_str().unwrap().contains("method not available in the WebUI"));
+    assert!(h.fake.forward_inits.lock().unwrap().is_empty());
+}
