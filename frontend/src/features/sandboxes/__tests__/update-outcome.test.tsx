@@ -243,6 +243,25 @@ describe('update outcome', () => {
     expect(calls).toHaveLength(2)
   })
 
+  it('start_new_edit_keeps_the_attempt_when_the_fresh_read_fails', async () => {
+    serve([sb()], [timeout, fail(400, 'FailedPrecondition', 'REQUEST_REPLAY_UNAVAILABLE')])
+    renderDialog()
+    const user = userEvent.setup()
+    await changeImage(user)
+    await user.click(await checkOutcome())
+    await screen.findByText(/can no longer confirm the result/)
+    server.use(
+      http.get('/api/gw/:gw/sandboxes/:name', () =>
+        HttpResponse.json({ error: 'unavailable', code: 'Unavailable' }, { status: 503 }),
+      ),
+    )
+    await user.click(screen.getByRole('button', { name: 'Start a new edit' }))
+    expect(await screen.findByText(/could not read the sandbox/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start a new edit' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull()
+    expect(getAttempt(KEY)).toBeDefined()
+  })
+
   it('a recreated sandbox stops reconciliation', async () => {
     serve([sb(), sb({ id: 'id-2', rv: '1' })], [timeout])
     renderButtons()

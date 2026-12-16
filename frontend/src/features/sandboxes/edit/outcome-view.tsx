@@ -72,6 +72,7 @@ export function OutcomeView({
       body = (
         <div className="space-y-3">
           <Message>{UNCONFIRMABLE_TEXT}</Message>
+          {state.errorText && <Message>{state.errorText}</Message>}
           {state.submitted && <Comparison submitted={state.submitted} current={state.current} />}
         </div>
       )

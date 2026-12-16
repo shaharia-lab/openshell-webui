@@ -47,6 +47,8 @@ export type OutcomeState =
       /** What was sent, when this dialog still knows it (the store keeps no body past replay). */
       submitted?: UpdateBody
       current?: EditBaseline
+      /** Fixed text when Start a new edit could not read the sandbox. */
+      errorText?: string
     }
   | { kind: 'replaced' }
 
@@ -56,6 +58,8 @@ interface OutcomeCallbacks {
   /** Start over from `fresh`: new baseline and form values. */
   onFresh: (fresh: EditBaseline) => void
 }
+
+const READ_FAILED = 'The WebUI could not read the sandbox. Try again.'
 
 const touchesWorkload = (b: UpdateBody) =>
   b.image !== undefined || b.command !== undefined || b.environment !== undefined
@@ -216,6 +220,12 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
     /** After the result became unconfirmable: drop the attempt and edit from a fresh read. */
     startNewEdit: async (): Promise<void> => {
       const fresh = await readFresh()
+      if (fresh === undefined) {
+        // Unreadable: keep the attempt and let the user try again.
+        seq.current++
+        setLocal((s) => (s.kind === 'unconfirmable' ? { ...s, errorText: READ_FAILED } : s))
+        return
+      }
       dropAttempt(key)
       if (fresh) cb.current.onFresh(fresh)
       seq.current++
