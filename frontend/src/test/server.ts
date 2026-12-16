@@ -24,7 +24,13 @@ export const yamlEffectivePolicy = (policy: object = {}) => ({
   policy_source: 'POLICY_SOURCE_SANDBOX',
 })
 
-let session: Session = { csrf_token: 'token-1', read_only: false }
+const defaultSession: Session = {
+  csrf_token: 'token-1',
+  read_only: false,
+  registry_writable: true,
+  oauth_redirect_uri: 'http://127.0.0.1:8787/callback',
+}
+let session: Session = { ...defaultSession }
 export const setSession = (s: Partial<Session>) => (session = { ...session, ...s })
 
 /** Handlers every page needs; tests add their own with server.use(). */
@@ -68,6 +74,6 @@ export const defaultHandlers = [
 export const server = setupServer(...defaultHandlers)
 
 export function resetServer() {
-  session = { csrf_token: 'token-1', read_only: false }
+  session = { ...defaultSession }
   server.resetHandlers()
 }

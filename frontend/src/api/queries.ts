@@ -3,7 +3,7 @@ import { keepPreviousData, useQuery, type UseQueryOptions } from '@tanstack/reac
 import { api } from './client'
 import { ApiError, isPermissionDenied, isUnimplemented } from './errors'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
-import { ALL_WORKSPACES } from './types'
+import { ALL_WORKSPACES, type Session, type SessionView } from './types'
 import { usePreferences } from '@/lib/preferences'
 import { isTransitional, sandboxPhase } from '@/lib/sandbox'
 import type { Provider } from '@/gen/datamodel'
@@ -47,8 +47,22 @@ function useLiveQuery<T>(key: readonly unknown[], fn: () => Promise<T>, opts: Qu
 
 // ---------- WebUI ----------
 
+/** Adds the camelCase fields; an older backend without them reads as off. */
+function toSessionView(s: Session): SessionView {
+  return {
+    ...s,
+    registryWritable: s.registry_writable === true,
+    oauthRedirectUri: s.oauth_redirect_uri ?? null,
+  }
+}
+
 export function useSession() {
-  return useQuery({ queryKey: qk.session, queryFn: api.session, staleTime: Infinity })
+  return useQuery({
+    queryKey: qk.session,
+    queryFn: api.session,
+    staleTime: Infinity,
+    select: toSessionView,
+  })
 }
 
 /** Versions and the update check; the backend caches the release lookup for hours. */

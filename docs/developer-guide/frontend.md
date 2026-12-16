@@ -99,6 +99,17 @@ Tables must not scroll sideways at common widths:
 - `useCanWrite()` gives the same flag for menus and other controls.
 - Confirm destructive actions with `useConfirm()` from `confirm-context.ts`. Set `destructive: true`, and `typeToConfirm: name` for deletes that cannot be undone. If `onConfirm` throws, the dialog stays open and shows the error.
 
+## Browser sign-in (OAuth)
+
+Features that sign the user in through the browser (provider refresh, gateway login) use `useOAuthFlow()` from `src/api/oauth.ts` and render its state with `OAuthFlowStatus` (`src/components/common/oauth-flow-status.tsx`).
+
+- Call `flow.start(() => startRequest())` from the click handler. It opens a blank tab synchronously (popup blockers allow only that), calls your start request, moves the tab to the returned `authorize_url` and polls `GET /api/oauth/flows/{id}` every second. If the browser blocked the tab, `fallbackUrl` is set and `OAuthFlowStatus` shows it as a link.
+- Status: `idle | starting | pending | completing | succeeded | failed | expired | cancelled`. React to `succeeded` in an effect (invalidate queries, close the dialog). `start` does nothing while a sign-in is in progress.
+- Deadlines: 130 s while `pending`, then `expired`; once the backend reports `completing`, polling continues until a terminal status, with a hard stop after 90 s (`failed`, "taking too long").
+- Generations: every `start`, `reset()` and unmount starts a new generation, and results from an older one are dropped, so a late start or poll never navigates the tab or changes state.
+- Closing the dialog (or `reset()`) does not cancel the backend flow: a sign-in the user finishes in the other tab still completes. The backend cancels a feature's older pending sign-in when a new one starts with the same key.
+- `useSession()` exposes `registryWritable` (the CLI configuration can be written) and `oauthRedirectUri` (null when the WebUI does not listen on `127.0.0.1`, so sign-in is unavailable).
+
 ## Theme and CSP constraints
 
 The backend sends `script-src 'self'` (`backend/src/http/mod.rs`). This means:
@@ -119,7 +130,7 @@ The backend sends `script-src 'self'` (`backend/src/http/mod.rs`). This means:
 
 - Pure logic: `*.test.ts` in a `__tests__` folder next to the code (`src/lib/__tests__/`, `src/features/*/__tests__/`).
 - Components and pages: render with `renderApp` from `src/test/render.tsx`, which mounts the app providers, a memory router and the test gateway `test-gw`.
-- HTTP: MSW intercepts `fetch`. `src/test/server.ts` has `defaultHandlers` for the session, gateways, about and empty lists; add per-test handlers with `server.use(...)`. `setSession({ read_only: true })` switches to read-only mode.
+- HTTP: MSW intercepts `fetch`. `src/test/server.ts` has `defaultHandlers` for the session, gateways, about and empty lists; add per-test handlers with `server.use(...)`. `setSession({ read_only: true })` switches to read-only mode; `setSession({ registry_writable: false, oauth_redirect_uri: null })` turns off registry writes and browser sign-in.
 - Unhandled requests fail the test (`onUnhandledFrame: 'error'` in `src/test/setup.ts`).
 
 See [Testing](testing.md#frontend-tests).
