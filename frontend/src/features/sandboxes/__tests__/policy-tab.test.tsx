@@ -7,7 +7,7 @@ import { PolicyTab } from '../detail/policy-tab'
 import { EditPolicyDialog } from '@/features/policy/edit-policy-dialog'
 import { CEDAR_POLICY_NOTICE } from '@/lib/policy'
 import { renderApp } from '@/test/render'
-import { GW, server, setSession } from '@/test/server'
+import { GW, server, setSession, yamlEffectivePolicy } from '@/test/server'
 
 // CodeMirror measures text ranges, which jsdom does not implement.
 Range.prototype.getClientRects ??= () =>
@@ -79,7 +79,7 @@ describe('PolicyTab', () => {
     const held = new Promise<void>((r) => (release = r))
     serve(yamlRevision, async () => {
       await held
-      return HttpResponse.json({ policy: yamlRevision.revision.policy })
+      return HttpResponse.json(yamlEffectivePolicy(yamlRevision.revision.policy))
     })
     renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
     expect(await screen.findByRole('button', { name: 'Edit YAML' })).toBeDisabled()
@@ -150,7 +150,7 @@ describe('PolicyTab', () => {
     serve(yamlRevision, () =>
       fail
         ? HttpResponse.json({ error: 'no', code: 'PermissionDenied' }, { status: 403 })
-        : HttpResponse.json({ policy: yamlRevision.revision.policy }),
+        : HttpResponse.json(yamlEffectivePolicy(yamlRevision.revision.policy)),
     )
     renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
     const retry = await screen.findByRole('button', { name: /Retry/ })
@@ -177,10 +177,7 @@ describe('PolicyTab', () => {
         if (state.effective === 'fail')
           return HttpResponse.json({ error: 'no', code: 'PermissionDenied' }, { status: 403 })
         if (state.effective === 'hang') return new Promise<Response>(() => {})
-        return HttpResponse.json({
-          policy: yamlRevision.revision.policy,
-          policy_source: 'POLICY_SOURCE_SANDBOX',
-        })
+        return HttpResponse.json(yamlEffectivePolicy(yamlRevision.revision.policy))
       })
       server.use(
         http.post('/api/gw/:gw/call/:method', ({ params }) => {

@@ -8,7 +8,7 @@ import { usePolicyKind } from '../detail/use-policy-kind'
 import { createQueryClient } from '@/app/query-client'
 import type { PolicyKind } from '@/lib/policy'
 import { usePreferences } from '@/lib/preferences'
-import { server } from '@/test/server'
+import { server, yamlEffectivePolicy } from '@/test/server'
 
 describe('usePolicyKind', () => {
   it('never reports the previous sandbox as yaml while the next one loads', async () => {
@@ -29,7 +29,7 @@ describe('usePolicyKind', () => {
           await held
           return HttpResponse.json({ policy: { cedar_policy: {} } })
         }
-        return HttpResponse.json({ policy: yamlPolicy })
+        return HttpResponse.json(yamlEffectivePolicy(yamlPolicy))
       }),
     )
     const client = createQueryClient()

@@ -38,10 +38,11 @@ CLI equivalent: `openshell policy get <sandbox> --full`.
 
 **Edit YAML** and **Add rules** are available once the WebUI has confirmed the sandbox has a
 YAML policy. While it checks, they are disabled with **Checking the sandbox policy…**; if the
-effective policy cannot be loaded, they stay disabled until a reload succeeds. An older gateway
-that does not serve the effective policy still allows edits. An open **Edit YAML** or **Add
-rules** dialog closes if the check starts again or fails. Before applying a dialog or removing a
-rule, the WebUI checks the policy once more and sends nothing unless it is still YAML.
+effective policy cannot be loaded, or the answer does not include the policy and where it comes
+from, they stay disabled until a reload succeeds. An older gateway that does not serve the
+effective policy still allows edits. An open **Edit YAML** or **Add rules** dialog closes if
+the check starts again or fails. Before applying a dialog or removing a rule, the WebUI checks
+the policy once more and sends nothing unless it is still YAML.
 
 ### Cedar policies
 
@@ -207,9 +208,9 @@ Filter with **Pending**, **Approved**, **Rejected** or **All**. Each card shows:
 > **Approve all** skips proposals with security notes. Review those one by one.
 
 **Approve**, **Approve all** and **Undo** are available only once the WebUI has confirmed the
-sandbox has a YAML policy. While it checks they are disabled; if the policy cannot be loaded, an
-alert offers **Retry**; for a Cedar sandbox they stay disabled. **Reject**, **Clear** and
-**Edit** always work.
+sandbox has a YAML policy. While it checks they are disabled; if the policy cannot be loaded or
+confirmed, an alert offers **Retry**; for a Cedar sandbox they stay disabled. **Reject**,
+**Clear** and **Edit** always work.
 
 When you **Edit** a proposal, keep exactly one rule under `network_policies`. Only its
 endpoints and binaries matter. Use it to remove binaries, methods or paths before approving.

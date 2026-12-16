@@ -240,7 +240,45 @@ describe('policyKind', () => {
     expect(policyKind(failed(500), q({ policy: { cedar_policy: {} } }))).toBe('cedar')
   })
   it('treats an older gateway (effective policy Unimplemented) as yaml', () => {
-    expect(policyKind(q(yaml), q({ policy: { network_policies: {} } }))).toBe('yaml')
     expect(policyKind(q(yaml), failed(501, 'Unimplemented'))).toBe('yaml')
+  })
+  // Shaped like the WebUI's /effective-policy answer for a YAML sandbox on a
+  // 0.1.12 gateway: GetSandboxConfig always sets policy_source (SANDBOX, or
+  // GLOBAL under a global policy) and the policy body; defaults are omitted.
+  const effective = {
+    policy: {
+      version: 1,
+      filesystem: { read_only: ['/usr'], read_write: ['/sandbox'] },
+      network_policies: { allow_a: { endpoints: [{ host: 'a.example.test', port: 443 }] } },
+    },
+    version: 3,
+    policy_hash: 'f'.repeat(64),
+    policy_source: 'POLICY_SOURCE_SANDBOX' as const,
+    settings: {},
+  }
+  it('reports yaml for a real-shaped YAML effective policy, sandbox or global source', () => {
+    expect(policyKind(q(yaml), q(effective))).toBe('yaml')
+    expect(
+      policyKind(q(yaml), q({ ...effective, policy_source: 'POLICY_SOURCE_GLOBAL' as const })),
+    ).toBe('yaml')
+    expect(policyKind(q(yaml), q({ ...effective, policy: {} }))).toBe('yaml')
+  })
+  it('does not report yaml for an incomplete effective policy', () => {
+    const { policy: _p, ...noPolicy } = effective
+    const { policy_source: _s, ...noSource } = effective
+    expect(policyKind(q(yaml), q({}))).toBe('error')
+    expect(policyKind(q(yaml), q(undefined))).toBe('error')
+    expect(policyKind(q(yaml), q(noPolicy))).toBe('error')
+    expect(policyKind(q(yaml), q(noSource))).toBe('error')
+    expect(
+      policyKind(q(yaml), q({ ...effective, policy_source: 'POLICY_SOURCE_UNSPECIFIED' as const })),
+    ).toBe('error')
+    expect(policyKind(q(yaml), q({ ...effective, policy: null as never }))).toBe('error')
+    expect(policyKind(q(yaml), q({ ...effective, policy: [] as never }))).toBe('error')
+  })
+  it('on an older gateway, needs the policy status to show a policy', () => {
+    expect(policyKind(q({}), failed(501, 'Unimplemented'))).toBe('error')
+    expect(policyKind(q({ revision: {} }), failed(501, 'Unimplemented'))).toBe('error')
+    expect(policyKind(q(undefined), failed(501, 'Unimplemented'))).toBe('error')
   })
 })

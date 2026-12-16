@@ -282,11 +282,21 @@ export interface QueryState<T> {
   error?: unknown
 }
 
+/** A policy body is present: a JSON object (an empty policy is `{}`). */
+const hasPolicyBody = (policy: unknown): boolean =>
+  typeof policy === 'object' && policy !== null && !Array.isArray(policy)
+
+/** The policy sources GetSandboxConfig sets for a policy it serves. */
+const KNOWN_POLICY_SOURCES: readonly string[] = ['POLICY_SOURCE_SANDBOX', 'POLICY_SOURCE_GLOBAL']
+
 /**
  * What kind of policy a sandbox has, from its policy status and its
  * effective policy. Fails closed: `yaml` (the only kind that allows rule
- * edits) only once both answers settled without Cedar, where an effective
- * policy that is `Unimplemented` (an older gateway) counts as settled.
+ * edits) only once both answers settled without Cedar and positively show a
+ * policy: the effective policy carries a policy body and a known
+ * `policy_source` (GetSandboxConfig always sets both), or, when the
+ * effective policy is `Unimplemented` (an older gateway), the policy status
+ * carries a policy body. A settled answer without them counts as `error`.
  */
 export function policyKind(
   status: QueryState<GetSandboxPolicyStatusResponse>,
@@ -297,8 +307,14 @@ export function policyKind(
   }
   if (status.isPending || effective.isPending) return 'loading'
   if (status.isError) return 'error'
-  if (effective.isError && !isUnimplemented(effective.error)) return 'error'
-  return 'yaml'
+  if (effective.isError) {
+    if (!isUnimplemented(effective.error)) return 'error'
+    return hasPolicyBody(status.data?.revision?.policy) ? 'yaml' : 'error'
+  }
+  const e = effective.data
+  const confirmed =
+    hasPolicyBody(e?.policy) && KNOWN_POLICY_SOURCES.includes(e?.policy_source ?? '')
+  return confirmed ? 'yaml' : 'error'
 }
 
 const cliEnum = (v: string | undefined, prefix: string) =>

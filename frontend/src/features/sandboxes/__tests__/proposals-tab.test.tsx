@@ -7,7 +7,7 @@ import { ProposalsTab } from '../detail/proposals-tab'
 import type { ApproveAllDraftChunksRequest, PolicyChunk } from '@/gen/openshell'
 import { CEDAR_POLICY_NOTICE } from '@/lib/policy'
 import { renderApp } from '@/test/render'
-import { GW, server } from '@/test/server'
+import { GW, server, yamlEffectivePolicy } from '@/test/server'
 
 const chunk = (id: string, extra: Partial<PolicyChunk> = {}): PolicyChunk => ({
   id,
@@ -71,7 +71,10 @@ describe('ProposalsTab approval and the sandbox policy', () => {
   const RETRY_TEXT = 'Could not load the sandbox policy. Retry to approve proposals.'
   type Responder = () => Response | Promise<Response>
 
-  function serve(policy: Responder, effective: Responder = () => HttpResponse.json({})) {
+  function serve(
+    policy: Responder,
+    effective: Responder = () => HttpResponse.json(yamlEffectivePolicy()),
+  ) {
     server.use(
       http.post('/api/gw/:gw/call/GetDraftPolicy', () =>
         HttpResponse.json({ chunks: [chunk('a'), chunk('b', { status: 'approved' })] }),
