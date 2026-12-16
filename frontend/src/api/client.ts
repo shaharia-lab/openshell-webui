@@ -98,10 +98,10 @@ const FLOW_STATUSES: readonly string[] = [
 /**
  * One poll of a browser sign-in. Uses fetch directly: a failed flow carries
  * an `error` field, which `request()` would throw on. An unknown (or
- * forgotten) flow is a 404 and reads as expired.
+ * forgotten) flow is a 404 and reads as expired. `signal` aborts the request.
  */
-async function oauthFlow(id: string): Promise<OAuthFlowState> {
-  const res = await fetch(`/api/oauth/flows/${encodeURIComponent(id)}`)
+async function oauthFlow(id: string, signal?: AbortSignal): Promise<OAuthFlowState> {
+  const res = await fetch(`/api/oauth/flows/${encodeURIComponent(id)}`, { signal })
   if (res.status === 404) return { status: 'expired' }
   let body: unknown
   try {

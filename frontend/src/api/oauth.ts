@@ -5,6 +5,8 @@ import { errorMessage } from './errors'
 
 /** How often a sign-in is polled. */
 export const POLL_MS = 1000
+/** How long one poll may take before it is aborted and tried again. */
+export const POLL_TIMEOUT_MS = 10_000
 /** How long a sign-in may wait for the user in the other tab (backend: 120 s). */
 export const PENDING_DEADLINE_MS = 130_000
 /** How long the WebUI waits once the backend is completing the sign-in. */
@@ -42,7 +44,9 @@ function isHttpUrl(raw: string): boolean {
  *
  * Every start, `reset()` and unmount begins a new generation; results of an
  * older one are ignored and never touch the tab, except that a late `run()`
- * result closes the blank tab it opened. Neither `reset()` nor unmount
+ * result closes the blank tab it opened. They also abort the poll in flight; a
+ * poll that hangs is aborted after POLL_TIMEOUT_MS and tried again, so the
+ * deadlines hold without an answer. Neither `reset()` nor unmount
  * cancels the backend flow: a sign-in finished in the other tab still completes.
  */
 export function useOAuthFlow(): {
@@ -55,7 +59,9 @@ export function useOAuthFlow(): {
   const [view, setViewState] = useState<FlowView>({ status: 'idle' })
   const statusRef = useRef<OAuthFlowUiStatus>('idle')
   const gen = useRef(0)
+  /** The wait for the next poll, or the time limit of the one in flight. */
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const request = useRef<AbortController | undefined>(undefined)
 
   const setView = useCallback((v: FlowView) => {
     statusRef.current = v.status
@@ -66,13 +72,18 @@ export function useOAuthFlow(): {
     if (timer.current !== undefined) clearTimeout(timer.current)
     timer.current = undefined
   }
+  const stopPolling = useCallback(() => {
+    stopTimer()
+    request.current?.abort()
+    request.current = undefined
+  }, [])
 
   useEffect(
     () => () => {
       gen.current += 1
-      stopTimer()
+      stopPolling()
     },
-    [],
+    [stopPolling],
   )
 
   const poll = useCallback(
@@ -95,11 +106,27 @@ export function useOAuthFlow(): {
         setView({ status: 'expired' })
         return true
       }
+      /** Time limit of one poll: up to the deadline, but a late poll still gets POLL_MS. */
+      const pollTimeout = (): number => {
+        const deadline =
+          completingSince !== undefined
+            ? completingSince + COMPLETING_DEADLINE_MS
+            : pendingSince + PENDING_DEADLINE_MS
+        return Math.min(POLL_TIMEOUT_MS, Math.max(POLL_MS, deadline - Date.now()))
+      }
       const tick = () => {
         if (gen.current !== my) return
-        api.oauthFlow(flowId).then(
+        const controller = new AbortController()
+        request.current = controller
+        // Does not rely on the aborted request settling; its result is ignored.
+        timer.current = setTimeout(() => {
+          controller.abort()
+          if (!overDeadline()) schedule()
+        }, pollTimeout())
+        api.oauthFlow(flowId, controller.signal).then(
           (flow) => {
-            if (gen.current !== my) return
+            if (gen.current !== my || controller.signal.aborted) return
+            stopTimer()
             switch (flow.status) {
               case 'pending':
                 if (!overDeadline()) schedule()
@@ -120,7 +147,8 @@ export function useOAuthFlow(): {
           },
           () => {
             // A network hiccup: try again until the phase's deadline.
-            if (gen.current !== my) return
+            if (gen.current !== my || controller.signal.aborted) return
+            stopTimer()
             if (!overDeadline()) schedule()
           },
         )
@@ -136,7 +164,7 @@ export function useOAuthFlow(): {
       if (BUSY.includes(statusRef.current)) return
       gen.current += 1
       const my = gen.current
-      stopTimer()
+      stopPolling()
       const tab = window.open('', '_blank')
       if (tab) tab.opener = null
       setView({ status: 'starting' })
@@ -161,14 +189,14 @@ export function useOAuthFlow(): {
         },
       )
     },
-    [poll, setView],
+    [poll, setView, stopPolling],
   )
 
   const reset = useCallback(() => {
     gen.current += 1
-    stopTimer()
+    stopPolling()
     setView({ status: 'idle' })
-  }, [setView])
+  }, [setView, stopPolling])
 
   return { start, reset, ...view }
 }

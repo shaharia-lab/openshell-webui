@@ -3,7 +3,13 @@ import { http, HttpResponse } from 'msw'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from '../errors'
-import { COMPLETING_DEADLINE_MS, PENDING_DEADLINE_MS, POLL_MS, useOAuthFlow } from '../oauth'
+import {
+  COMPLETING_DEADLINE_MS,
+  PENDING_DEADLINE_MS,
+  POLL_MS,
+  POLL_TIMEOUT_MS,
+  useOAuthFlow,
+} from '../oauth'
 import { server } from '@/test/server'
 
 const FLOW = 'a'.repeat(64)
@@ -235,6 +241,109 @@ describe('useOAuthFlow', () => {
     await advance(POLL_MS)
     expect(result.current.status).toBe('pending')
     expect(result.current.error).toBeUndefined()
+  })
+
+  describe('when a status request hangs', () => {
+    interface Hung {
+      id: string
+      signal?: AbortSignal | null
+    }
+
+    /**
+     * Replaces fetch. `answer` returns the flow state, or undefined for a
+     * request that settles only when it is aborted (`deaf`: not even then).
+     */
+    function hangingFetch(answer: (n: number) => object | undefined, deaf = false) {
+      const calls: Hung[] = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+        const signal = init?.signal
+        calls.push({ id: String(input).split('/').pop()!, signal })
+        const a = answer(calls.length)
+        if (a) return Promise.resolve(Response.json(a))
+        return new Promise((_, reject) => {
+          if (!deaf) signal?.addEventListener('abort', () => reject(signal.reason as Error))
+        })
+      })
+      return calls
+    }
+
+    it('aborts it after a bounded time and polls again', async () => {
+      const calls = hangingFetch((n) => (n === 1 ? undefined : { status: 'succeeded' }))
+      const { result } = renderHook(() => useOAuthFlow())
+      act(() => result.current.start(started()))
+      await advance(POLL_MS + POLL_TIMEOUT_MS - 1)
+      expect(calls).toHaveLength(1)
+      expect(calls[0].signal?.aborted).toBe(false)
+      await advance(1)
+      expect(calls[0].signal?.aborted).toBe(true)
+      expect(result.current.status).toBe('pending')
+      expect(result.current.error).toBeUndefined()
+      await advance(POLL_MS)
+      expect(calls).toHaveLength(2)
+      expect(result.current.status).toBe('succeeded')
+    })
+
+    it.each([
+      ['rejects on abort', false],
+      ['never settles', true],
+    ])('expires at the pending deadline (fetch %s)', async (_, deaf) => {
+      const calls = hangingFetch(() => undefined, deaf)
+      const { result } = renderHook(() => useOAuthFlow())
+      act(() => result.current.start(started()))
+      await advance(PENDING_DEADLINE_MS - 2 * POLL_MS)
+      expect(result.current.status).toBe('pending')
+      await advance(4 * POLL_MS)
+      expect(result.current.status).toBe('expired')
+      expect(result.current.error).toBeUndefined()
+      expect(calls.every((c) => c.signal?.aborted)).toBe(true)
+      const n = calls.length
+      await advance(10 * POLL_MS)
+      expect(calls).toHaveLength(n)
+    })
+
+    it('stops at the completing deadline', async () => {
+      const calls = hangingFetch((n) => (n === 1 ? { status: 'completing' } : undefined))
+      const { result } = renderHook(() => useOAuthFlow())
+      act(() => result.current.start(started()))
+      await advance(POLL_MS)
+      expect(result.current.status).toBe('completing')
+      await advance(COMPLETING_DEADLINE_MS - POLL_MS)
+      expect(result.current.status).toBe('completing')
+      await advance(3 * POLL_MS)
+      expect(result.current.status).toBe('failed')
+      expect(result.current.error).toBe(
+        'the sign-in is taking too long; check the result before trying again',
+      )
+      expect(calls.at(-1)?.signal?.aborted).toBe(true)
+    })
+
+    it('aborts it on reset, and a new start polls only its own flow', async () => {
+      const NEXT = 'c'.repeat(64)
+      const calls = hangingFetch(() => undefined)
+      const { result } = renderHook(() => useOAuthFlow())
+      act(() => result.current.start(started()))
+      await advance(POLL_MS)
+      expect(calls[0].signal?.aborted).toBe(false)
+      act(() => result.current.reset())
+      expect(calls[0].signal?.aborted).toBe(true)
+      act(() => result.current.start(started(NEXT)))
+      await advance(POLL_MS)
+      expect(calls.map((c) => c.id)).toEqual([FLOW, NEXT])
+      expect(calls[1].signal?.aborted).toBe(false)
+      expect(result.current.status).toBe('pending')
+      expect(result.current.error).toBeUndefined()
+    })
+
+    it('aborts it on unmount and polls no more', async () => {
+      const calls = hangingFetch(() => undefined)
+      const { result, unmount } = renderHook(() => useOAuthFlow())
+      act(() => result.current.start(started()))
+      await advance(POLL_MS)
+      unmount()
+      expect(calls[0].signal?.aborted).toBe(true)
+      await advance(POLL_TIMEOUT_MS + 2 * POLL_MS)
+      expect(calls).toHaveLength(1)
+    })
   })
 
   it('ignores a second start while one is in progress', async () => {

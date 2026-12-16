@@ -105,8 +105,8 @@ Features that sign the user in through the browser (provider refresh, gateway lo
 
 - Call `flow.start(() => startRequest())` from the click handler. It opens a blank tab synchronously (popup blockers allow only that), calls your start request, moves the tab to the returned `authorize_url` and polls `GET /api/oauth/flows/{id}` every second. If the browser blocked the tab, `fallbackUrl` is set and `OAuthFlowStatus` shows it as a link.
 - Status: `idle | starting | pending | completing | succeeded | failed | expired | cancelled`. React to `succeeded` in an effect (invalidate queries, close the dialog). `start` does nothing while a sign-in is in progress.
-- Deadlines: 130 s while `pending`, then `expired`; once the backend reports `completing`, polling continues until a terminal status, with a hard stop after 90 s (`failed`, "taking too long").
-- Generations: every `start`, `reset()` and unmount starts a new generation, and results from an older one are dropped, so a late start or poll never navigates the tab or changes state.
+- Deadlines: 130 s while `pending`, then `expired`; once the backend reports `completing`, polling continues until a terminal status, with a hard stop after 90 s (`failed`, "taking too long"). A status request that hangs is aborted after 10 s and tried again, so the deadlines hold without an answer.
+- Generations: every `start`, `reset()` and unmount starts a new generation, the status request in flight is aborted, and results from an older one are dropped, so a late start or poll never navigates the tab or changes state.
 - Closing the dialog (or `reset()`) does not cancel the backend flow: a sign-in the user finishes in the other tab still completes. The backend cancels a feature's older pending sign-in when a new one starts with the same key.
 - `useSession()` exposes `registryWritable` (the CLI configuration can be written) and `oauthRedirectUri` (null when the WebUI does not listen on `127.0.0.1`, so sign-in is unavailable).
 
