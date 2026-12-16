@@ -35,6 +35,8 @@ make proto OPENSHELL_SRC=/path/to/OpenShell
 
 Then run `make lint test`. Type errors in `frontend/` and failures in `rpcs.rs` tests show what changed.
 
+When upstream adds a gRPC service, `every_pool_service_is_supported_or_excluded` (in `reflect.rs`) fails. Fix it with a deliberate choice: add the service to `proto::SERVICES` (reflection can resolve its methods; the browser still reaches only the methods in `rpcs.rs` `ALLOWED`) or to `proto::EXCLUDED_SERVICES`.
+
 ## Check feature parity with the CLI
 
 The CLI is the reference client. When you add or change a dialog, compare it with two places upstream:

@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn every_allowlisted_method_exists_and_is_unary() {
         for (name, _) in ALLOWED {
-            let m = reflect::method(name).unwrap_or_else(|_| panic!("{name} is not a gateway method"));
+            let m = reflect::method(name).unwrap_or_else(|_| panic!("{name} is not a method of a gateway service"));
             assert!(!m.is_client_streaming() && !m.is_server_streaming(), "{name} is streaming");
         }
     }

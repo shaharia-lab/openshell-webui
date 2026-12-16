@@ -66,7 +66,7 @@ The backend does not hand-write a wrapper per gateway method:
 
 1. `backend/build.rs` compiles the protos in `backend/proto/` with tonic-prost-build and writes a descriptor set to `OUT_DIR/openshell_descriptor.bin`. It also generates a server with default stubs for tests.
 2. `backend/src/proto.rs` embeds that descriptor set as the `POOL` (`prost_reflect::DescriptorPool`).
-3. `backend/src/reflect.rs` looks up methods on `openshell.v1.OpenShell` by short name and converts proto JSON to and from `DynamicMessage`.
+3. `backend/src/reflect.rs` looks up methods by short name across `openshell.v1.OpenShell`, `openshell.v1.SandboxUpdates` and `openshell.v1.ServiceDiscovery` (`proto::SERVICES`; a name in two services is an error) and converts proto JSON to and from `DynamicMessage`. Each call goes to `/{owning service}/{method}`.
 4. `backend/src/gateway/codec.rs` defines `DynamicCodec`, a tonic codec for `DynamicMessage`. `GatewayClient::unary` and `GatewayClient::server_streaming` call any method by its descriptor.
 
 Only `ExecSandboxInteractive`, a bidirectional stream, uses the generated client (`GatewayClient::typed`).

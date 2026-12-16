@@ -21,10 +21,13 @@ use openshell_webui::{
     proto::{
         api::{
             open_shell_server::{OpenShell, OpenShellServer},
+            sandbox_updates_server::{SandboxUpdates, SandboxUpdatesServer},
+            service_discovery_server::{ServiceDiscovery, ServiceDiscoveryServer},
             *,
         },
         openshell::datamodel::v1::{ObjectMeta, Provider, workspace_selector},
     },
+    reflect,
     state::{self, AppState, Inner},
 };
 use serde_json::{Value, json};
@@ -156,11 +159,41 @@ impl OpenShell for FakeGateway {
     }
 }
 
+/// The only fake of the `SandboxUpdates` service; later changes extend
+/// `update_sandbox` by request name (other names keep this echo).
+#[tonic::async_trait]
+impl SandboxUpdates for FakeGateway {
+    async fn update_sandbox(
+        &self,
+        req: tonic::Request<UpdateSandboxRequest>,
+    ) -> Result<Response<SandboxResponse>, Status> {
+        let req = req.into_inner();
+        Ok(Response::new(SandboxResponse { sandbox: Some(sandbox(&req.name)), ..Default::default() }))
+    }
+}
+
+type RouteStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<WatchServiceRoutesResponse, Status>> + Send>>;
+
+/// The only fake of the `ServiceDiscovery` service; `get_service_route_snapshot`
+/// keeps its default `UNIMPLEMENTED` stub.
+#[tonic::async_trait]
+impl ServiceDiscovery for FakeGateway {
+    async fn watch_service_routes(
+        &self,
+        _: tonic::Request<WatchServiceRoutesRequest>,
+    ) -> Result<Response<RouteStream>, Status> {
+        let snapshot = |rev: &str| WatchServiceRoutesResponse {
+            snapshot: Some(ServiceRouteSnapshot { revision: rev.into(), ..Default::default() }),
+        };
+        Ok(Response::new(Box::pin(futures::stream::iter([Ok(snapshot("r1")), Ok(snapshot("r2"))]))))
+    }
+}
+
 struct Harness {
     app: Router,
     fake: FakeGateway,
     audit: AuditLog,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 async fn harness(read_only: bool) -> Harness {
@@ -172,9 +205,13 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = OpenShellServer::new(fake.clone());
+    let updates_server = SandboxUpdatesServer::new(fake.clone());
+    let discovery_server = ServiceDiscoveryServer::new(fake.clone());
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(server)
+            .add_service(updates_server)
+            .add_service(discovery_server)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();
@@ -198,7 +235,7 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
         write_timeout: Duration::from_secs(5),
         updates,
     }));
-    Harness { app, fake, audit, _dir: dir }
+    Harness { app, fake, audit, dir }
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -490,4 +527,34 @@ async fn about_does_not_offer_an_older_or_unreachable_release() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["latest_release"], Value::Null);
     assert_eq!(body["update_available"], false);
+}
+
+#[tokio::test]
+async fn methods_of_other_services_reach_their_own_service() {
+    let h = harness(false).await;
+    let gws = Gateways::new(Registry::new(h.dir.path()), Duration::from_secs(5));
+    let res = gws
+        .call_json(
+            "fake",
+            "UpdateSandbox",
+            json!({"workspace_scope": {"workspace": "default"}, "name": "box", "expected_resource_version": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reflect::to_json(&res)["sandbox"]["metadata"]["name"], "box");
+}
+
+#[tokio::test]
+async fn server_streaming_methods_of_other_services_stream() {
+    // PR 5 bridges WatchServiceRoutes to SSE through this path.
+    let h = harness(false).await;
+    let gws = Gateways::new(Registry::new(h.dir.path()), Duration::from_secs(5));
+    let m = reflect::method("WatchServiceRoutes").unwrap();
+    let req = reflect::from_json(&m.input(), json!({"workspace_scope": {"workspace": "default"}})).unwrap();
+    let mut stream = gws.client("fake").unwrap().server_streaming(&m, req, Duration::from_secs(5)).await.unwrap();
+    let mut revisions = vec![];
+    while let Some(ev) = stream.message().await.unwrap() {
+        revisions.push(reflect::to_json(&ev)["snapshot"]["revision"].clone());
+    }
+    assert_eq!(revisions, [json!("r1"), json!("r2")]);
 }
