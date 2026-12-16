@@ -5,7 +5,6 @@ use std::{path::PathBuf, time::Duration};
 
 use http::uri::PathAndQuery;
 use prost_reflect::{DynamicMessage, MethodDescriptor};
-use serde::Deserialize;
 use tonic::{
     Request, Status,
     metadata::MetadataValue,
@@ -14,6 +13,7 @@ use tonic::{
 
 use super::{
     codec::DynamicCodec,
+    oidc_token::{TokenState, read_token},
     registry::{AuthMode, Gateway},
 };
 use crate::{error::ApiError, proto::api::open_shell_client::OpenShellClient};
@@ -169,27 +169,22 @@ fn tls_config(gw: &Gateway, host: String) -> Result<ClientTlsConfig, ApiError> {
     }
 }
 
-#[derive(Deserialize)]
-struct OidcToken {
-    #[serde(default)]
-    access_token: String,
-    expires_at: Option<u64>,
-}
-
+/// The bearer token from the CLI token file `file`, or a fixed
+/// `Unauthenticated` text that tells the user what to run.
 fn read_oidc_token(gateway: &str, file: &std::path::Path) -> Result<String, Status> {
-    let raw = std::fs::read(file)
-        .map_err(|_| Status::unauthenticated(format!("no OIDC token; run `openshell gateway login {gateway}`")))?;
-    let token: OidcToken =
-        serde_json::from_slice(&raw).ok().filter(|t: &OidcToken| !t.access_token.is_empty()).ok_or_else(|| {
-            Status::unauthenticated(format!("unreadable OIDC token; run `openshell gateway login {gateway}`"))
-        })?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    if token.expires_at.is_some_and(|exp| now >= exp) {
-        return Err(Status::unauthenticated(format!(
+    let dir = file.parent().unwrap_or(std::path::Path::new(""));
+    match read_token(dir) {
+        Ok(t) => Ok(t.access_token),
+        Err(TokenState::Missing) => {
+            Err(Status::unauthenticated(format!("no OIDC token; run `openshell gateway login {gateway}`")))
+        }
+        Err(TokenState::Expired { .. }) => Err(Status::unauthenticated(format!(
             "OIDC token expired; run any openshell command for {gateway} to refresh it, or `openshell gateway login {gateway}`"
-        )));
+        ))),
+        Err(TokenState::Unreadable | TokenState::NoAccessToken | TokenState::Valid { .. }) => {
+            Err(Status::unauthenticated(format!("unreadable OIDC token; run `openshell gateway login {gateway}`")))
+        }
     }
-    Ok(token.access_token)
 }
 
 #[cfg(test)]
@@ -215,5 +210,10 @@ mod tests {
 
         std::fs::write(&file, r#"{"access_token":"abc","expires_at":99999999999}"#).unwrap();
         assert_eq!(read_oidc_token("gw", &file).unwrap(), "abc");
+
+        std::fs::write(&file, r#"{"access_token":""}"#).unwrap();
+        assert!(read_oidc_token("gw", &file).unwrap_err().message().starts_with("unreadable OIDC token"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(read_oidc_token("gw", &file).unwrap_err().message().starts_with("no OIDC token"));
     }
 }

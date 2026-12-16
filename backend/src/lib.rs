@@ -15,6 +15,7 @@ pub mod files;
 pub mod gateway;
 pub mod http;
 pub mod local;
+pub mod oauth;
 pub mod proto;
 pub mod redact;
 pub mod reflect;

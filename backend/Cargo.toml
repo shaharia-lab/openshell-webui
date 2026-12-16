@@ -20,6 +20,7 @@ embed-frontend = ["dep:rust-embed", "dep:mime_guess"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
