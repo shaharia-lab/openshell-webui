@@ -1,6 +1,7 @@
+import type { QueryClient } from '@tanstack/react-query'
 import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { http, HttpResponse } from 'msw'
+import { delay, http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 
 import { UpdateProviderDialog } from '../provider-dialogs'
@@ -34,7 +35,9 @@ const exchangeProvider = (credentials: Record<string, string> = {}): Provider =>
   credentials,
 })
 
-function serve(profiles: () => Response = () => HttpResponse.json({ profiles: [profile] })) {
+function serve(
+  profiles: () => Response | Promise<Response> = () => HttpResponse.json({ profiles: [profile] }),
+) {
   const sent: string[] = []
   server.use(
     http.get('/api/gw/:gw/profiles', profiles),
@@ -47,7 +50,7 @@ function serve(profiles: () => Response = () => HttpResponse.json({ profiles: [p
 }
 
 function open(provider = exchangeProvider()) {
-  renderApp(<UpdateProviderDialog gw={GW} provider={provider} onOpenChange={() => {}} />)
+  return renderApp(<UpdateProviderDialog gw={GW} provider={provider} onOpenChange={() => {}} />)
 }
 
 async function addRowAndSubmit(key: string) {
@@ -57,6 +60,15 @@ async function addRowAndSubmit(key: string) {
   await user.type(screen.getByLabelText('Value'), 'fake-value-1')
   await user.click(screen.getByRole('button', { name: 'Update provider' }))
 }
+
+/** Waits until the profiles query has ended as `status`, so no test passes on its loading state. */
+const profilesSettled = (client: QueryClient, status: 'success' | 'error') =>
+  waitFor(() => {
+    const [q] = client.getQueryCache().findAll({
+      predicate: ({ queryKey }) => queryKey.includes('profiles'),
+    })
+    expect(q?.state).toMatchObject({ status, fetchStatus: 'idle' })
+  })
 
 /** The profile has been resolved once its subject is listed under "Add credentials". */
 const subjectsListed = () => screen.findByText(/subject credential of the profile: user-token\./)
@@ -87,11 +99,24 @@ describe('update provider: added credential keys', () => {
   it.each([
     [
       'the profiles query fails',
+      'error' as const,
       () => HttpResponse.json({ error: 'x', code: 'Internal' }, { status: 500 }),
     ],
-    ['the type is not listed', () => HttpResponse.json({ profiles: [] })],
-  ])('falls back to env-var names when %s', async (_, profiles) => {
+    ['the type is not listed', 'success' as const, () => HttpResponse.json({ profiles: [] })],
+  ])('falls back to env-var names when %s', async (_, status, profiles) => {
     const sent = serve(profiles)
+    const { client } = open()
+    await profilesSettled(client, status)
+    await addRowAndSubmit('user-token')
+    expect(await screen.findByText(/user-token must start with a letter/)).toBeInTheDocument()
+    expect(sent).toHaveLength(0)
+  })
+
+  it('falls back to env-var names while the profiles are loading', async () => {
+    const sent = serve(async () => {
+      await delay('infinite')
+      return HttpResponse.json({ profiles: [profile] })
+    })
     open()
     await addRowAndSubmit('user-token')
     expect(await screen.findByText(/user-token must start with a letter/)).toBeInTheDocument()
@@ -112,6 +137,7 @@ describe('update provider: added credential keys', () => {
   it('still accepts env-var keys', async () => {
     const sent = serve()
     open()
+    await subjectsListed()
     await addRowAndSubmit('NEW_TOKEN')
     await waitFor(() => expect(sent).toHaveLength(1))
     expect(sent[0]).toContain('"NEW_TOKEN":"fake-value-1"')

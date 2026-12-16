@@ -66,6 +66,11 @@ describe('credentialRowsSchema', () => {
       credentialRowsSchema(subjects).safeParse([{ key: ' user-token ', value: '' }]).success,
     ).toBe(true)
   })
+  it('still accepts env-var names next to declared subjects', () => {
+    expect(
+      credentialRowsSchema(subjects).safeParse([{ key: 'NEW_TOKEN', value: 'v' }]).success,
+    ).toBe(true)
+  })
   it('refuses a key that is neither an env var nor a declared subject', () => {
     const r = credentialRowsSchema(subjects).safeParse([{ key: 'other-token', value: 'v' }])
     expect(r.success).toBe(false)

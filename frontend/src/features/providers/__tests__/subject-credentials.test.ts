@@ -82,7 +82,7 @@ describe('providerProfile', () => {
     [6, 'kc', '', ["kc:''"], 0],
     [7, 'kc', 'team', ['kc:-'], 0],
     [8, ' KC ', '', ['kc:platform'], 0],
-    [9, 'kc_x', '', ['kc:platform'], undefined],
+    [9, 'kc_x', '', ['kc_x:platform'], undefined],
     [10, 'kc', 'other', ['kc:workspace', 'kc:platform'], undefined],
     [11, 'nope', '', ['kc:platform'], undefined],
     [12, 'kc', '', undefined, undefined],
