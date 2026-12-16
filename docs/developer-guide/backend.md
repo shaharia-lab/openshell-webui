@@ -56,6 +56,7 @@ PR 6 adds no route that starts a flow or writes the registry; features do that f
 - Lifecycle: `Pending → Exchanging → Completing → Succeeded | Failed`, or `Pending → Expired | Cancelled`. Only `Pending` has the 120 s deadline; the exchange has 10 s and `on_tokens` 60 s. Finished flows stay visible for 60 s. A 5 s sweep expires flows nobody polls.
 - At most 8 non-terminal flows and one non-terminal flow per key (`provider-oauth:{gw}:{workspace}:{provider}:{credential_key}`, `gateway-login:{name}`). A new start cancels an older pending flow with the same key and is refused (409) while that key is completing. `cancel_key` cancels a pending flow or marks a completing one so it ends `cancelled`.
 - `on_failure` fires once, with a fixed text, whenever a flow ends without `on_tokens` running to completion. Hooks never run under the store lock.
+- `cancel_key` cannot stop an `on_tokens` that is already running, so a handler calls `oauth::flow_cancelled()` inside its registry transaction, right before it commits, and writes nothing when it is true. Without that check, a logout that lands during a login completion would be undone. A panicking `on_tokens` ends the flow `failed` ("the sign-in could not be completed") and frees its key.
 - Registry changes go through `s.registry_writer.transaction(name)` (or `transaction_exclusive` for create, remove and `active_gateway`); the guard holds the locks until it drops.
 
 ## API routes

@@ -21,7 +21,7 @@ pub use discovery::discover;
 pub use flows::{
     CANCELLED_TEXT, COMPLETION_FAILED_TEXT, COMPLETION_TIMEOUT_TEXT, CallbackOutcome, EXPIRED_TEXT, FlowSpec,
     FlowState, FlowStatus, FlowTimeouts, Flows, IDP_REJECTED, KEY_BUSY_TEXT, LIMIT_TEXT, MAX_ACTIVE, NO_CODE,
-    NO_REDIRECT_TEXT, REGISTERED_IDP_ERRORS, SWEEP_EVERY, StartedFlow,
+    NO_REDIRECT_TEXT, REGISTERED_IDP_ERRORS, SWEEP_EVERY, StartedFlow, flow_cancelled,
 };
 
 /// The endpoints the issuer publishes.

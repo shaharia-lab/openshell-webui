@@ -804,3 +804,54 @@ async fn no_secret_reaches_logs_or_audit() {
         assert!(!audit.contains(s.as_str()), "audit leaks {s}");
     }
 }
+
+// --- final review fixes ----------------------------------------------------
+
+#[tokio::test]
+async fn a_panicking_handler_fails_the_flow_and_frees_its_key() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let f = flows(quick());
+    let sync_panic: OnTokens = Box::new(|_t: Tokens| panic!("fake synchronous handler panic"));
+    let async_panic: OnTokens = Box::new(|_t: Tokens| Box::pin(async { panic!("fake async handler panic") }));
+    for on_tokens in [sync_panic, async_panic] {
+        let calls = Calls::default();
+        let started = f.start(spec(&d, Some("gateway-login:gw-1"), &calls, on_tokens)).unwrap();
+        assert_eq!(f.callback(&params(&state_of(&started), "fake-code-1")).await, CallbackOutcome::Failed);
+        let st = f.status(&started.flow_id).unwrap();
+        assert_eq!((st.status, st.error.as_deref()), (FlowState::Failed, Some(oauth::COMPLETION_FAILED_TEXT)));
+        assert_eq!(calls.failures(), [oauth::COMPLETION_FAILED_TEXT]);
+    }
+    // The key is free again.
+    let calls = Calls::default();
+    f.start(spec(&d, Some("gateway-login:gw-1"), &calls, on_tokens_then(&calls, || async { Ok(()) }))).unwrap();
+}
+
+#[tokio::test]
+async fn on_tokens_sees_a_cancel_that_lands_during_completion() {
+    let fake = FakeIssuer::start().await;
+    let d = discovered(&fake).await;
+    let f = flows(quick());
+    let calls = Calls::default();
+    let (open, gate) = watch::channel(false);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let mut gate2 = gate.clone();
+    let handler = on_tokens_then(&calls, move || async move {
+        seen2.lock().unwrap().push(oauth::flow_cancelled());
+        let _ = gate2.wait_for(|o| *o).await;
+        // A feature re-checks inside its transaction, just before committing.
+        seen2.lock().unwrap().push(oauth::flow_cancelled());
+        Ok(())
+    });
+    let started = f.start(spec(&d, Some("gateway-login:gw-1"), &calls, handler)).unwrap();
+    let f2 = f.clone();
+    let s = state_of(&started);
+    let cb = tokio::spawn(async move { f2.callback(&params(&s, "fake-code-1")).await });
+    wait_for_status(&f, &started.flow_id, FlowState::Completing).await;
+    f.cancel_key("gateway-login:gw-1");
+    open.send(true).unwrap();
+    assert_eq!(cb.await.unwrap(), CallbackOutcome::Cancelled);
+    assert_eq!(*seen.lock().unwrap(), [false, true]);
+    assert!(!oauth::flow_cancelled(), "false outside a completion handler");
+}

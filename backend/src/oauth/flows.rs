@@ -16,7 +16,10 @@
 use std::{
     collections::HashMap,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -47,6 +50,18 @@ pub const CANCELLED_TEXT: &str = "the sign-in was cancelled";
 pub const COMPLETION_TIMEOUT_TEXT: &str = "the sign-in could not be completed in time";
 /// When the feature's completion handler panics.
 pub const COMPLETION_FAILED_TEXT: &str = "the sign-in could not be completed";
+
+tokio::task_local! {
+    static CANCELLED: Arc<AtomicBool>;
+}
+
+/// Inside a flow's `on_tokens`: true once the flow was cancelled
+/// (`cancel_key`) while completing. A feature checks it inside its registry
+/// transaction, right before committing, so a logout that lands during a
+/// login is not undone. False outside a completion handler.
+pub fn flow_cancelled() -> bool {
+    CANCELLED.try_with(|c| c.load(Ordering::SeqCst)).unwrap_or(false)
+}
 
 /// The `error=` codes shown to the user: RFC 6749 §4.1.2.1 and OIDC Core §3.1.2.6.
 pub const REGISTERED_IDP_ERRORS: [&str; 16] = [
@@ -172,6 +187,8 @@ struct Flow {
     /// When the flow entered its current phase (for terminal flows: when it ended).
     since: Instant,
     cancel_requested: bool,
+    /// Mirrors `cancel_requested` for the running `on_tokens` ([`flow_cancelled`]).
+    cancel_flag: Arc<AtomicBool>,
     on_failure: Option<OnFailure>,
 }
 
@@ -324,6 +341,7 @@ impl Flows {
                         state,
                         since: now,
                         cancel_requested: false,
+                        cancel_flag: Arc::default(),
                         on_failure: spec.on_failure,
                     },
                 );
@@ -349,6 +367,7 @@ impl Flows {
                     && matches!(flow.phase, Phase::Exchanging | Phase::Completing)
                 {
                     flow.cancel_requested = true;
+                    flow.cancel_flag.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -425,7 +444,7 @@ impl Flows {
                 Ok(t) => t,
                 Err(e) => return self.fail_before_tokens(&id, e.text().to_owned(), e.text()),
             };
-        {
+        let cancel_flag = {
             let mut store = self.lock();
             let Some(flow) = store.flows.get_mut(&id) else { return CallbackOutcome::Failed };
             if flow.cancel_requested {
@@ -434,8 +453,13 @@ impl Flows {
             }
             flow.phase = Phase::Completing;
             flow.since = Instant::now();
-        }
-        let run = AssertUnwindSafe((data.on_tokens)(tokens)).catch_unwind();
+            flow.cancel_flag.clone()
+        };
+        // The handler is called inside the async block, so a panic while it
+        // builds its future is caught too, and inside the scope that
+        // `flow_cancelled` reads.
+        let on_tokens = data.on_tokens;
+        let run = CANCELLED.scope(cancel_flag, AssertUnwindSafe(async move { on_tokens(tokens).await }).catch_unwind());
         let (phase, failure, outcome) = match tokio::time::timeout(self.timeouts.completion, run).await {
             Ok(Ok(Ok(()))) => (Phase::Succeeded, None, CallbackOutcome::Succeeded),
             Ok(Ok(Err(FlowError(e)))) => (Phase::Failed(e.to_owned()), None, CallbackOutcome::Failed),
