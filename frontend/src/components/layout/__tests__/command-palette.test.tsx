@@ -40,4 +40,13 @@ describe('CommandPalette', () => {
     await userEvent.click(await screen.findByRole('option', { name: 'Providers' }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/providers'))
   })
+
+  it('opens Diagnostics from the palette', async () => {
+    const { router } = renderApp(<CommandPalette />, {
+      routes: [{ path: '/diagnostics', element: <p>diagnostics</p> }],
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Search and commands' }))
+    await userEvent.click(await screen.findByRole('option', { name: 'Diagnostics' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/diagnostics'))
+  })
 })

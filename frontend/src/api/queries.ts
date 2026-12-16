@@ -281,6 +281,15 @@ export const useContainers = (enabled: boolean) =>
 export const useGatewayLog = (n: number, enabled: boolean) =>
   useLiveQuery(qk.local('gateway-log', { n }), () => api.gatewayLog(n), { enabled })
 export const useAuditLog = (n: number) => useLiveQuery(qk.audit(n), () => api.audit(n))
+/** Diagnostics run only on load and on Refresh: each run calls every gateway and docker. */
+export const useDiagnostics = () =>
+  useQuery({
+    queryKey: qk.local('diagnostics'),
+    queryFn: api.diagnostics,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+  })
 
 export const filesKey = (gw: string, ws: string, sandbox: string) =>
   ['gw', gw, 'files', ws, sandbox] as const

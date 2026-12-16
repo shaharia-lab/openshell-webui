@@ -73,6 +73,33 @@ export interface GatewayLog {
   lines: GatewayLogLine[]
 }
 
+/** GET /api/diagnostics: the WebUI's `openshell doctor check`. */
+export interface DockerDiagnostics {
+  available: boolean
+  version?: string
+  docker_host?: string
+  /** A fixed text; Docker's own stderr is never returned. */
+  error?: string
+}
+export interface TokenDiagnostics {
+  state: 'missing' | 'unreadable' | 'no_access_token' | 'expired' | 'valid'
+  expires_at?: string
+}
+export interface GatewayDiagnostics {
+  name: string
+  auth_mode: string
+  health: 'ok' | 'error'
+  error?: string
+  latency_ms?: number
+  /** `null` unless the gateway uses OIDC. */
+  oidc_token: TokenDiagnostics | null
+  login_prompt_required: boolean
+}
+export interface Diagnostics {
+  docker: DockerDiagnostics
+  gateways: GatewayDiagnostics[]
+}
+
 export interface AuditEntry {
   time: string
   gateway: string

@@ -1,5 +1,5 @@
 import { useCallback } from 'react'
-import { useNavigate, useParams } from 'react-router'
+import { Link, useNavigate, useParams } from 'react-router'
 
 import { AuditLog } from './audit-log'
 import { GatewayLog } from './gateway-log'
@@ -14,13 +14,14 @@ import { KeyValueList } from '@/components/common/key-value-list'
 import { PageHeader, Section } from '@/components/common/page'
 import { QueryView } from '@/components/common/query-view'
 import { StatusBadge } from '@/components/common/status-badge'
+import { buttonVariants } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { SettingsTable } from '@/features/policy/settings-table'
 import type { ComputeDriverInfo, NegotiatedExtensionInfo } from '@/gen/openshell'
 import { useScope } from '@/hooks/use-scope'
 import { enumLabel } from '@/lib/format'
-import { ServerOffIcon } from 'lucide-react'
+import { ServerOffIcon, StethoscopeIcon } from 'lucide-react'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 
 const TABS = ['overview', 'settings', 'log', 'audit'] as const
@@ -88,7 +89,16 @@ export default function GatewayPage() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title={`Gateway ${gw}`} description={gateway?.endpoint} />
+      <PageHeader
+        title={`Gateway ${gw}`}
+        description={gateway?.endpoint}
+        actions={
+          // A real link (Base UI's Button would give it role="button").
+          <Link to="/diagnostics" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
+            <StethoscopeIcon /> Diagnostics
+          </Link>
+        }
+      />
       <Tabs
         value={tab}
         onValueChange={(t) => navigate(t === 'overview' ? '/gateway' : `/gateway/${t}`)}

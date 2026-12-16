@@ -4,6 +4,7 @@ import type {
   About,
   AuditLog,
   Container,
+  Diagnostics,
   FileListing,
   Gateway,
   GatewayLog,
@@ -159,6 +160,7 @@ export const api = {
   convertProfile: (text: string) => post<ProviderProfile>('/api/convert/profile', text),
 
   containers: () => request<Container[]>('/api/local/containers'),
+  diagnostics: () => request<Diagnostics>('/api/diagnostics'),
   gatewayLog: (n: number) => request<GatewayLog>(`/api/local/gateway-log${query({ n })}`),
   audit: (n: number) => request<AuditLog>(`/api/audit${query({ n })}`),
 
