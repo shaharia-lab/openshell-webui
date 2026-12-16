@@ -71,7 +71,7 @@ CLI equivalent: `openshell provider create --name <name> --type <profile> --cred
 | Secret (shows `unchanged`) | Leave empty to keep the stored value; type a new value to replace it |
 | **Expires** | Set or change when the current value stops working; clear it to remove the expiry |
 | **Remove** | Deletes that credential |
-| **Add credentials** | Adds new keys. A key that already exists must be changed above. |
+| **Add credentials** | Adds new keys: environment variable names, or a subject credential the provider's profile declares for token exchange (for example `user-token`). A key that already exists must be changed above. |
 | **Config** | Edit values; removing a row deletes that key |
 
 Select **Update provider**. Sandboxes that use the provider get the change without a restart.
