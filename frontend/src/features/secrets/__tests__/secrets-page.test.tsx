@@ -310,6 +310,27 @@ describe('Create secret', () => {
     expect(bodies[0]).toEqual({ name: 'db', value: 'line1\nline2\n' })
   })
 
+  it('a failed file load blocks submit and never sends the typed value', async () => {
+    listSecrets([])
+    const bodies = capture('CreateSecret')
+    renderApp(<SecretsPage />, { route: '/secrets' })
+    const user = userEvent.setup()
+    await openCreate(user)
+    await fillCreate(user, false)
+    await user.upload(
+      screen.getByLabelText('Secret file'),
+      new File([new Uint8Array([0xff, 0xfe])], 'bad.bin'),
+    )
+    expect(await screen.findByText('The file is not valid UTF-8 text.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Create secret' })).toBeDisabled()
+    await user.keyboard('{Enter}')
+    expect(bodies).toHaveLength(0)
+    await user.type(screen.getByLabelText('Secret value'), 'other-not-real')
+    await user.click(screen.getByRole('button', { name: 'Create secret' }))
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toEqual({ name: 'db', value: 'other-not-real' })
+  })
+
   it('drops a file read that finishes after the dialog closes', async () => {
     listSecrets([])
     const bodies = capture('CreateSecret')
@@ -456,6 +477,33 @@ describe('Edit, replace and delete', () => {
     expect(bodies).toEqual([{ name: 'db', value: VALUE, expected_resource_version: '4' }])
     expect(cacheText(client)).not.toContain(VALUE)
     expect(toastText()).not.toContain(VALUE)
+  })
+
+  it('a failed file load blocks Replace value and never sends the typed value', async () => {
+    listSecrets([refreshSecret])
+    getSecret('4')
+    const bodies = capture('UpdateSecret')
+    renderApp(<SecretsPage />, { route: '/secrets' })
+    const user = userEvent.setup()
+    await user.click(await rowButton('Replace value of db'))
+    const dialog = await screen.findByRole('dialog')
+    await user.type(await within(dialog).findByLabelText('Secret value'), VALUE)
+    await user.upload(
+      within(dialog).getByLabelText('Secret file'),
+      new File(['a'.repeat(8193)], 'big.txt'),
+    )
+    expect(await within(dialog).findByText(/The file must be 1 to 8192 bytes/)).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Replace value' })).toBeDisabled()
+    await user.keyboard('{Enter}')
+    expect(bodies).toHaveLength(0)
+    await user.type(within(dialog).getByLabelText('Secret value'), 'other-not-real')
+    await user.click(within(dialog).getByRole('button', { name: 'Replace value' }))
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toEqual({
+      name: 'db',
+      value: 'other-not-real',
+      expected_resource_version: '4',
+    })
   })
 
   it('explains why a referenced secret cannot be deleted', async () => {

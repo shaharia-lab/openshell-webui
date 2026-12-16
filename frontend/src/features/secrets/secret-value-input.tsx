@@ -20,13 +20,16 @@ export function SecretValueInput({
   id,
   handleRef,
   invalid,
-  onReadingChange,
+  onBlockedChange,
 }: {
   id: string
   handleRef: RefObject<SecretValueHandle | null>
   invalid?: boolean
-  /** True while a file is being read; the dialog disables submit until it turns false. */
-  onReadingChange?: (reading: boolean) => void
+  /**
+   * True while a file is being read, and after a failed load until the user
+   * types or loads another file; the dialog disables submit until it turns false.
+   */
+  onBlockedChange?: (blocked: boolean) => void
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -36,14 +39,17 @@ export function SecretValueInput({
   const genRef = useRef(0)
   const mountedRef = useRef(false)
   const readingRef = useRef(false)
-  const onReadingRef = useRef(onReadingChange)
+  // A failed load: there is no value (the typed one was cleared on selection).
+  const failedRef = useRef(false)
+  const blockedRef = useRef(false)
+  const onBlockedRef = useRef(onBlockedChange)
   const [loaded, setLoaded] = useState<{ name: string; bytes: number } | null>(null)
   const [reading, setReadingState] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    onReadingRef.current = onReadingChange
-  }, [onReadingChange])
+    onBlockedRef.current = onBlockedChange
+  }, [onBlockedChange])
 
   useEffect(() => {
     mountedRef.current = true
@@ -56,13 +62,33 @@ export function SecretValueInput({
     }
   }, [])
 
+  const report = () => {
+    const blocked = readingRef.current || failedRef.current
+    if (blockedRef.current !== blocked) {
+      blockedRef.current = blocked
+      onBlockedRef.current?.(blocked)
+    }
+  }
+
   const setReading = (name: string | null) => {
     if (!mountedRef.current) return
     setReadingState(name)
-    if (readingRef.current !== (name !== null)) {
-      readingRef.current = name !== null
-      onReadingRef.current?.(name !== null)
-    }
+    readingRef.current = name !== null
+    report()
+  }
+
+  /** A failed load: show why, and block submit until the user types or loads again. */
+  const fail = (message: string) => {
+    failedRef.current = true
+    setError(message)
+    setReading(null)
+  }
+
+  const unfail = () => {
+    if (!failedRef.current) return
+    failedRef.current = false
+    setError(null)
+    report()
   }
 
   const clearAll = () => {
@@ -75,24 +101,36 @@ export function SecretValueInput({
     setReading(null)
   }
 
+  /** take() and clear(): drop the value; a failed load stays blocked. */
+  const drop = () => {
+    const failed = failedRef.current
+    clearAll()
+    if (failed && mountedRef.current) {
+      failedRef.current = true
+      report()
+    }
+  }
+
   useImperativeHandle(handleRef, () => ({
     take: () => {
-      const value = contentRef.current ?? inputRef.current?.value ?? ''
-      clearAll()
+      const value = failedRef.current ? '' : (contentRef.current ?? inputRef.current?.value ?? '')
+      drop()
       return value
     },
-    clear: clearAll,
+    clear: drop,
   }))
 
   const onFile = async (file: File | undefined) => {
     if (!file) return
     const gen = ++genRef.current
     contentRef.current = null
+    // Choosing a file replaces whatever was typed, whether or not it loads.
+    if (inputRef.current) inputRef.current.value = ''
+    failedRef.current = false
     setLoaded(null)
     setError(null)
     if (file.size === 0 || file.size > MAX_VALUE_BYTES) {
-      setReading(null)
-      setError(`The file must be 1 to ${MAX_VALUE_BYTES} bytes (the gateway's limit).`)
+      fail(`The file must be 1 to ${MAX_VALUE_BYTES} bytes (the gateway's limit).`)
       return
     }
     setReading(file.name)
@@ -101,10 +139,7 @@ export function SecretValueInput({
     try {
       buf = await file.arrayBuffer()
     } catch {
-      if (current()) {
-        setReading(null)
-        setError('The file could not be read.')
-      }
+      if (current()) fail('The file could not be read.')
       return
     }
     if (!current()) return
@@ -113,7 +148,8 @@ export function SecretValueInput({
       contentRef.current = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf)
       setLoaded({ name: file.name, bytes: buf.byteLength })
     } catch {
-      setError('The file is not valid UTF-8 text.')
+      fail('The file is not valid UTF-8 text.')
+      return
     }
     setReading(null)
   }
@@ -131,7 +167,8 @@ export function SecretValueInput({
           spellCheck={false}
           defaultValue=""
           disabled={!!loaded}
-          aria-invalid={invalid || undefined}
+          aria-invalid={invalid || !!error || undefined}
+          onInput={unfail}
           placeholder={loaded ? 'Using the loaded file' : undefined}
         />
         <Button type="button" variant="outline" onClick={() => fileRef.current?.click()}>
@@ -161,7 +198,11 @@ export function SecretValueInput({
           </Button>
         </div>
       )}
-      {error && <p className="text-sm text-destructive">{error}</p>}
+      {error && (
+        <p className="text-sm text-destructive">
+          <span>{error}</span> <span>No value: type one or load another file.</span>
+        </p>
+      )}
     </div>
   )
 }

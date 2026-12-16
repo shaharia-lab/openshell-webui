@@ -75,6 +75,8 @@ as PEM keys or JSON:
 
 - The file must be UTF-8 text of 1 to 8192 bytes. Larger or empty files are refused before they
   are read; other encodings are refused with "The file is not valid UTF-8 text."
+- Choosing a file clears anything you typed. If the file is refused, there is no value: the
+  dialog cannot be submitted until you type a value or load another file.
 - The content is kept byte for byte, including a leading BOM, whitespace and trailing newlines.
   Nothing is trimmed.
 - The WebUI shows only "Loaded <file name> (N bytes)" and **Clear**, never the content. The

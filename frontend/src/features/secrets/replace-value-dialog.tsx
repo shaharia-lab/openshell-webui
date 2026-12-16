@@ -39,13 +39,13 @@ function ReplaceValueForm(props: { gw: string; ws: string; name: string; onDone:
   const { gw, ws, name, onDone } = props
   const fetched = useFetchedVersion(gw, ws, name)
   const handle = useRef<SecretValueHandle>(null)
-  const [reading, setReading] = useState(false)
+  const [blocked, setBlocked] = useState(false)
   const [valueError, setValueError] = useState<string | null>(null)
   const { run, pending, error } = useValueSafeSubmit(secretErrorText)
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!fetched.base || reading) return
+    if (!fetched.base || blocked) return
     const value = handle.current?.take() ?? ''
     if (!value) return setValueError('Enter a value.')
     if (utf8Bytes(value) > MAX_VALUE_BYTES)
@@ -68,7 +68,7 @@ function ReplaceValueForm(props: { gw: string; ws: string; name: string; onDone:
       submitLabel="Replace value"
       pending={pending}
       error={error ?? (fetched.error ? secretErrorMessage(fetched.error) : null)}
-      submitDisabled={!fetched.base || reading}
+      submitDisabled={!fetched.base || blocked}
     >
       <Alert>
         <AlertDescription>
@@ -84,7 +84,7 @@ function ReplaceValueForm(props: { gw: string; ws: string; name: string; onDone:
               id="secret-new-value"
               handleRef={handle}
               invalid={!!valueError}
-              onReadingChange={setReading}
+              onBlockedChange={setBlocked}
             />
             {valueError && <p className="text-sm text-destructive">{valueError}</p>}
           </Field>

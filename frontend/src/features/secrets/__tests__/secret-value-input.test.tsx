@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createRef } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -7,10 +7,10 @@ import { SecretValueInput, type SecretValueHandle } from '../secret-value-input'
 
 const VALUE = 'not-a-real-secret-9c1e'
 
-function setup(onReadingChange?: (reading: boolean) => void) {
+function setup(onBlockedChange?: (blocked: boolean) => void) {
   const handle = createRef<SecretValueHandle>()
   const utils = render(
-    <SecretValueInput id="v" handleRef={handle} onReadingChange={onReadingChange} />,
+    <SecretValueInput id="v" handleRef={handle} onBlockedChange={onBlockedChange} />,
   )
   return { handle, ...utils, user: userEvent.setup() }
 }
@@ -135,6 +135,49 @@ describe('SecretValueInput', () => {
     await a.resolve()
     expect(screen.getByText('Loaded b.pem (9 bytes)')).toBeInTheDocument()
     expect(handle.current!.take()).toBe('content-b')
+  })
+
+  it('selecting a file clears the typed value at once', async () => {
+    const { handle, user } = setup()
+    await user.type(typed(), VALUE)
+    const slow = slowFile('abc', 'a.pem')
+    await user.upload(fileInput(), slow.file)
+    expect(typed().value).toBe('')
+    await slow.resolve()
+    expect(handle.current!.take()).toBe('abc')
+  })
+
+  for (const [what, file] of [
+    ['invalid UTF-8', () => bytesFile([0xff, 0xfe, 0x61])],
+    ['too large', () => new File(['a'.repeat(8193)], 'big.txt')],
+    ['empty', () => new File([], 'empty.txt')],
+  ] as const) {
+    it(`a failed load (${what}) never falls back to the typed value`, async () => {
+      const blocked = vi.fn()
+      const { handle, user } = setup(blocked)
+      await user.type(typed(), VALUE)
+      await user.upload(fileInput(), file())
+      await waitFor(() => expect(blocked).toHaveBeenLastCalledWith(true))
+      expect(screen.getByText('No value: type one or load another file.')).toBeInTheDocument()
+      expect(typed().value).toBe('')
+      expect(handle.current!.take()).toBe('')
+      // Still blocked after take(): only typing or a new load unblocks.
+      expect(blocked).toHaveBeenLastCalledWith(true)
+      await user.type(typed(), 'x')
+      expect(blocked).toHaveBeenLastCalledWith(false)
+      expect(handle.current!.take()).toBe('x')
+    })
+  }
+
+  it('a new file after a failed load unblocks', async () => {
+    const blocked = vi.fn()
+    const { handle, user } = setup(blocked)
+    await user.upload(fileInput(), bytesFile([0xff]))
+    await waitFor(() => expect(blocked).toHaveBeenLastCalledWith(true))
+    await user.upload(fileInput(), new File(['ok'], 'ok.txt'))
+    await screen.findByText('Loaded ok.txt (2 bytes)')
+    expect(blocked).toHaveBeenLastCalledWith(false)
+    expect(handle.current!.take()).toBe('ok')
   })
 
   it('ignores a read that finishes after unmount', async () => {

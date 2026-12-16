@@ -80,7 +80,7 @@ export function CreateSecretDialog({ gw, ws, open, onOpenChange }: CreateSecretD
 
 function CreateSecretForm({ gw, ws, onDone }: { gw: string; ws: string; onDone: () => void }) {
   const handle = useRef<SecretValueHandle>(null)
-  const [reading, setReading] = useState(false)
+  const [blocked, setBlocked] = useState(false)
   const [valueError, setValueError] = useState<string | null>(null)
   const { run, pending, error } = useValueSafeSubmit(secretErrorText)
   const {
@@ -96,6 +96,7 @@ function CreateSecretForm({ gw, ws, onDone }: { gw: string; ws: string; onDone: 
   const refreshUse = useWatch({ control, name: 'refreshUse' })
 
   const onValid = async (v: Values) => {
+    if (blocked) return
     const value = handle.current?.take() ?? ''
     if (!value) return setValueError('Enter a value.')
     if (utf8Bytes(value) > MAX_VALUE_BYTES)
@@ -127,7 +128,7 @@ function CreateSecretForm({ gw, ws, onDone }: { gw: string; ws: string; onDone: 
       submitLabel="Create secret"
       pending={pending}
       error={error}
-      submitDisabled={!refreshUse || reading}
+      submitDisabled={!refreshUse || blocked}
     >
       <FormField
         control={control}
@@ -203,7 +204,7 @@ function CreateSecretForm({ gw, ws, onDone }: { gw: string; ws: string; onDone: 
           id="secret-value"
           handleRef={handle}
           invalid={!!valueError}
-          onReadingChange={setReading}
+          onBlockedChange={setBlocked}
         />
         <FieldDescription>
           Up to {MAX_VALUE_BYTES} bytes, sent exactly as typed or loaded. It cannot be read back.
