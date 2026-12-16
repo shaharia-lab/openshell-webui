@@ -271,7 +271,8 @@ it also works while the gateway is down.
 > The block names the `openshell` CLI and the config directory of the machine that runs the
 > WebUI. When the WebUI cannot find `openshell` on its `PATH`, for example in the WebUI's
 > Docker image, the card says so and shows the CLI command to run on the machine you run `ssh`
-> on instead, with **Copy command**.
+> on instead, with **Copy command**. The card shows an error when either path contains
+> characters an SSH config cannot hold, such as a newline.
 
 CLI equivalent: `openshell sandbox ssh-config <name>`.
 

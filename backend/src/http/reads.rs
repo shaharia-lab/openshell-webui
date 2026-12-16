@@ -47,6 +47,8 @@ pub fn routes() -> Router<AppState> {
 const SSH_CONFIG_NEEDS_WORKSPACE: &str = "ssh-config needs the sandbox's workspace";
 const SSH_CONFIG_UNUSABLE_PATH: &str =
     "the OpenShell config path cannot be used in an SSH config: it contains '\"', '\\', \"${\" or a newline";
+const SSH_CONFIG_UNUSABLE_EXE: &str =
+    "the path of the openshell CLI cannot be used in an SSH config: it contains \"\\'\" or a newline";
 
 /// The CLI's `sandbox ssh-config` block. Makes no gateway call: the
 /// workspace is the one the browser's route names, as the CLI uses its
@@ -66,8 +68,12 @@ async fn ssh_config(
     let exe = tokio::task::spawn_blocking(|| crate::local::command::which("openshell")).await.ok().flatten();
     let cli_found = exe.is_some();
     let exe = exe.map_or_else(|| "openshell".to_owned(), |p| p.display().to_string());
-    let text = ssh_config::render(&exe, s.gateways.registry().dir(), &gateway.name, name, &workspace)
-        .map_err(|ssh_config::Error::UnusablePath| ApiError::internal(SSH_CONFIG_UNUSABLE_PATH))?;
+    let text = ssh_config::render(&exe, s.gateways.registry().dir(), &gateway.name, name, &workspace).map_err(|e| {
+        ApiError::internal(match e {
+            ssh_config::Error::UnusablePath => SSH_CONFIG_UNUSABLE_PATH,
+            ssh_config::Error::UnusableExe => SSH_CONFIG_UNUSABLE_EXE,
+        })
+    })?;
     Ok(Json(json!({
         "text": text,
         "cli_found": cli_found,

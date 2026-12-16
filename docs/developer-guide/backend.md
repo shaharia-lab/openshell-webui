@@ -84,7 +84,7 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/gw/{gw}/sandboxes/{name}/effective-policy` | `reads.rs` | Policy fields of `GetSandboxConfig` |
 | `GET /api/gw/{gw}/sandboxes/{name}/policy-history` | `reads.rs` | `ListSandboxPolicies` without bodies |
 | `GET /api/gw/{gw}/sandboxes/{name}/logs` | `reads.rs` | `GetSandboxLogs`; `n`, `source`, `level`, `since` |
-| `GET /api/gw/{gw}/sandboxes/{name}/ssh-config?workspace=` | `reads.rs` | `{text, cli_found, cli_command}`: the CLI's SSH config block. No gateway call; `*` is a 400 `ssh-config needs the sandbox's workspace` |
+| `GET /api/gw/{gw}/sandboxes/{name}/ssh-config?workspace=` | `reads.rs` | `{text, cli_found, cli_command}`: the CLI's SSH config block. No gateway call; `*` is a 400 `ssh-config needs the sandbox's workspace`; a config or CLI path that an SSH config cannot hold is a 500 with a fixed text |
 | `GET /api/gw/{gw}/sandboxes/{name}/watch` | `watch.rs` | SSE over `WatchSandbox` |
 | `GET /api/gw/{gw}/sandboxes/{name}/exec` | `terminal.rs` | WebSocket terminal |
 | `GET`, `DELETE /api/gw/{gw}/sandboxes/{name}/files?path=` | `files.rs` | List a directory, delete a path |

@@ -16,6 +16,10 @@ pub enum Error {
     /// or cut short (`"`, a newline, `${`, or `\` where it is not the
     /// separator).
     UnusablePath,
+    /// The executable's path holds a newline, which ends the `ProxyCommand`
+    /// line, or `\'`, which `ssh` can read as an escaped quote and then
+    /// refuses the whole file.
+    UnusableExe,
 }
 
 /// Shell-escapes a value for use inside a `ProxyCommand`.
@@ -57,6 +61,9 @@ pub fn pin_path(config_dir: &Path, gateway: &str, sandbox: &str, workspace: &str
 /// The CLI's SSH config block for a sandbox of a registered gateway.
 pub fn render(exe: &str, config_dir: &Path, gateway: &str, sandbox: &str, workspace: &str) -> Result<String, Error> {
     let pin = pin_path(config_dir, gateway, sandbox, workspace)?;
+    if exe.contains('\n') || exe.contains("\\'") {
+        return Err(Error::UnusableExe);
+    }
     // `ssh` expands `%` tokens in UserKnownHostsFile and ProxyCommand.
     let ssh_path = pin.display().to_string().replace('%', "%%");
     let esc = |v: &str| shell_escape(v).replace('%', "%%");
@@ -158,6 +165,13 @@ mod tests {
     }
 
     #[test]
+    fn unusable_exe_path_is_refused() {
+        for exe in ["/opt/a\nb/openshell", "/opt/a\n    ProxyCommand evil/openshell", "/opt/a\\'b/openshell"] {
+            assert_eq!(render(exe, Path::new("/c"), "my-gw", "demo", "beta"), Err(Error::UnusableExe), "{exe:?}");
+        }
+    }
+
+    #[test]
     fn gateway_names_are_flattened_to_one_directory() {
         let p = pin_path(Path::new("/c"), "a b", "demo", "beta").unwrap();
         assert_eq!(p, Path::new("/c/known_hosts/a_b/openshell-demo.beta"));
@@ -206,5 +220,32 @@ mod tests {
             )),
             "{proxy}"
         );
+    }
+
+    /// Every other special character reaches `ssh` unchanged, so it is not
+    /// refused.
+    #[cfg(unix)]
+    #[test]
+    fn ssh_parses_unusual_exe_paths() {
+        if crate::local::command::which("ssh").is_none() {
+            eprintln!("skipped: no ssh binary on PATH");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("ssh_config");
+        for part in ["a b", "50%", "o'brien", "a\"b", "a\\b", "a\rb", "a\tb", "a\u{1}b", "a #b", "${HOME}"] {
+            let exe = format!("/opt/{part}/openshell");
+            let text = render(&exe, Path::new("/c"), "my-gw", "demo", "beta").unwrap();
+            std::fs::write(&file, &text).unwrap();
+            let out = std::process::Command::new("ssh")
+                .arg("-F")
+                .arg(&file)
+                .args(["-G", "openshell-demo.beta"])
+                .output()
+                .unwrap();
+            let effective = String::from_utf8(out.stdout).unwrap();
+            let sent = text.lines().find_map(|l| l.strip_prefix("    ProxyCommand ")).unwrap();
+            assert!(effective.contains(&format!("\nproxycommand {sent}\n")), "{exe:?}\n{effective}");
+        }
     }
 }
