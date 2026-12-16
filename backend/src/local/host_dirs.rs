@@ -48,6 +48,9 @@ pub struct Listing {
 /// listing is marked truncated.
 const MAX_ENTRIES: usize = 2000;
 
+/// The one answer for any path outside the roots, whether or not it exists.
+pub const OUTSIDE_ROOTS: &str = "path is outside the allowed mount roots";
+
 impl HostDirs {
     /// Canonicalizes and deduplicates `roots`. A root that is missing or not
     /// a directory fails startup rather than being skipped. No roots means
@@ -140,9 +143,15 @@ impl HostDirs {
         if !self.is_enabled() {
             return Err(ApiError::forbidden("no host folders are configured for mounts"));
         }
-        let canon = std::fs::canonicalize(path).map_err(|e| io_error(e, path))?;
-        if !self.roots.iter().any(|r| canon.starts_with(r)) {
-            return Err(ApiError::forbidden(format!("{} is outside the allowed folders", path.display())));
+        let canon = match std::fs::canonicalize(path) {
+            Ok(canon) => canon,
+            // Decide containment before saying why it failed, so a path
+            // outside the roots gets the same answer whether it exists or not.
+            Err(e) if self.nearest_existing_inside(path) => return Err(io_error(e, path)),
+            Err(_) => return Err(ApiError::forbidden(OUTSIDE_ROOTS)),
+        };
+        if !self.inside(&canon) {
+            return Err(ApiError::forbidden(OUTSIDE_ROOTS));
         }
         let meta = std::fs::metadata(&canon).map_err(|e| io_error(e, path))?;
         if !meta.is_dir() {
@@ -150,11 +159,22 @@ impl HostDirs {
         }
         Ok(canon)
     }
+
+    fn inside(&self, canon: &Path) -> bool {
+        self.roots.iter().any(|r| canon.starts_with(r))
+    }
+
+    /// Whether the longest prefix of `path` that still resolves lies inside a
+    /// root. Resolution fails at the first component after that prefix, so
+    /// this says where the failure happened.
+    fn nearest_existing_inside(&self, path: &Path) -> bool {
+        path.ancestors().skip(1).find_map(|a| std::fs::canonicalize(a).ok()).is_some_and(|c| self.inside(&c))
+    }
 }
 
 fn io_error(e: std::io::Error, path: &Path) -> ApiError {
     match e.kind() {
-        ErrorKind::PermissionDenied => ApiError::forbidden(format!("{}: permission denied", path.display())),
+        ErrorKind::PermissionDenied => ApiError::forbidden(format!("{}: {e}", path.display())),
         ErrorKind::NotFound => ApiError::bad_request(format!("{} does not exist", path.display())),
         ErrorKind::NotADirectory => ApiError::bad_request(format!("{} is not a directory", path.display())),
         _ => ApiError::bad_request(format!("{}: {e}", path.display())),
@@ -250,7 +270,7 @@ mod tests {
     fn dotdot_is_resolved_and_rejected() {
         let f = fixture();
         fs::create_dir(f.root.join("a")).unwrap();
-        assert_eq!(status(f.dirs.list(&f.root.join("a/../../"))), StatusCode::FORBIDDEN);
+        outside(f.dirs.list(&f.root.join("a/../../")));
     }
 
     #[test]
@@ -261,8 +281,8 @@ mod tests {
         assert_eq!(names(&l), ["link"]);
         assert!(l.entries[0].symlink);
         assert_eq!(l.entries[0].path, s(&f.root.join("link")));
-        assert_eq!(status(f.dirs.list(&f.root.join("link"))), StatusCode::FORBIDDEN);
-        assert!(f.dirs.check(&f.root.join("link")).is_err());
+        outside(f.dirs.list(&f.root.join("link")));
+        outside(f.dirs.check(&f.root.join("link")));
     }
 
     #[test]
@@ -282,8 +302,8 @@ mod tests {
         fs::create_dir(t.join("WS")).unwrap();
         fs::create_dir(t.join("WS2")).unwrap();
         let dirs = HostDirs::new(&[t.join("WS")]).unwrap();
-        assert_eq!(status(dirs.list(&t.join("WS2"))), StatusCode::FORBIDDEN);
-        assert_eq!(status(dirs.check(&t.join("WS2"))), StatusCode::FORBIDDEN);
+        outside(dirs.list(&t.join("WS2")));
+        outside(dirs.check(&t.join("WS2")));
     }
 
     #[test]
@@ -308,6 +328,54 @@ mod tests {
             let l = f.dirs.list(&f.root).unwrap();
             assert!(!l.entries[0].readable);
             assert_eq!(status(f.dirs.list(&a)), StatusCode::FORBIDDEN);
+        }
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn outside(r: Result<impl Sized, ApiError>) {
+        match r {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => {
+                assert_eq!(e.status, StatusCode::FORBIDDEN);
+                assert_eq!(e.message, OUTSIDE_ROOTS);
+            }
+        }
+    }
+
+    #[test]
+    fn outside_paths_get_one_answer() {
+        let f = fixture();
+        fs::create_dir(f.outside.join("locked")).unwrap();
+        fs::create_dir(f.outside.join("locked/inner")).unwrap();
+        fs::set_permissions(f.outside.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        symlink(&f.outside, f.root.join("link")).unwrap();
+        let probes = [
+            f.outside.clone(),
+            f.outside.join("missing"),
+            f.outside.join("locked/inner"),
+            f.base.join("file.txt"),
+            f.root.join("../outside/missing"),
+            f.root.join("link/missing"),
+        ];
+        fs::write(f.base.join("file.txt"), "x").unwrap();
+        for p in &probes {
+            outside(f.dirs.list(p));
+            outside(f.dirs.check(p));
+        }
+        fs::set_permissions(f.outside.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn permission_denied_inside_root_carries_os_message() {
+        let f = fixture();
+        let a = f.root.join("a");
+        fs::create_dir_all(a.join("inner")).unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&a).is_err() {
+            let Err(e) = f.dirs.list(&a.join("inner")) else { panic!("expected an error") };
+            assert_eq!(e.status, StatusCode::FORBIDDEN);
+            let os = std::io::Error::from_raw_os_error(13).to_string();
+            assert_eq!(e.message, format!("{}: {os}", a.join("inner").display()));
         }
         fs::set_permissions(&a, fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -422,10 +490,8 @@ mod tests {
         let f = fixture();
         fs::rename(&f.root, f.base.join("moved")).unwrap();
         symlink(&f.outside, &f.root).unwrap();
-        let st = status(f.dirs.list(&f.root));
-        assert_ne!(st, StatusCode::INTERNAL_SERVER_ERROR);
-        let st = status(f.dirs.check(&f.root));
-        assert_ne!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        outside(f.dirs.list(&f.root));
+        outside(f.dirs.check(&f.root));
     }
 
     #[test]
