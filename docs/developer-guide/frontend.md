@@ -63,6 +63,8 @@ Import from `src` with the `@/` alias (`vite.config.ts`).
 
 Queries refetch on the interval the user picks in the header. `useSandboxes` and `useSandbox` poll every 2 seconds while a sandbox changes phase. The query client does not retry 4xx errors (`src/app/query-client.ts`).
 
+Writes whose request carries a value that must not stay in browser state (a secret value, argv, environment) use `submitValueSafe` / `useValueSafeSubmit` from `src/api/value-safe.ts`, not `useRpc` / `useMutation`, which keep the request in TanStack's mutation cache. Keep the value in a local variable or an uncontrolled input that the `clear()` callback empties, and show only `error`, which is fixed text (`safeErrorMessage` from `src/api/errors.ts`), never the gateway's message. The credential-refresh **Configure refresh** form (`features/providers/credential-refresh-sheet.tsx`) is the first user.
+
 ## Routing and navigation
 
 - Routes live in `src/app/routes.tsx`. Each page is lazy: `page(() => import('@/features/...'))`, and the module's default export is the page.

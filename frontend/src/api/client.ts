@@ -23,9 +23,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new ApiError(`Unexpected response (${res.status} ${res.statusText})`, res.status)
   }
-  const err = body as { error?: string; code?: string } | null
+  const err = body as { error?: string; code?: string; reason?: string } | null
   if (!res.ok || (err && typeof err === 'object' && 'error' in err && err.error)) {
-    throw new ApiError(err?.error || res.statusText, res.status, err?.code)
+    throw new ApiError(err?.error || res.statusText, res.status, err?.code, err?.reason)
   }
   return body as T
 }

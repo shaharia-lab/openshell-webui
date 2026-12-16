@@ -14,6 +14,16 @@ export const gateway: Gateway = {
   local: false,
 }
 
+/**
+ * A sandbox's /effective-policy answer as a gateway (0.1.12 and later) gives
+ * it for a YAML policy: GetSandboxConfig always sets the policy body and its
+ * source. `policyKind` needs both to report `yaml`.
+ */
+export const yamlEffectivePolicy = (policy: object = {}) => ({
+  policy,
+  policy_source: 'POLICY_SOURCE_SANDBOX',
+})
+
 let session: Session = { csrf_token: 'token-1', read_only: false }
 export const setSession = (s: Partial<Session>) => (session = { ...session, ...s })
 
@@ -46,6 +56,12 @@ export const defaultHandlers = [
   http.get('/api/gw/:gw/templates', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/services', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/info', () => HttpResponse.json({})),
+  http.get('/api/gw/:gw/sandboxes/:name/policy', () =>
+    HttpResponse.json({ revision: { version: 1, policy: {} } }),
+  ),
+  http.get('/api/gw/:gw/sandboxes/:name/effective-policy', () =>
+    HttpResponse.json(yamlEffectivePolicy()),
+  ),
 ]
 
 export const server = setupServer(...defaultHandlers)

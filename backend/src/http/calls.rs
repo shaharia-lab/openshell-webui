@@ -18,6 +18,7 @@ use crate::{
     error::{ApiError, ApiResult},
     redact, reflect,
     rpcs::{self, Access},
+    sensitive,
     state::AppState,
     validate,
     workspace::Workspace,
@@ -47,6 +48,8 @@ struct CallQuery {
 /// Runs one allowlisted gateway method. The body is the request in proto
 /// JSON; the server sets the workspace from `?workspace=` (or none with
 /// `?scope=platform`) and drops any `request_id` (see `reflect::clear_request_id`).
+/// For methods in `sensitive::SANITIZED`, body-parse errors and gateway errors
+/// carry fixed texts, in the response and the audit record alike.
 async fn call(
     State(s): State<AppState>,
     Path((gw, method_name)): Path<(String, String)>,
@@ -62,11 +65,10 @@ async fn call(
     let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
         json!({})
     } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| ApiError::bad_request(format!("invalid {method_name} request: {e}")))?
+        serde_json::from_slice(&body).map_err(|e| sensitive::body_error(&method_name, e))?
     };
-    let mut request = reflect::from_json(&method.input(), body)
-        .map_err(|e| ApiError::bad_request(format!("invalid {method_name} request: {}", e.message)))?;
+    let mut request =
+        reflect::from_json(&method.input(), body).map_err(|e| sensitive::body_error(&method_name, e.message))?;
     if redact::has_mask(&request) {
         return Err(ApiError::bad_request(format!(
             "request contains a redacted value ({}); enter the real secret or leave the field out",
@@ -89,6 +91,8 @@ async fn call(
 
     let timeout = if access == Access::Write { s.write_timeout } else { s.gateways.timeout() };
     let result = s.gateways.call(&gw, &method, request.clone(), timeout).await;
+    // Before the audit record, so the log and the response carry the same text.
+    let result = result.map_err(|e| sensitive::guard(&method_name, e));
     if access == Access::Write {
         let label =
             if platform { "platform" } else { q.workspace.as_deref().map(|_| workspace.label()).unwrap_or_default() };

@@ -93,9 +93,11 @@ refresh**, **Last refresh**, and any **Last error**, **Failure** or **Recovery**
 | Trash icon | Stops refreshing: deletes the refresh material; the current value stays until it expires | `openshell provider refresh delete` |
 
 Strategies offered: **OAuth2 refresh token**, **OAuth2 client credentials**, **Google service
-account JWT**, **AWS STS assume role**, **External updater** and **Static (no refresh)**.
+account JWT**, **AWS STS assume role**, **GitHub App installation**, **External updater** and
+**Static (no refresh)**.
 Material names depend on the strategy and profile, for example `refresh_token`, `client_id`
-or `role_arn`. Material values are stored as secrets.
+or `role_arn`. Material values are stored as secrets. The WebUI does not keep them: after
+**Save**, successful or not, the value fields are emptied, so retype them to try again.
 
 If no credential refreshes, the panel says so. Static credentials stay as entered until you
 update them.
