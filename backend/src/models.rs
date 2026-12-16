@@ -3,12 +3,15 @@
 //! endpoints only.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::proto::{
     api::ProviderProfile,
@@ -61,8 +64,9 @@ impl Default for Limits {
 /// allowlist is empty.
 pub struct ModelDiscovery {
     allow: Vec<SocketAddr>,
-    #[allow(dead_code)] // read by the fetch and lookup added below
     limits: Limits,
+    client: reqwest::Client,
+    cache: Mutex<Cache>,
 }
 
 impl ModelDiscovery {
@@ -72,7 +76,8 @@ impl ModelDiscovery {
 
     #[doc(hidden)]
     pub fn with_limits(allow: Vec<SocketAddr>, limits: Limits) -> Self {
-        Self { allow, limits }
+        let client = http_client(limits.fetch_timeout);
+        Self { allow, limits, client, cache: Mutex::default() }
     }
 
     /// Whether any endpoint is allowlisted.
@@ -312,6 +317,170 @@ fn segment_matches(glob: &str, s: &str) -> bool {
         }
     }
     rest.len() >= last.len() && rest.ends_with(last)
+}
+
+// ---------- fetch and cache ----------
+
+/// Largest `/v1/models` body read, in bytes.
+const MAX_BODY: usize = 1 << 20;
+
+/// The HTTP client for endpoint requests: no proxy (the proxy environment is
+/// ignored), no redirects, no cookies or credentials, bounded by `timeout`.
+fn http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .user_agent(concat!("openshell-webui/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("model discovery HTTP client")
+}
+
+impl Unreachable {
+    /// The reason as sent to the browser and written to the log.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Timeout => "timeout",
+            Self::BadResponse => "bad-response",
+            Self::TooLarge => "too-large",
+            Self::Busy => "busy",
+        }
+    }
+}
+
+/// Reads `GET http://{addr}/v1/models` within `timeout`. The log line
+/// carries only the address, a reason, the duration and the size: never
+/// the body or an error's text.
+async fn fetch(client: reqwest::Client, addr: SocketAddr, timeout: Duration) -> ProviderModelsResult {
+    let start = Instant::now();
+    let body = match tokio::time::timeout(timeout, read_body(&client, addr)).await {
+        Ok(body) => body,
+        Err(_) => Err(Unreachable::Timeout),
+    };
+    let bytes = body.as_ref().map_or(0, Vec::len);
+    let result = body.and_then(|b| parse_models(&b));
+    let reason = result.as_ref().err().map_or("ok", |r| r.as_str());
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::debug!(%addr, reason, elapsed_ms, bytes, "model discovery request");
+    match result {
+        Ok((server, models)) => ProviderModelsResult::Endpoint { server, models },
+        Err(reason) => ProviderModelsResult::Unreachable { reason },
+    }
+}
+
+async fn read_body(client: &reqwest::Client, addr: SocketAddr) -> Result<Vec<u8>, Unreachable> {
+    let mut resp = client
+        .get(format!("http://{addr}/v1/models"))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(classify)?;
+    if !resp.status().is_success() {
+        return Err(Unreachable::BadResponse);
+    }
+    if resp.content_length().is_some_and(|n| n > MAX_BODY as u64) {
+        return Err(Unreachable::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(classify)? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err(Unreachable::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn classify(e: reqwest::Error) -> Unreachable {
+    if e.is_timeout() {
+        Unreachable::Timeout
+    } else if e.is_connect() {
+        Unreachable::Refused
+    } else {
+        Unreachable::BadResponse
+    }
+}
+
+/// The result of a spawned fetch; a panic counts as a bad response.
+fn outcome(joined: Result<ProviderModelsResult, tokio::task::JoinError>) -> ProviderModelsResult {
+    joined.unwrap_or(ProviderModelsResult::Unreachable { reason: Unreachable::BadResponse })
+}
+
+/// A completed fetch and when it completed; `None` while in flight.
+type Slot = Option<(Instant, ProviderModelsResult)>;
+
+struct Entry {
+    rx: watch::Receiver<Slot>,
+    last_used: u64,
+}
+
+impl Entry {
+    fn completed_at(&self) -> Option<Instant> {
+        self.rx.borrow().as_ref().map(|(at, _)| *at)
+    }
+}
+
+/// Endpoint responses by address. Only responses are cached; providers,
+/// profiles and the allowlist are checked fresh on every lookup.
+#[derive(Default)]
+struct Cache {
+    entries: HashMap<SocketAddr, Entry>,
+    /// Use counter for LRU eviction.
+    tick: u64,
+}
+
+impl ModelDiscovery {
+    /// The models at `addr`, from a response at most `cache_ttl` old.
+    /// Concurrent callers share one request. The request runs in its own
+    /// task, so it completes its entry even when every caller gives up.
+    #[allow(dead_code)] // called by `lookup`, added with the route
+    pub(crate) async fn fetch_cached(&self, addr: SocketAddr) -> ProviderModelsResult {
+        let mut rx = {
+            let mut cache = self.cache.lock().expect("model cache lock poisoned");
+            let now = Instant::now();
+            let ttl = self.limits.cache_ttl;
+            let expired = |e: &Entry| e.completed_at().is_some_and(|at| now.duration_since(at) >= ttl);
+            if cache.entries.get(&addr).is_some_and(expired) {
+                cache.entries.remove(&addr);
+            }
+            cache.tick += 1;
+            let tick = cache.tick;
+            if let Some(entry) = cache.entries.get_mut(&addr) {
+                entry.last_used = tick;
+                entry.rx.clone()
+            } else {
+                if cache.entries.len() >= self.limits.cache_cap {
+                    cache.entries.retain(|_, e| !expired(e));
+                }
+                if cache.entries.len() >= self.limits.cache_cap {
+                    let lru = cache
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| e.completed_at().is_some())
+                        .min_by_key(|(_, e)| e.last_used)
+                        .map(|(a, _)| *a);
+                    match lru {
+                        Some(a) => cache.entries.remove(&a),
+                        None => return ProviderModelsResult::Unreachable { reason: Unreachable::Busy },
+                    };
+                }
+                let (tx, rx) = watch::channel(None);
+                cache.entries.insert(addr, Entry { rx: rx.clone(), last_used: tick });
+                let (client, timeout) = (self.client.clone(), self.limits.fetch_timeout);
+                tokio::spawn(async move {
+                    let result = outcome(tokio::spawn(fetch(client, addr, timeout)).await);
+                    tx.send_replace(Some((Instant::now(), result)));
+                });
+                rx
+            }
+        };
+        match rx.wait_for(Option::is_some).await {
+            Ok(slot) => slot.as_ref().map(|(_, r)| r.clone()),
+            Err(_) => None,
+        }
+        .unwrap_or(ProviderModelsResult::Unreachable { reason: Unreachable::BadResponse })
+    }
 }
 
 #[cfg(test)]
@@ -707,5 +876,464 @@ mod tests {
         for glob in ["/v1/m?dels", "/v1/[a]", "/v1/{a,b}", "/v1/a\\b"] {
             assert_eq!(path_glob_matches(glob, "/v1/models"), None, "{glob}");
         }
+    }
+
+    // ---------- fetch and cache ----------
+
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        },
+        time::Duration,
+    };
+
+    use axum::{Router, body::Body, http::HeaderMap, response::IntoResponse, routing::get};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::watch,
+    };
+
+    fn loaded() -> ProviderModelsResult {
+        let (server, models) = parse_models(SINGLE.as_bytes()).unwrap();
+        ProviderModelsResult::Endpoint { server, models }
+    }
+
+    fn unreachable(reason: Unreachable) -> ProviderModelsResult {
+        ProviderModelsResult::Unreachable { reason }
+    }
+
+    /// Serves `router` on loopback and counts every request.
+    async fn serve(router: Router) -> (SocketAddr, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let router = router.layer(tower::util::MapRequestLayer::new(move |req: axum::extract::Request| {
+            counter.fetch_add(1, SeqCst);
+            req
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (addr, hits)
+    }
+
+    /// A latch handlers wait on until the test releases it.
+    #[derive(Clone)]
+    struct Gate(watch::Sender<bool>);
+
+    impl Gate {
+        fn new() -> Self {
+            Self(watch::channel(false).0)
+        }
+
+        fn release(&self) {
+            self.0.send_replace(true);
+        }
+
+        async fn wait(&self) {
+            let mut rx = self.0.subscribe();
+            let _ = rx.wait_for(|open| *open).await;
+        }
+    }
+
+    fn single() -> Router {
+        Router::new().route("/v1/models", get(|| async { SINGLE }))
+    }
+
+    fn gated(gate: Gate) -> Router {
+        Router::new().route(
+            "/v1/models",
+            get(move || {
+                let gate = gate.clone();
+                async move {
+                    gate.wait().await;
+                    SINGLE
+                }
+            }),
+        )
+    }
+
+    async fn wait_until(hits: &AtomicUsize, n: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hits.load(SeqCst) < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("requests did not arrive");
+    }
+
+    fn discovery(limits: Limits) -> Arc<ModelDiscovery> {
+        Arc::new(ModelDiscovery::with_limits(vec![], limits))
+    }
+
+    async fn fetch_once(addr: SocketAddr) -> ProviderModelsResult {
+        fetch(http_client(Duration::from_secs(2)), addr, Duration::from_secs(2)).await
+    }
+
+    #[tokio::test]
+    async fn fetches_and_parses() {
+        let seen: Arc<Mutex<Option<HeaderMap>>> = Arc::default();
+        let record = seen.clone();
+        let router = Router::new().route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                *record.lock().unwrap() = Some(headers);
+                async { SINGLE }
+            }),
+        );
+        let (addr, _) = serve(router).await;
+        assert_eq!(fetch_once(addr).await, loaded());
+        let headers = seen.lock().unwrap().take().unwrap();
+        assert!(headers.get("authorization").is_none());
+        assert!(headers.get("cookie").is_none());
+        assert_eq!(headers["accept"], "application/json");
+    }
+
+    #[tokio::test]
+    async fn non_2xx_and_non_json_are_bad_response() {
+        let router = Router::new()
+            .route("/v1/models", get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, SINGLE) }));
+        let (addr, _) = serve(router).await;
+        assert_eq!(fetch_once(addr).await, unreachable(Unreachable::BadResponse));
+        let (addr, _) = serve(Router::new().route("/v1/models", get(|| async { "<html>" }))).await;
+        assert_eq!(fetch_once(addr).await, unreachable(Unreachable::BadResponse));
+    }
+
+    #[tokio::test]
+    async fn redirect_not_followed() {
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let counter = ok_hits.clone();
+        let router = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { (axum::http::StatusCode::FOUND, [("location", "/ok")]).into_response() }),
+            )
+            .route(
+                "/ok",
+                get(move || {
+                    counter.fetch_add(1, SeqCst);
+                    async { SINGLE }
+                }),
+            );
+        let (addr, _) = serve(router).await;
+        assert_eq!(fetch_once(addr).await, unreachable(Unreachable::BadResponse));
+        assert_eq!(ok_hits.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_too_large() {
+        let streamed = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                let chunks = (0..32).map(|_| Ok::<_, std::io::Error>(vec![b' '; 64 * 1024]));
+                Body::from_stream(futures::stream::iter(chunks))
+            }),
+        );
+        let (addr, _) = serve(streamed).await;
+        assert_eq!(fetch_once(addr).await, unreachable(Unreachable::TooLarge));
+
+        let declared = Router::new().route("/v1/models", get(|| async { vec![b' '; MAX_BODY + 1] }));
+        let (addr, _) = serve(declared).await;
+        assert_eq!(fetch_once(addr).await, unreachable(Unreachable::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn slow_endpoint_times_out() {
+        let router = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                SINGLE
+            }),
+        );
+        let (addr, _) = serve(router).await;
+        let timeout = Duration::from_millis(200);
+        assert_eq!(fetch(http_client(timeout), addr, timeout).await, unreachable(Unreachable::Timeout));
+    }
+
+    #[tokio::test]
+    async fn closed_port_is_refused() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert_eq!(fetch_once(addr).await, unreachable(Unreachable::Refused));
+    }
+
+    /// A raw server that answers the first request with `reply` and closes.
+    async fn raw_server(reply: &'static [u8]) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn malformed_http_is_bad_response() {
+        let addr = raw_server(b"garbage\r\n\r\n").await;
+        assert_eq!(fetch_once(addr).await, unreachable(Unreachable::BadResponse));
+    }
+
+    #[tokio::test]
+    async fn tls_only_server_is_bad_response() {
+        let addr = raw_server(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46]).await;
+        assert_eq!(fetch_once(addr).await, unreachable(Unreachable::BadResponse));
+    }
+
+    #[tokio::test]
+    async fn same_address_is_fetched_once_and_expires() {
+        let gate = Gate::new();
+        let (addr, hits) = serve(gated(gate.clone())).await;
+        let d = discovery(Limits { cache_ttl: Duration::from_millis(300), ..Limits::default() });
+        let waiters = futures::future::join_all((0..20).map(|_| d.fetch_cached(addr)));
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            gate.release();
+        };
+        let (results, ()) = tokio::join!(waiters, release);
+        assert!(results.iter().all(|r| *r == loaded()));
+        assert_eq!(hits.load(SeqCst), 1);
+        // The TTL counts from completion, not from the first request.
+        assert_eq!(d.fetch_cached(addr).await, loaded());
+        assert_eq!(hits.load(SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(d.fetch_cached(addr).await, loaded());
+        assert_eq!(hits.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn in_flight_entries_are_never_evicted() {
+        let gate = Gate::new();
+        let (a, a_hits) = serve(gated(gate.clone())).await;
+        let d = discovery(Limits { cache_cap: 2, ..Limits::default() });
+        let first = tokio::spawn({
+            let d = d.clone();
+            async move { d.fetch_cached(a).await }
+        });
+        wait_until(&a_hits, 1).await;
+        for _ in 0..3 {
+            let (other, _) = serve(single()).await;
+            assert_eq!(d.fetch_cached(other).await, loaded());
+        }
+        let second = tokio::spawn({
+            let d = d.clone();
+            async move { d.fetch_cached(a).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.release();
+        assert_eq!(first.await.unwrap(), loaded());
+        assert_eq!(second.await.unwrap(), loaded());
+        assert_eq!(a_hits.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn full_cache_of_in_flight_entries_is_busy() {
+        let gate = Gate::new();
+        let (a, a_hits) = serve(gated(gate.clone())).await;
+        let (b, b_hits) = serve(single()).await;
+        let d = discovery(Limits { cache_cap: 1, ..Limits::default() });
+        let waiter = tokio::spawn({
+            let d = d.clone();
+            async move { d.fetch_cached(a).await }
+        });
+        wait_until(&a_hits, 1).await;
+        assert_eq!(d.fetch_cached(b).await, unreachable(Unreachable::Busy));
+        assert_eq!(b_hits.load(SeqCst), 0);
+        gate.release();
+        assert_eq!(waiter.await.unwrap(), loaded());
+    }
+
+    #[tokio::test]
+    async fn cancelled_initiator_does_not_strand_the_entry() {
+        let gate = Gate::new();
+        let (a, hits) = serve(gated(gate.clone())).await;
+        let d = discovery(Limits::default());
+        let initiator = tokio::spawn({
+            let d = d.clone();
+            async move { d.fetch_cached(a).await }
+        });
+        wait_until(&hits, 1).await;
+        initiator.abort();
+        gate.release();
+        assert_eq!(d.fetch_cached(a).await, loaded());
+        assert_eq!(hits.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn all_waiters_cancelled_still_completes() {
+        let gate = Gate::new();
+        let (a, hits) = serve(gated(gate.clone())).await;
+        let d = discovery(Limits::default());
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let d = d.clone();
+                tokio::spawn(async move { d.fetch_cached(a).await })
+            })
+            .collect();
+        wait_until(&hits, 1).await;
+        waiters.iter().for_each(|w| w.abort());
+        gate.release();
+        assert_eq!(d.fetch_cached(a).await, loaded());
+        assert_eq!(hits.load(SeqCst), 1);
+    }
+
+    /// A gated endpoint that records how many requests it handles at once.
+    async fn counting_endpoint(gate: Gate) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (now, max) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (n, m) = (now.clone(), max.clone());
+        let router = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let (gate, n, m) = (gate.clone(), n.clone(), m.clone());
+                async move {
+                    m.fetch_max(n.fetch_add(1, SeqCst) + 1, SeqCst);
+                    gate.wait().await;
+                    n.fetch_sub(1, SeqCst);
+                    SINGLE
+                }
+            }),
+        );
+        let (addr, hits) = serve(router).await;
+        (addr, hits, max)
+    }
+
+    #[tokio::test]
+    async fn cancelled_lookups_never_exceed_one_fetch_per_endpoint() {
+        let gate = Gate::new();
+        let mut endpoints = Vec::new();
+        for _ in 0..3 {
+            endpoints.push(counting_endpoint(gate.clone()).await);
+        }
+        let d = discovery(Limits::default());
+        for _round in 0..2 {
+            let waiters: Vec<_> = endpoints
+                .iter()
+                .flat_map(|(addr, ..)| std::iter::repeat_n(*addr, 10))
+                .map(|addr| {
+                    let d = d.clone();
+                    tokio::spawn(async move { d.fetch_cached(addr).await })
+                })
+                .collect();
+            for (_, hits, _) in &endpoints {
+                wait_until(hits, 1).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waiters.iter().for_each(|w| w.abort());
+        }
+        let total: usize = endpoints.iter().map(|(_, _, max)| max.load(SeqCst)).sum();
+        assert!(total <= 3, "{total} concurrent requests");
+        assert!(endpoints.iter().all(|(_, _, max)| max.load(SeqCst) == 1));
+        gate.release();
+        for (addr, hits, _) in &endpoints {
+            assert_eq!(d.fetch_cached(*addr).await, loaded());
+            assert_eq!(hits.load(SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_with_a_full_cache_is_not_permanently_busy() {
+        let (a, a_hits) = serve(gated(Gate::new())).await;
+        let (b, _) = serve(single()).await;
+        let d = discovery(Limits { cache_cap: 1, fetch_timeout: Duration::from_millis(200), ..Limits::default() });
+        let waiter = tokio::spawn({
+            let d = d.clone();
+            async move { d.fetch_cached(a).await }
+        });
+        wait_until(&a_hits, 1).await;
+        waiter.abort();
+        assert_eq!(d.fetch_cached(b).await, unreachable(Unreachable::Busy));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(d.fetch_cached(b).await, loaded());
+    }
+
+    #[tokio::test]
+    async fn a_panicking_fetch_is_bad_response() {
+        let joined = tokio::spawn(async { panic!("boom") }).await;
+        assert_eq!(outcome(joined), unreachable(Unreachable::BadResponse));
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::io::Write::write(&mut *self.0.lock().unwrap(), buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs one ignored test of this module in a child process, with `env`.
+    fn run_child(test: &str, env: &[(&str, &str)], remove: &[&str]) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test, "--ignored", "--test-threads=1"]);
+        env.iter().for_each(|(k, v)| {
+            cmd.env(k, v);
+        });
+        remove.iter().for_each(|k| {
+            cmd.env_remove(k);
+        });
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// In its own process: tracing's per-callsite interest cache is global,
+    /// and tests on other threads race with a thread-local subscriber.
+    #[test]
+    fn logs_carry_no_endpoint_text() {
+        run_child("models::tests::logs_child", &[], &[]);
+    }
+
+    #[test]
+    #[ignore = "run by logs_carry_no_endpoint_text"]
+    fn logs_child() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (a, b) = rt.block_on(async {
+            let failing = Router::new()
+                .route("/v1/models", get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "MARKER-7f3a") }));
+            let invalid = Router::new().route("/v1/models", get(|| async { r#"{"data": MARKER-7f3a"# }));
+            let (a, _) = serve(failing).await;
+            let (b, _) = serve(invalid).await;
+            assert_eq!(fetch_once(a).await, unreachable(Unreachable::BadResponse));
+            assert_eq!(fetch_once(b).await, unreachable(Unreachable::BadResponse));
+            (a, b)
+        });
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("bad-response"), "{text}");
+        assert!(text.contains(&a.to_string()) && text.contains(&b.to_string()), "{text}");
+        assert!(!text.contains("MARKER-7f3a"), "{text}");
+    }
+
+    /// `std::env::set_var` is `unsafe` under edition 2024 and the crate
+    /// forbids `unsafe_code`, so the proxy variables go to a child process.
+    #[test]
+    fn proxy_env_is_ignored() {
+        let proxy = "http://127.0.0.1:9";
+        let env = [("HTTP_PROXY", proxy), ("http_proxy", proxy), ("ALL_PROXY", proxy), ("all_proxy", proxy)];
+        run_child("models::tests::proxy_env_child", &env, &["NO_PROXY", "no_proxy"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "run by proxy_env_is_ignored"]
+    async fn proxy_env_child() {
+        let (addr, _) = serve(single()).await;
+        assert_eq!(fetch_once(addr).await, loaded());
     }
 }
