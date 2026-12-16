@@ -48,7 +48,7 @@ each failed sandbox with the gateway's message.
 To remove a whole fleet, filter by its label (such as `fleet=agent`), select all, then
 **Delete**.
 - The **⋯** menu on each row has **Open terminal**, **View logs**, the lifecycle actions for the
-  sandbox's phase (**Suspend** and **Stop**, **Resume** and **Start**, **Start**, or **Stop**), and
+  sandbox's phase (**Suspend** and **Stop**, **Resume** and **Start**, **Start** and **Edit**, or **Stop**), and
   **Delete**. There is no bulk Suspend or Resume.
 
 CLI equivalent: `openshell sandbox list` (add `--all-workspaces` for every workspace, and
