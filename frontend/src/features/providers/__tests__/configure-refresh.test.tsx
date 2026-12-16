@@ -540,6 +540,92 @@ describe('Configure refresh with workspace secrets', () => {
       expect(screen.getByRole('button', { name: 'Remove secret material 1' })).toBeInTheDocument()
     })
 
+    it('offers no stale secrets and refuses a stale pick after the list fails', async () => {
+      const seen = setup({ secrets: { team: [secret('ok', [TOKEN_URL])] } })
+      const { client } = renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await addSecretRow(user, 'client_secret')
+      await user.click((await openPicker(user))[0])
+      server.use(
+        http.get('/api/gw/:gw/secrets', () =>
+          HttpResponse.json({ error: 'x', code: 'PermissionDenied' }, { status: 403 }),
+        ),
+      )
+      await act(() => client.refetchQueries({ queryKey: ['gw'] }))
+      await screen.findByText(/You don't have permission|denied|access/i)
+      await user.click(screen.getByRole('combobox', { name: 'Secret for material 1' }))
+      await new Promise((r) => setTimeout(r, 50))
+      expect(screen.queryAllByRole('option')).toHaveLength(0)
+      await user.keyboard('{Escape}')
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      expect(
+        await screen.findByText(
+          'The secret list could not be loaded, so ok cannot be checked. Remove this row or try again later.',
+        ),
+      ).toBeInTheDocument()
+      expect(seen.configures).toHaveLength(0)
+    })
+
+    it('treats compatibility as unknown after the profile refetch fails', async () => {
+      const seen = setup({
+        profile: { tokenUrl: TOKEN_URL },
+        secrets: { team: [secret('other', ['https://other.example.test/token'])] },
+      })
+      const { client } = renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await addSecretRow(user, 'client_secret')
+      await screen.findByText(new RegExp(`disabled unless they allow ${TOKEN_URL}`))
+      server.use(
+        http.post('/api/gw/:gw/call/GetProviderProfile', () =>
+          HttpResponse.json({ error: 'x', code: 'PermissionDenied' }, { status: 403 }),
+        ),
+      )
+      await act(() => client.refetchQueries({ queryKey: ['gw'] }))
+      await waitFor(() => expect(screen.queryByText(/disabled unless they allow/)).toBeNull())
+      const options = await openPicker(user)
+      expect(optionNames(options)).toEqual(['other'])
+      expect(options[0]).not.toHaveAttribute('aria-disabled', 'true')
+      await user.click(options[0])
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(seen.configures).toHaveLength(1))
+      expect(seen.configures[0]).toMatchObject({ material_secrets: { client_secret: 'other' } })
+    })
+
+    it('never uses a cached profile for a provider whose profile query is disabled', async () => {
+      // "team/gh" loads the team-scoped profile; "other/gh" names the team
+      // scope too, an invalid cross-workspace reference: its query is disabled.
+      setup({
+        providers: [provider('team'), provider('other', 'team')],
+        profile: { tokenUrl: TOKEN_URL },
+        secrets: {
+          team: [secret('ok', [TOKEN_URL])],
+          other: [secret('x', ['https://x.example.test/token'])],
+        },
+      })
+      renderApp(<ProvidersPage />, { route: '/providers' })
+      act(() => usePreferences.setState({ workspace: ALL_WORKSPACES }))
+      const user = userEvent.setup()
+      await openConfigure(user, 0)
+      await addSecretRow(user, 'client_secret')
+      await screen.findByText(new RegExp(`disabled unless they allow ${TOKEN_URL}`))
+      await user.keyboard('{Escape}')
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: 'Configure credential refresh' })).toBeNull(),
+      )
+      await user.keyboard('{Escape}')
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: /Credential refresh/ })).toBeNull(),
+      )
+      await openConfigure(user, 1)
+      await addSecretRow(user, 'client_secret')
+      const options = await openPicker(user)
+      expect(optionNames(options)).toEqual(['x'])
+      expect(options[0]).not.toHaveAttribute('aria-disabled', 'true')
+      expect(screen.queryByText(/disabled unless they allow/)).toBeNull()
+    })
+
     it('still lets the gateway decide when compatibility is unknown', async () => {
       const seen = setup({ secrets: { team: [secret('other', ['https://o.test/t'])] } })
       renderApp(<ProvidersPage />, { route: '/providers' })

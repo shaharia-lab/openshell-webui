@@ -125,13 +125,14 @@ export function secretCompatibility(
 
 /**
  * Picked secrets that would be refused now: no longer listed or no longer
- * refresh-eligible, or not allowed for a known token endpoint. `listed`
- * undefined (not loaded) checks nothing; unknown compatibility passes and the
- * gateway decides.
+ * refresh-eligible, or not allowed for a known token endpoint. `listed` is the
+ * last successful list; `'failed'` (the list query is in error, cached data
+ * included) refuses every pick, as none can be checked; undefined (not loaded
+ * yet) checks nothing. Unknown compatibility passes and the gateway decides.
  */
 export function secretMaterialProblems(
   v: RefreshFormValues,
-  listed: pb.Secret[] | undefined,
+  listed: pb.Secret[] | 'failed' | undefined,
   profile: pb.ProviderProfile | undefined,
 ): { index: number; message: string }[] {
   if (!listed) return []
@@ -139,6 +140,13 @@ export function secretMaterialProblems(
   const problems: { index: number; message: string }[] = []
   v.secretMaterial.forEach((r, index) => {
     if (!r.secret) return
+    if (listed === 'failed') {
+      problems.push({
+        index,
+        message: `The secret list could not be loaded, so ${r.secret} cannot be checked. Remove this row or try again later.`,
+      })
+      return
+    }
     const s = listed.find((x) => x.metadata?.name === r.secret)
     if (!s || !isRefreshEligible(s))
       problems.push({

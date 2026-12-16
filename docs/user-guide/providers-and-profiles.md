@@ -117,11 +117,15 @@ provider from its next refresh.
   - A `token_url` material key does not change the endpoint.
 
   In every other case (GitHub App installations, AWS STS, a templated or missing URL, a
-  `tenant_id` taken from a secret, a profile the WebUI cannot read) every listed secret can be
-  picked and the gateway decides.
+  `tenant_id` taken from a secret, a profile the WebUI cannot read or could not reload) every
+  listed secret can be picked and the gateway decides.
+- If the secret list cannot be loaded (for example after you lose access), no secret is
+  offered, not even ones listed before.
 - **Save** checks the picked secrets again: a secret that was deleted, lost its allowed
   endpoints, or is not allowed for the endpoint known now is refused on its row before
-  anything is sent.
+  anything is sent. While the secret list cannot be loaded, every picked secret is refused on
+  its row: "The secret list could not be loaded, so <name> cannot be checked." Remove the row
+  or try again later.
 - Each material key comes from one source: "A material key comes from either a value or a
   secret, not both" and "Each secret-backed material key can appear once" are refused in the
   form.

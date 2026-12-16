@@ -319,8 +319,13 @@ function ConfigureForm({
   const name = provider.metadata?.name ?? ''
   const secrets = useSecrets(gw, ws)
   const profile = useProviderProfileFor(gw, provider)
-  // Only the provider's own profile counts; anything unresolved means "unknown".
-  const resolved = profile.data?.profile?.id === provider.type ? profile.data?.profile : undefined
+  // Only the provider's own profile, from an enabled query whose last fetch
+  // succeeded, counts: cached data after a failed refetch, or under a disabled
+  // query's key, is "unknown".
+  const resolved =
+    profile.isEnabled && profile.isSuccess && profile.data.profile?.id === provider.type
+      ? profile.data.profile
+      : undefined
   // Material values go through the value-safe path: never into a mutation's variables.
   const { run, pending, error } = useValueSafeSubmit(refreshErrorText)
   const {
@@ -347,7 +352,12 @@ function ConfigureForm({
     // or material changed): check them against what is known now. Unknown
     // compatibility still passes; the gateway decides.
     // A successful list may omit the empty repeated field: that is known empty.
-    const listed = secrets.isSuccess ? (secrets.data.secrets ?? []) : undefined
+    // A failed one (cached data included) can check nothing: picks are refused.
+    const listed = secrets.isSuccess
+      ? (secrets.data.secrets ?? [])
+      : secrets.isError
+        ? 'failed'
+        : undefined
     const problems = secretMaterialProblems(v, listed, resolved)
     if (problems.length) {
       for (const p of problems)
@@ -456,7 +466,9 @@ function SecretMaterial({
     material: material ?? [],
     secretMaterial: secretMaterial ?? [],
   })
-  const eligible = (secrets.data?.secrets ?? []).filter(isRefreshEligible)
+  // Only a successful list offers secrets: data cached before a failed refetch
+  // (e.g. permission lost) is never offered.
+  const eligible = secrets.isSuccess ? (secrets.data.secrets ?? []).filter(isRefreshEligible) : []
   const options = eligible
     .map((s) => {
       const name = s.metadata?.name ?? ''
@@ -470,7 +482,7 @@ function SecretMaterial({
   let status: React.ReactNode = null
   if (secrets.error) {
     status = <p className="text-sm text-muted-foreground">{secretErrorMessage(secrets.error)}</p>
-  } else if (!secrets.data) {
+  } else if (!secrets.isSuccess) {
     status = <p className="text-sm text-muted-foreground">Loading secrets…</p>
   } else if (!eligible.length) {
     status = (
@@ -558,7 +570,7 @@ function SecretMaterial({
         refresh endpoints are listed.
       </FieldDescription>
       {content}
-      {secrets.data && eligible.length > 0 && (
+      {eligible.length > 0 && (
         <Button
           type="button"
           variant="outline"
