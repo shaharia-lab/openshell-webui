@@ -12,6 +12,7 @@ import {
   effectiveTokenEndpoint,
   materialKeyProblems,
   secretCompatibility,
+  secretMaterialProblems,
   type RefreshFormValues,
 } from './refresh-request'
 import { STRATEGIES } from './refresh-strategies'
@@ -42,6 +43,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import type { Provider } from '@/gen/datamodel'
+import type { ProviderProfile } from '@/gen/openshell'
 import { enumLabel, formatDateTime } from '@/lib/format'
 import { CONFIG_KEY_RE, configRowsSchema } from '@/lib/validation'
 
@@ -314,6 +316,10 @@ function ConfigureForm({
   onDone: () => void
 }) {
   const name = provider.metadata?.name ?? ''
+  const secrets = useSecrets(gw, ws)
+  const profile = useProviderProfileFor(gw, provider)
+  // Only the provider's own profile counts; anything unresolved means "unknown".
+  const resolved = profile.data?.profile?.id === provider.type ? profile.data?.profile : undefined
   // Material values go through the value-safe path: never into a mutation's variables.
   const { run, pending, error } = useValueSafeSubmit(secretErrorText)
   const {
@@ -321,6 +327,7 @@ function ConfigureForm({
     handleSubmit,
     getValues,
     setValue,
+    setError,
     formState: { errors },
   } = useForm<ConfigureValues>({
     resolver: zodResolver(configureSchema),
@@ -335,6 +342,15 @@ function ConfigureForm({
   const clearMaterial = () =>
     getValues('material').forEach((_, i) => setValue(`material.${i}.value`, ''))
   const onValid = async (v: RefreshFormValues) => {
+    // Picks may have gone stale since they were made (list refetched, credential
+    // or material changed): check them against what is known now. Unknown
+    // compatibility still passes; the gateway decides.
+    const problems = secretMaterialProblems(v, secrets.data?.secrets, resolved)
+    if (problems.length) {
+      for (const p of problems)
+        setError(`secretMaterial.${p.index}.secret`, { message: p.message }, { shouldFocus: true })
+      return
+    }
     const ok = await run(async (qc) => {
       await submitValueSafe(qc, gw, ws, 'ConfigureProviderRefresh', buildRefreshRequest(name, v))
     }, clearMaterial)
@@ -395,7 +411,7 @@ function ConfigureForm({
           valuePlaceholder="value"
         />
       </FieldSet>
-      <SecretMaterial gw={gw} ws={ws} provider={provider} control={control} />
+      <SecretMaterial secrets={secrets} profile={resolved} control={control} />
       {/* Key collisions are reported on the whole list (field-array root). */}
       {(errors.secretMaterial?.root?.message ?? errors.secretMaterial?.message) && (
         <p className="text-sm text-destructive">
@@ -417,26 +433,21 @@ function ConfigureForm({
 
 /** "Material from workspace secrets": key + secret rows from the provider's workspace. */
 function SecretMaterial({
-  gw,
-  ws,
-  provider,
+  secrets,
+  profile,
   control,
 }: {
-  gw: string
-  ws: string
-  provider: Provider
+  secrets: ReturnType<typeof useSecrets>
+  /** The provider's own resolved profile, or undefined when unknown. */
+  profile: ProviderProfile | undefined
   control: Control<ConfigureValues>
 }) {
-  const secrets = useSecrets(gw, ws)
-  const profile = useProviderProfileFor(gw, provider)
   const { fields, append, remove } = useFieldArray({ control, name: 'secretMaterial' })
   const [key, material, secretMaterial] = useWatch({
     control,
     name: ['key', 'material', 'secretMaterial'],
   })
-  // Only the provider's own profile counts; anything unresolved means "unknown".
-  const resolved = profile.data?.profile?.id === provider.type ? profile.data?.profile : undefined
-  const endpoint = effectiveTokenEndpoint(resolved, key, {
+  const endpoint = effectiveTokenEndpoint(profile, key, {
     material: material ?? [],
     secretMaterial: secretMaterial ?? [],
   })
@@ -451,13 +462,13 @@ function SecretMaterial({
     })
     .sort((a, b) => Number(!!a.disabled) - Number(!!b.disabled))
 
-  let content: React.ReactNode
+  let status: React.ReactNode = null
   if (secrets.error) {
-    content = <p className="text-sm text-muted-foreground">{secretErrorMessage(secrets.error)}</p>
+    status = <p className="text-sm text-muted-foreground">{secretErrorMessage(secrets.error)}</p>
   } else if (!secrets.data) {
-    content = <p className="text-sm text-muted-foreground">Loading secrets…</p>
+    status = <p className="text-sm text-muted-foreground">Loading secrets…</p>
   } else if (!eligible.length) {
-    content = (
+    status = (
       <p className="text-sm text-muted-foreground">
         No secret in this workspace can be used for refresh. Create one with allowed refresh
         endpoints on the{' '}
@@ -467,70 +478,72 @@ function SecretMaterial({
         .
       </p>
     )
-  } else {
-    content = (
-      <div className="space-y-2">
-        {endpoint && (
-          <FieldDescription>
-            Secrets are disabled unless they allow {endpoint}, the token endpoint of this
-            credential. The gateway has the final say; the OpenShell CLI remains available.
-          </FieldDescription>
-        )}
-        {fields.map((f, i) => (
-          <div key={f.id} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] gap-2">
-            <Controller
-              control={control}
-              name={`secretMaterial.${i}.key`}
-              render={({ field, fieldState }) => (
-                <div className="space-y-1">
-                  <Input
-                    {...field}
-                    aria-label={`Secret material key ${i + 1}`}
-                    aria-invalid={fieldState.invalid || undefined}
-                    className="font-mono text-xs"
-                    placeholder="client_secret"
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                  {fieldState.error && (
-                    <p className="text-xs text-destructive">{fieldState.error.message}</p>
-                  )}
-                </div>
-              )}
-            />
-            <Controller
-              control={control}
-              name={`secretMaterial.${i}.secret`}
-              render={({ field, fieldState }) => (
-                <div className="space-y-1">
-                  <SimpleSelect
-                    aria-label={`Secret for material ${i + 1}`}
-                    className="w-full font-mono text-xs"
-                    value={field.value}
-                    onValueChange={field.onChange}
-                    options={options}
-                    placeholder="Pick a secret"
-                  />
-                  {fieldState.error && (
-                    <p className="text-xs text-destructive">{fieldState.error.message}</p>
-                  )}
-                </div>
-              )}
-            />
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={`Remove secret material ${i + 1}`}
-              onClick={() => remove(i)}
-            >
-              <XIcon />
-            </Button>
-          </div>
-        ))}
-      </div>
+  } else if (endpoint) {
+    status = (
+      <FieldDescription>
+        Secrets are disabled unless they allow {endpoint}, the token endpoint of this credential.
+        The gateway has the final say; the OpenShell CLI remains available.
+      </FieldDescription>
     )
   }
+  // Rows stay visible whatever the list does: a pick that is submitted is always shown.
+  const content = (
+    <div className="space-y-2">
+      {status}
+      {fields.map((f, i) => (
+        <div key={f.id} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] gap-2">
+          <Controller
+            control={control}
+            name={`secretMaterial.${i}.key`}
+            render={({ field, fieldState }) => (
+              <div className="space-y-1">
+                <Input
+                  {...field}
+                  aria-label={`Secret material key ${i + 1}`}
+                  aria-invalid={fieldState.invalid || undefined}
+                  className="font-mono text-xs"
+                  placeholder="client_secret"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                {fieldState.error && (
+                  <p className="text-xs text-destructive">{fieldState.error.message}</p>
+                )}
+              </div>
+            )}
+          />
+          <Controller
+            control={control}
+            name={`secretMaterial.${i}.secret`}
+            render={({ field, fieldState }) => (
+              <div className="space-y-1">
+                <SimpleSelect
+                  aria-label={`Secret for material ${i + 1}`}
+                  className="w-full font-mono text-xs"
+                  value={field.value}
+                  onValueChange={field.onChange}
+                  options={options}
+                  placeholder="Pick a secret"
+                />
+                {fieldState.error && (
+                  <p className="text-xs text-destructive">{fieldState.error.message}</p>
+                )}
+              </div>
+            )}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Remove secret material ${i + 1}`}
+            onClick={() => remove(i)}
+          >
+            <XIcon />
+          </Button>
+        </div>
+      ))}
+    </div>
+  )
 
   return (
     <FieldSet>

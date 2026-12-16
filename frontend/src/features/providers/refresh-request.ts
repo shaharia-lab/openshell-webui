@@ -1,5 +1,5 @@
 import type { RpcRequest } from '@/api/rpc'
-import { allowedEndpoints, endpointKey } from '@/features/secrets/summary'
+import { allowedEndpoints, endpointKey, isRefreshEligible } from '@/features/secrets/summary'
 import type * as pb from '@/gen/openshell'
 import { rowsToMap, type KeyValue } from '@/lib/validation'
 
@@ -93,4 +93,35 @@ export function secretCompatibility(
   return allowedEndpoints(secret).some((e) => endpointKey(e) === want)
     ? { kind: 'compatible' }
     : { kind: 'incompatible', endpoint }
+}
+
+/**
+ * Picked secrets that would be refused now: no longer listed or no longer
+ * refresh-eligible, or not allowed for a known token endpoint. `listed`
+ * undefined (not loaded) checks nothing; unknown compatibility passes and the
+ * gateway decides.
+ */
+export function secretMaterialProblems(
+  v: RefreshFormValues,
+  listed: pb.Secret[] | undefined,
+  profile: pb.ProviderProfile | undefined,
+): { index: number; message: string }[] {
+  if (!listed) return []
+  const endpoint = effectiveTokenEndpoint(profile, v.key, v)
+  const problems: { index: number; message: string }[] = []
+  v.secretMaterial.forEach((r, index) => {
+    if (!r.secret) return
+    const s = listed.find((x) => x.metadata?.name === r.secret)
+    if (!s || !isRefreshEligible(s))
+      problems.push({
+        index,
+        message: `${r.secret} is no longer a refresh secret in this workspace.`,
+      })
+    else {
+      const c = secretCompatibility(s, endpoint)
+      if (c.kind === 'incompatible')
+        problems.push({ index, message: `${r.secret} is not allowed for ${c.endpoint}.` })
+    }
+  })
+  return problems
 }

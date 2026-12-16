@@ -425,4 +425,113 @@ describe('Configure refresh with workspace secrets', () => {
     await new Promise((r) => setTimeout(r, 400))
     expect(optionNames(await openPicker(user))).toEqual(['other-secret'])
   })
+
+  describe('revalidates selected secrets at submit', () => {
+    const OTHER_URL = 'https://other.example.test/token'
+    /** Two credentials with different token endpoints. */
+    function twoCredentials() {
+      server.use(
+        http.post('/api/gw/:gw/call/GetProviderProfile', () =>
+          HttpResponse.json({
+            profile: {
+              id: 'github',
+              credentials: [
+                { name: 'TOKEN', refresh: { token_url: TOKEN_URL } },
+                { name: 'OTHER', refresh: { token_url: OTHER_URL } },
+              ],
+            },
+          }),
+        ),
+      )
+    }
+    const twoKeyProvider = { ...provider('team'), credentials: { TOKEN: 'x', OTHER: 'y' } }
+
+    it('refuses a selected secret that became incompatible', async () => {
+      const seen = setup({
+        providers: [twoKeyProvider],
+        secrets: { team: [secret('ok', [TOKEN_URL])] },
+      })
+      twoCredentials()
+      renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await addSecretRow(user, 'client_secret')
+      await screen.findByText(new RegExp(`disabled unless they allow ${TOKEN_URL}`))
+      await user.click((await openPicker(user))[0])
+      // Switch to the credential whose token endpoint "ok" does not allow.
+      await user.click(screen.getByRole('combobox', { name: 'Credential' }))
+      await user.click(await screen.findByRole('option', { name: 'OTHER' }))
+      await screen.findByText(new RegExp(`disabled unless they allow ${OTHER_URL}`))
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      expect(await screen.findByText(`ok is not allowed for ${OTHER_URL}.`)).toBeInTheDocument()
+      expect(seen.configures).toHaveLength(0)
+    })
+
+    it('refuses a selected secret that is no longer listed, keeping its row visible', async () => {
+      const secrets = { team: [secret('ok', [TOKEN_URL])] }
+      const seen = setup({ secrets })
+      const { client } = renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await addSecretRow(user, 'client_secret')
+      await user.click((await openPicker(user))[0])
+      secrets.team = []
+      await act(() => client.refetchQueries({ queryKey: ['gw'] }))
+      await screen.findByText(/No secret in this workspace can be used for refresh/)
+      expect(screen.getByRole('combobox', { name: 'Secret for material 1' })).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      expect(
+        await screen.findByText('ok is no longer a refresh secret in this workspace.'),
+      ).toBeInTheDocument()
+      expect(seen.configures).toHaveLength(0)
+    })
+
+    it('refuses a selected secret that is no longer refresh-eligible', async () => {
+      const secrets = { team: [secret('ok', [TOKEN_URL])] }
+      const seen = setup({ secrets })
+      const { client } = renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await addSecretRow(user, 'client_secret')
+      await user.click((await openPicker(user))[0])
+      secrets.team = [secret('ok'), secret('more', [TOKEN_URL])]
+      await act(() => client.refetchQueries({ queryKey: ['gw'] }))
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      expect(
+        await screen.findByText('ok is no longer a refresh secret in this workspace.'),
+      ).toBeInTheDocument()
+      expect(seen.configures).toHaveLength(0)
+    })
+
+    it('keeps selected rows visible when the secrets list fails', async () => {
+      const o: Setup = { secrets: { team: [secret('ok', [TOKEN_URL])] } }
+      setup(o)
+      const { client } = renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await addSecretRow(user, 'client_secret')
+      await user.click((await openPicker(user))[0])
+      server.use(
+        http.get('/api/gw/:gw/secrets', () =>
+          HttpResponse.json({ error: 'x', code: 'PermissionDenied' }, { status: 403 }),
+        ),
+      )
+      await act(() => client.refetchQueries({ queryKey: ['gw'] }))
+      await screen.findByText(/You don't have permission|denied|access/i)
+      expect(screen.getByRole('combobox', { name: 'Secret for material 1' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Remove secret material 1' })).toBeInTheDocument()
+    })
+
+    it('still lets the gateway decide when compatibility is unknown', async () => {
+      const seen = setup({ secrets: { team: [secret('other', ['https://o.test/t'])] } })
+      renderApp(<ProvidersPage />, { route: '/providers' })
+      const user = userEvent.setup()
+      await openConfigure(user)
+      await addSecretRow(user, 'client_secret')
+      await user.click((await openPicker(user))[0])
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(seen.configures).toHaveLength(1))
+      expect(seen.configures[0]).toMatchObject({ material_secrets: { client_secret: 'other' } })
+    })
+  })
 })
