@@ -22,6 +22,8 @@ const UNSUPPORTED_NOTE =
   'ssh:// remote gateways and Cloudflare edge gateways: use `openshell gateway add` in a terminal.'
 const READ_ONLY_NOTE =
   'The CLI registry is read-only here (for example, in the Docker image). Run this command on the host.'
+/** `openshell gateway add` always activates and has no flag against it. */
+const ACTIVATES_NOTE = "This command also makes the gateway the CLI's active one."
 
 const MODES = [
   { value: 'plaintext', label: 'Plaintext (http://)' },
@@ -161,16 +163,24 @@ function AddGatewayForm({ loginAction }: Pick<Props, 'loginAction'>) {
           />
         )}
       />
-      <Controller
-        control={control}
-        name="set_default"
-        render={({ field }) => (
-          <Field orientation="horizontal">
-            <Checkbox id="gw-set-default" checked={field.value} onCheckedChange={field.onChange} />
-            <FieldLabel htmlFor="gw-set-default">Make it the CLI&apos;s active gateway</FieldLabel>
-          </Field>
-        )}
-      />
+      {!commandOnly && (
+        <Controller
+          control={control}
+          name="set_default"
+          render={({ field }) => (
+            <Field orientation="horizontal">
+              <Checkbox
+                id="gw-set-default"
+                checked={field.value}
+                onCheckedChange={field.onChange}
+              />
+              <FieldLabel htmlFor="gw-set-default">
+                Make it the CLI&apos;s active gateway
+              </FieldLabel>
+            </Field>
+          )}
+        />
+      )}
       <p className="text-xs text-muted-foreground">{UNSUPPORTED_NOTE}</p>
     </>
   )
@@ -235,7 +245,10 @@ function CommandOnly({ control, children }: { control: Control<Values>; children
         {mismatch ? (
           <p className="text-sm text-destructive">{mismatch}</p>
         ) : (
-          <Command text={addCommand(req)} />
+          <div className="space-y-2">
+            <Command text={addCommand(req)} />
+            <p className="text-xs text-muted-foreground">{ACTIVATES_NOTE}</p>
+          </div>
         )}
       </div>
       <DialogFooter className="m-0 rounded-b-xl">

@@ -45,7 +45,8 @@ export function schemeMismatch(req: AddGatewayRequest): string | undefined {
 
 /**
  * The `openshell gateway add` command that registers the same gateway. Check
- * [schemeMismatch] first: it does not.
+ * [schemeMismatch] first: it does not. `set_default` has no flag: the CLI always
+ * makes the added gateway its active one.
  */
 export function addCommand(req: AddGatewayRequest): string {
   const endpoint = normalizeEndpoint(req.endpoint)

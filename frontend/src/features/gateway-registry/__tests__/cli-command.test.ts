@@ -16,6 +16,11 @@ describe('CLI commands', () => {
       addCommand({ mode: 'plaintext', endpoint: 'http://127.0.0.1:8080', set_default: true }),
     ).toBe('openshell gateway add http://127.0.0.1:8080'))
 
+  test('set_default does not change the command: the CLI has no flag for it', () =>
+    expect(
+      addCommand({ mode: 'plaintext', endpoint: 'http://127.0.0.1:8080', set_default: false }),
+    ).toBe('openshell gateway add http://127.0.0.1:8080'))
+
   test('mtls command uses --local and quotes the name', () =>
     expect(
       addCommand({

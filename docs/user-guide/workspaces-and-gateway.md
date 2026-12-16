@@ -164,7 +164,9 @@ CLI equivalent: `openshell gateway select <name>`.
 In the Docker image the registry is mounted read-only, and a config directory that is (or
 contains) a symbolic link is never written. Then the dialogs do not change anything: they show
 the matching `openshell gateway add`, `openshell gateway remove` or `openshell gateway select`
-command with a copy button, to run on the host. With `--read-only` the actions are disabled.
+command with a copy button, to run on the host. `openshell gateway add` always makes the new
+gateway the CLI's active one, so the **Make it the CLI's active gateway** choice is not offered
+there. With `--read-only` the actions are disabled.
 
 ## The Gateway page
 

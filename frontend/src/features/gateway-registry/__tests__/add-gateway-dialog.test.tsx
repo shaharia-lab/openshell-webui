@@ -72,6 +72,32 @@ describe('AddGatewayDialog', () => {
     expect(bodies).toEqual([])
   })
 
+  it('read-only: no checkbox without effect, but a note that the command activates', async () => {
+    setSession({ registry_writable: false })
+    const user = open()
+    await screen.findByText(/The CLI registry is read-only here/)
+    await fill(user, 'Endpoint', 'http://127.0.0.1:8080')
+    await user.click(screen.getByRole('radio', { name: /Plaintext/ }))
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(
+      screen.getByText("This command also makes the gateway the CLI's active one."),
+    ).toBeInTheDocument()
+  })
+
+  it('an unticked checkbox submits set_default: false', async () => {
+    const bodies = capture({ gateway: added({ active: false }), reachable: true })
+    const user = open()
+    await fill(user, 'Endpoint', 'http://127.0.0.1:8080')
+    await user.click(screen.getByRole('radio', { name: /Plaintext/ }))
+    expect(screen.queryByText(/This command also makes/)).toBeNull()
+    await user.click(screen.getByRole('checkbox', { name: "Make it the CLI's active gateway" }))
+    await user.click(screen.getByRole('button', { name: 'Add gateway' }))
+    await screen.findByText(/Added openshell/)
+    expect(bodies).toEqual([
+      { mode: 'plaintext', endpoint: 'http://127.0.0.1:8080', set_default: false },
+    ])
+  })
+
   it('read-only: a mode that does not fit the endpoint shows why instead of a command', async () => {
     setSession({ registry_writable: false })
     const user = open()
