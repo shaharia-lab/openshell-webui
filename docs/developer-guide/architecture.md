@@ -130,14 +130,14 @@ sequenceDiagram
     C->>C: rpcs::lookup → Write (404 if absent)
     C->>C: read-only? → 403
     C->>C: from_json, has_mask, set_workspace, clear_request_id (check_request_id for UpdateSandbox)
-    C->>GW: unary call (write timeout, at least 60 s; UpdateSandbox 180 s)
+    C->>GW: unary call (write timeout, at least 60 s; UpdateSandbox at least 180 s)
     GW-->>C: response or status
     C->>C: sensitive::guard (fixed text for SANITIZED methods)
     C->>A: record(method, target fields, result, reason)
     C-->>B: ProtoJson or {"error", "code", "reason"}
 ```
 
-Read methods use the normal timeout (`--timeout-secs`) and are not audited. `rpcs::timeout_override` replaces the timeout per method: `UpdateSandbox` gets 180 s (two gateway stages of up to a minute each, preflight and the accepted attempt, plus margin).
+Read methods use the normal timeout (`--timeout-secs`) and are not audited. `rpcs::call_timeout` adjusts the timeout per method: `UpdateSandbox` gets at least 180 s (two gateway stages of up to a minute each, preflight and the accepted attempt, plus margin); a longer configured write timeout is kept.
 
 API errors carry `reason` from the gateway's `google.rpc.ErrorInfo` only when its domain is `openshell.nvidia.com` and the reason is in `error::KNOWN_REASONS`; otherwise there is none, and ErrorInfo metadata is never copied. Audit entries record the same `reason`. For methods in `sensitive::SANITIZED` the gateway's message never leaves the backend: the response and the audit record carry a fixed text chosen by reason, then gRPC code (method-specific texts come from `sensitive::method_text`), and a malformed body gets `invalid request body`. The sandbox lifecycle writes `SuspendSandbox`, `ResumeSandbox` and `UpdateSandbox` are in `SANITIZED` (driver messages may carry runtime or infrastructure details; update bodies carry environment values): they keep `code` and `reason`, and the frontend picks an operation-specific sentence from them.
 

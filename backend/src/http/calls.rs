@@ -95,11 +95,8 @@ async fn call(
         reflect::clear_request_id(&mut request);
     }
 
-    let timeout = rpcs::timeout_override(&method_name).unwrap_or(if access == Access::Write {
-        s.write_timeout
-    } else {
-        s.gateways.timeout()
-    });
+    let configured = if access == Access::Write { s.write_timeout } else { s.gateways.timeout() };
+    let timeout = rpcs::call_timeout(&method_name, configured);
     let result = s.gateways.call(&gw, &method, request.clone(), timeout).await;
     // Before the audit record, so the log and the response carry the same text.
     let result = result.map_err(|e| sensitive::guard(&method_name, e));

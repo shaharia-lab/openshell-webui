@@ -95,13 +95,14 @@ pub fn keeps_request_id(method: &str) -> bool {
     method == "UpdateSandbox"
 }
 
-/// A per-method call timeout that replaces the default. `UpdateSandbox` gets
-/// 180 s: the gateway runs two stages of up to a minute each (preflight and the
-/// accepted attempt), plus margin.
-pub fn timeout_override(method: &str) -> Option<Duration> {
+/// The call timeout of `method`, given the configured one for its access
+/// level. `UpdateSandbox` gets at least 180 s: the gateway runs two stages of
+/// up to a minute each (preflight and the accepted attempt), plus margin. A
+/// longer configured timeout is kept.
+pub fn call_timeout(method: &str, configured: Duration) -> Duration {
     match method {
-        "UpdateSandbox" => Some(Duration::from_secs(180)),
-        _ => None,
+        "UpdateSandbox" => configured.max(Duration::from_secs(180)),
+        _ => configured,
     }
 }
 
@@ -160,7 +161,12 @@ mod tests {
         assert!(!crate::sensitive::sanitizes_errors("DeleteSandbox"));
         assert!(keeps_request_id("UpdateSandbox"));
         assert!(ALLOWED.iter().filter(|(n, _)| *n != "UpdateSandbox").all(|(n, _)| !keeps_request_id(n)));
-        assert_eq!(timeout_override("UpdateSandbox"), Some(Duration::from_secs(180)));
-        assert_eq!(timeout_override("StartSandbox"), None);
+        assert_eq!(call_timeout("UpdateSandbox", Duration::from_secs(30)), Duration::from_secs(180));
+        assert_eq!(call_timeout("StartSandbox", Duration::from_secs(30)), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn update_timeout_never_shortens_a_longer_configured_timeout() {
+        assert_eq!(call_timeout("UpdateSandbox", Duration::from_secs(600)), Duration::from_secs(600));
     }
 }

@@ -17,7 +17,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/proto.rs` | Generated types and the embedded descriptor `POOL` |
 | `src/reflect.rs` | Method lookup, proto JSON in and out, filling `workspace_scope`, clearing `request_id` (or checking it, for `UpdateSandbox`) |
 | `src/redact.rs` | Masks `(openshell.options.v1.secret)` fields; detects echoed masks |
-| `src/rpcs.rs` | `ALLOWED`: the methods the browser may call, each `Read` or `Write`; `keeps_request_id` and `timeout_override` (`UpdateSandbox` only) |
+| `src/rpcs.rs` | `ALLOWED`: the methods the browser may call, each `Read` or `Write`; `keeps_request_id` and `call_timeout` (`UpdateSandbox` only) |
 | `src/audit.rs` | Append-only JSON-lines audit log |
 | `src/sensitive.rs` | `SANITIZED`: methods whose gateway error messages are replaced by fixed texts (`TEXTS`) in responses and the audit log |
 | `src/convert.rs` | CLI-style policy and provider-profile YAML or JSON to proto |
