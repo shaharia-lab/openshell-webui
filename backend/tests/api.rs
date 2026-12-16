@@ -1214,7 +1214,8 @@ async fn authorize_start_returns_an_issuer_url() {
     let (status, body) = authorize(&h, "sso", "team", "access_token", &iss.issuer).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["authorize_url", "flow_id"]);
+    assert_eq!(keys, ["authorize_url", "credential_key", "flow_id"]);
+    assert_eq!(body["credential_key"], "SSO_TOKEN", "the key the backend resolved, not the one given");
     let url = url::Url::parse(body["authorize_url"].as_str().unwrap()).unwrap();
     assert_eq!(format!("http://{}", url.host_str().unwrap()) + &format!(":{}", url.port().unwrap()), iss.issuer);
     assert!(!url.as_str().contains("fixed="), "the endpoint's query is stripped");

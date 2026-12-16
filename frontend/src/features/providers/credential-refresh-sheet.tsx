@@ -290,7 +290,6 @@ function RefreshBody({ gw, provider }: { gw: string; provider: Provider }) {
             provider={name}
             keys={authorizeKeys}
             profileKnown={!!resolved}
-            profile={resolved}
             initialKey={authorizing}
             onDone={() => setAuthorizing(null)}
           />

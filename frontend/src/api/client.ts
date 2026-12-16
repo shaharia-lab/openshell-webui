@@ -161,7 +161,8 @@ export const api = {
     provider: string,
     body: { credential_key: string; issuer: string; client_id: string },
   ) =>
-    post<{ flow_id: string; authorize_url: string }>(
+    // `credential_key`: the key the backend resolved; this flow configures and rotates it.
+    post<{ flow_id: string; authorize_url: string; credential_key?: string }>(
       `${gwBase(gw)}/providers/${encodeURIComponent(provider)}/oauth-authorize${query({ workspace: ws })}`,
       body,
     ),

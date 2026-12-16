@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
@@ -44,6 +44,15 @@ pub struct AuthorizeInput {
     pub credential_key: String,
     pub issuer: String,
     pub client_id: String,
+}
+
+/// The start response: the flow, and the key this flow configures and rotates.
+/// The browser acts on that key and never resolves it again itself.
+#[derive(Debug, Serialize)]
+pub struct StartedAuthorization {
+    #[serde(flatten)]
+    pub flow: StartedFlow,
+    pub credential_key: String,
 }
 
 /// What an authorization was started against. Completion captures it again
@@ -129,7 +138,7 @@ pub async fn start(
     ws: Workspace,
     provider: &str,
     input: AuthorizeInput,
-) -> Result<StartedFlow, ApiError> {
+) -> Result<StartedAuthorization, ApiError> {
     if s.read_only {
         return Err(ApiError::read_only());
     }
@@ -152,7 +161,7 @@ async fn start_checked(
     provider: &str,
     input: AuthorizeInput,
     outcome: OutcomeAudit,
-) -> Result<StartedFlow, ApiError> {
+) -> Result<StartedAuthorization, ApiError> {
     if *ws == Workspace::All {
         return Err(ApiError::bad_request("pick one workspace: provider refresh is per workspace"));
     }
@@ -183,8 +192,9 @@ async fn start_checked(
     }
     let key = flow_key(&snap);
     let scopes = snap.target.scopes.clone();
+    let credential_key = snap.target.credential_key.clone();
     let completion = Completion::new(s, snap, client_id.clone());
-    s.oauth.start(FlowSpec {
+    let flow = s.oauth.start(FlowSpec {
         discovery,
         client_id,
         scopes,
@@ -192,7 +202,8 @@ async fn start_checked(
         key: Some(key),
         on_tokens: Box::new(move |t| Box::pin(completion.run(t))),
         on_failure: Some(Box::new(move |text| outcome.failed(text))),
-    })
+    })?;
+    Ok(StartedAuthorization { flow, credential_key })
 }
 
 /// Writes the authorization's own audit entries. Targets are only

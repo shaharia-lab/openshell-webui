@@ -70,7 +70,7 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/session` | `calls.rs` | CSRF token, read-only flag, `registry_writable` (writable probe on every call), `oauth_redirect_uri` (`null` unless the WebUI listens on `127.0.0.1`) |
 | `GET /callback` | `oauth.rs` | OAuth redirect target, outside `/api`. Static HTML without script: 200 complete, 403 unknown/used/expired/cancelled `state`, 400 failed, 409 cancelled during completion. `HEAD` answers 200 and touches no flow |
 | `GET /api/oauth/flows/{id}` | `oauth.rs` | `{status: pending\|completing\|succeeded\|failed\|expired\|cancelled, error?}`; 404 `unknown sign-in` for unknown or malformed ids |
-| `POST /api/gw/{gw}/providers/{name}/oauth-authorize?workspace=` | `provider_oauth.rs` | Body `{credential_key, issuer, client_id}` → `{flow_id, authorize_url}`. Refused in `--read-only`, for `?workspace=*` and without a loopback redirect URI. Audited as `ProviderOAuthAuthorize` (`step: start` and `complete`) |
+| `POST /api/gw/{gw}/providers/{name}/oauth-authorize?workspace=` | `provider_oauth.rs` | Body `{credential_key, issuer, client_id}` → `{flow_id, authorize_url, credential_key}`, where the returned `credential_key` is the one the backend resolved and this flow configures and rotates. Refused in `--read-only`, for `?workspace=*` and without a loopback redirect URI. Audited as `ProviderOAuthAuthorize` (`step: start` and `complete`) |
 | `GET /api/about` | `calls.rs` | WebUI version, CLI version, update check |
 | `GET /api/gateways` | `reads.rs` | Registered gateways |
 | `GET /api/gw/{gw}/health` | `reads.rs` | `Health` |

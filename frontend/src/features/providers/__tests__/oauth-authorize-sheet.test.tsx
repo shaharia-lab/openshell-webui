@@ -17,6 +17,8 @@ interface Setup {
   profiles?: object[] | { status: number; code: string }
   cards?: string[]
   flows?: object[]
+  /** `credential_key` of each start's answer (default SSO_TOKEN); undefined omits it. */
+  startKeys?: (string | undefined)[]
 }
 
 function setup(o: Setup = {}) {
@@ -25,13 +27,15 @@ function setup(o: Setup = {}) {
     statusCalls: 0,
     starts: [] as { url: URL; body: unknown }[],
     rotates: [] as unknown[],
+    /** Replaces the profiles the next read returns. */
+    profiles: undefined as object[] | undefined,
   }
   const flows = [...(o.flows ?? [{ status: 'pending' }])]
   server.use(
     http.get('/api/gw/:gw/providers', () => HttpResponse.json({ providers: [ssoProvider] })),
     http.get('/api/gw/:gw/profiles', ({ request }) => {
       seen.profileWorkspaces.push(new URL(request.url).searchParams.get('workspace'))
-      const p = o.profiles
+      const p = seen.profiles ?? o.profiles
       if (p && !Array.isArray(p))
         return HttpResponse.json({ error: 'x', code: p.code }, { status: p.status })
       return HttpResponse.json({ profiles: p ?? [ssoProfile] })
@@ -51,6 +55,7 @@ function setup(o: Setup = {}) {
       return HttpResponse.json({
         flow_id: 'f1',
         authorize_url: 'https://sso.example.test/authorize?state=s',
+        credential_key: o.startKeys ? o.startKeys[seen.starts.length - 1] : 'SSO_TOKEN',
       })
     }),
     http.get('/api/oauth/flows/f1', () =>
@@ -250,6 +255,65 @@ describe('Authorize in browser', () => {
     await user.click(within(dialog).getByRole('button', { name: /Rotate now/ }))
     await waitFor(() => expect(seen.rotates).toHaveLength(1))
     expect(seen.rotates[0]).toEqual({ provider: 'sso', credential_key: 'SSO_TOKEN' })
+  })
+
+  it('keeps the key the backend resolved when the profile changes during sign-in', async () => {
+    const seen = setup({
+      flows: [
+        { status: 'pending' },
+        { status: 'failed', error: SANITIZED_ERROR.oauthSavedRotateFailed },
+      ],
+    })
+    const { client } = renderApp(<ProvidersPage />, { route: '/providers' })
+    const user = userEvent.setup()
+    await openAuthorize(user)
+    await fill(user)
+    await submitAndPoll(1)
+    // Now SSO_TOKEN names a credential whose only environment key is another one.
+    seen.profiles = [
+      {
+        ...ssoProfile,
+        credentials: [
+          { ...ssoProfile.credentials![0], name: 'SSO_TOKEN', env_vars: ['OTHER_TOKEN'] },
+        ],
+      },
+    ]
+    const reads = seen.profileWorkspaces.length
+    await act(() => client.invalidateQueries())
+    expect(seen.profileWorkspaces.length).toBeGreaterThan(reads)
+    await advance(1000)
+    vi.useRealTimers()
+    const dialog = screen.getByRole('dialog', { name: 'Authorize in browser' })
+    await user.click(within(dialog).getByRole('button', { name: /Rotate now/ }))
+    await waitFor(() => expect(seen.rotates).toHaveLength(1))
+    expect(seen.rotates[0]).toEqual({ provider: 'sso', credential_key: 'SSO_TOKEN' })
+  })
+
+  it('names the key the backend resolved in the success toast', async () => {
+    setup({ flows: [{ status: 'succeeded' }], startKeys: ['B_TOKEN'] })
+    renderApp(<ProvidersPage />, { route: '/providers' })
+    const user = userEvent.setup()
+    await openAuthorize(user)
+    await fill(user)
+    await submitAndPoll(1)
+    expect(success).toHaveBeenCalledWith('Authorized B_TOKEN.')
+  })
+
+  it("never offers Rotate now with an earlier sign-in's key", async () => {
+    setup({
+      flows: [{ status: 'failed', error: SANITIZED_ERROR.oauthSavedRotateFailed }],
+      startKeys: ['SSO_TOKEN', undefined],
+    })
+    renderApp(<ProvidersPage />, { route: '/providers' })
+    const user = userEvent.setup()
+    await openAuthorize(user)
+    await fill(user)
+    await submitAndPoll(1)
+    const dialog = screen.getByRole('dialog', { name: 'Authorize in browser' })
+    expect(within(dialog).getByRole('button', { name: /Rotate now/ })).toBeEnabled()
+    await submitAndPoll(1)
+    expect(within(dialog).getByText(SANITIZED_ERROR.oauthSavedRotateFailed)).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: /Rotate now/ })).toBeNull()
   })
 
   it('shows the fixed text for other failures', async () => {

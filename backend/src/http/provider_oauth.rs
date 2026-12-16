@@ -11,8 +11,7 @@ use serde::Deserialize;
 
 use crate::{
     error::{ApiError, ApiResult},
-    oauth::StartedFlow,
-    provider_oauth::{self, AuthorizeInput},
+    provider_oauth::{self, AuthorizeInput, StartedAuthorization},
     sensitive::INVALID_BODY,
     state::AppState,
     workspace::Workspace,
@@ -32,7 +31,7 @@ async fn authorize(
     Path((gw, name)): Path<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
     body: Bytes,
-) -> ApiResult<Json<StartedFlow>> {
+) -> ApiResult<Json<StartedAuthorization>> {
     // Like the call endpoint: any content type, and a fixed parse error.
     let input: AuthorizeInput = serde_json::from_slice(&body).map_err(|_| ApiError::bad_request(INVALID_BODY))?;
     let ws = Workspace::parse(q.workspace.as_deref())?;

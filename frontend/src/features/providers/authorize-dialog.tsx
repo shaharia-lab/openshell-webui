@@ -6,7 +6,7 @@ import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
-import { issuerProblem, oauthRefreshTarget } from './oauth-authorize'
+import { issuerProblem } from './oauth-authorize'
 import { api } from '@/api/client'
 import { SANITIZED_ERROR } from '@/api/errors'
 import { useRpc } from '@/api/mutations'
@@ -19,7 +19,6 @@ import { SimpleSelect } from '@/components/common/simple-select'
 import { WriteButton } from '@/components/common/write-button'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Input } from '@/components/ui/input'
-import type { ProviderProfile } from '@/gen/openshell'
 
 const schema = z.object({
   credential_key: z.string().min(1, 'Pick a credential.'),
@@ -41,8 +40,6 @@ interface AuthorizeDialogProps {
   keys: string[]
   /** Whether `keys` come from the provider's resolved profile. */
   profileKnown: boolean
-  /** The resolved profile, to name the key the backend configures. */
-  profile?: ProviderProfile
   initialKey?: string
   onDone: () => void
 }
@@ -58,13 +55,14 @@ export function AuthorizeDialog({
   provider,
   keys,
   profileKnown,
-  profile,
   initialKey,
   onDone,
 }: AuthorizeDialogProps) {
   const qc = useQueryClient()
   const flow = useOAuthFlow()
-  const [submitted, setSubmitted] = useState('')
+  // The key the backend resolved for the current flow, never resolved here
+  // again: the profile may change during the sign-in.
+  const [flowKey, setFlowKey] = useState<string>()
   const rotate = useRpc(gw, 'RotateProviderCredential', {
     success: (_, v) => `${v.body.credential_key} rotated.`,
   })
@@ -75,9 +73,6 @@ export function AuthorizeDialog({
 
   const savedNotRotated =
     flow.status === 'failed' && flow.error === SANITIZED_ERROR.oauthSavedRotateFailed
-  // The key the backend configured: the profile's resolution when known.
-  const target = profile ? oauthRefreshTarget(profile, submitted) : undefined
-  const resolvedKey = target?.ok ? target.key : submitted
 
   // useOAuthFlow has no success callback: react to each terminal state once.
   const handled = useRef<string>('')
@@ -86,25 +81,27 @@ export function AuthorizeDialog({
     if (handled.current === mark) return
     handled.current = mark
     if (flow.status === 'succeeded') {
-      toast.success(`Authorized ${resolvedKey}.`)
+      toast.success(flowKey ? `Authorized ${flowKey}.` : 'Authorized.')
       void qc.invalidateQueries({ queryKey: qk.gw(gw) })
       onDone()
     } else if (savedNotRotated) {
       void qc.invalidateQueries({ queryKey: qk.gw(gw) })
     }
-  }, [flow.status, flow.error, savedNotRotated, resolvedKey, qc, gw, onDone])
+  }, [flow.status, flow.error, savedNotRotated, flowKey, qc, gw, onDone])
 
   const onValid = (v: Values) => {
     if (BUSY.includes(flow.status)) return
     if (flow.status !== 'idle') flow.reset()
-    setSubmitted(v.credential_key)
-    flow.start(() =>
-      api.providerOAuthAuthorize(gw, ws, provider, {
+    flow.start(async () => {
+      setFlowKey(undefined)
+      const started = await api.providerOAuthAuthorize(gw, ws, provider, {
         credential_key: v.credential_key,
         issuer: v.issuer.trim(),
         client_id: v.client_id.trim(),
-      }),
-    )
+      })
+      setFlowKey(started.credential_key)
+      return started
+    })
   }
 
   return (
@@ -163,15 +160,17 @@ export function AuthorizeDialog({
           <TriangleAlertIcon />
           <AlertDescription className="space-y-2">
             <p>{SANITIZED_ERROR.oauthSavedRotateFailed}</p>
-            <WriteButton
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={rotate.isPending}
-              onClick={() => rotate.mutate({ ws, body: { provider, credential_key: resolvedKey } })}
-            >
-              <RefreshCwIcon /> Rotate now
-            </WriteButton>
+            {flowKey && (
+              <WriteButton
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={rotate.isPending}
+                onClick={() => rotate.mutate({ ws, body: { provider, credential_key: flowKey } })}
+              >
+                <RefreshCwIcon /> Rotate now
+              </WriteButton>
+            )}
           </AlertDescription>
         </Alert>
       ) : (
