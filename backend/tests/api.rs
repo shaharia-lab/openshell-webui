@@ -124,7 +124,7 @@ impl OpenShell for FakeGateway {
                 Some(data) => vec![stdout(data), exit(0)],
                 None => vec![stderr(&format!("not a regular file: {path}")), exit(1)],
             }
-        } else if script.starts_with("find") {
+        } else if script.contains("find \"$1\" -mindepth 1") {
             vec![
                 stdout(b"f\t3\t1700000000.0\t644\tsandbox\t\tb.txt\0d\t4096\t1700000000.0\t755\tsandbox\t\ta\0"),
                 exit(0),
