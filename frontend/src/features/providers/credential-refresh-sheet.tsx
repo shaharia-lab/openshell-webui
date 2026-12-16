@@ -1,15 +1,26 @@
 import { zodResolver } from '@hookform/resolvers/zod'
-import { RefreshCwIcon, SettingsIcon, Trash2Icon } from 'lucide-react'
+import { PlusIcon, RefreshCwIcon, SettingsIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { Controller, useFieldArray, useForm, useWatch, type Control } from 'react-hook-form'
+import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
 import { refreshHealth } from './refresh-health'
+import {
+  buildRefreshRequest,
+  effectiveTokenEndpoint,
+  materialKeyProblems,
+  secretCompatibility,
+  type RefreshFormValues,
+} from './refresh-request'
 import { STRATEGIES } from './refresh-strategies'
 import { useRpc } from '@/api/mutations'
-import { useGwCall } from '@/api/queries'
+import { useGwCall, useProviderProfileFor, useSecrets } from '@/api/queries'
 import { submitValueSafe, useValueSafeSubmit } from '@/api/value-safe'
+import { secretErrorMessage, secretErrorText } from '@/features/secrets/errors'
+import { isRefreshEligible } from '@/features/secrets/summary'
+import { Button } from '@/components/ui/button'
 import { useConfirm } from '@/components/common/confirm-context'
 import { DialogForm, FormDialog } from '@/components/common/form-dialog'
 import { FormField } from '@/components/common/form-field'
@@ -31,9 +42,8 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import type { Provider } from '@/gen/datamodel'
-import type { ProviderCredentialRefreshStrategy } from '@/gen/openshell'
 import { enumLabel, formatDateTime } from '@/lib/format'
-import { configRowsSchema, rowsToMap } from '@/lib/validation'
+import { CONFIG_KEY_RE, configRowsSchema } from '@/lib/validation'
 
 const strategyLabel = (s?: string) => enumLabel(s, 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_')
 
@@ -58,7 +68,15 @@ export function CredentialRefreshSheet({
             How the gateway renews this provider's credentials, and when it last did.
           </SheetDescription>
         </SheetHeader>
-        {provider && <RefreshBody gw={gw} provider={provider} />}
+        {provider && (
+          // Keyed by gateway, provider workspace and name: same-named providers
+          // in two workspaces never share form or picker state.
+          <RefreshBody
+            key={`${gw}/${provider.metadata?.workspace || 'default'}/${provider.metadata?.name ?? ''}`}
+            gw={gw}
+            provider={provider}
+          />
+        )}
       </SheetContent>
     </Sheet>
   )
@@ -221,7 +239,7 @@ function RefreshBody({ gw, provider }: { gw: string; provider: Provider }) {
           <ConfigureForm
             gw={gw}
             ws={ws}
-            provider={name}
+            provider={provider}
             keys={keys}
             initialKey={configuring}
             onDone={() => setConfiguring(null)}
@@ -232,12 +250,52 @@ function RefreshBody({ gw, provider }: { gw: string; provider: Provider }) {
   )
 }
 
-const configureSchema = z.object({
-  key: z.string().min(1, 'Pick a credential.'),
-  strategy: z.string().min(1),
-  material: configRowsSchema,
-  expires: z.string(),
-})
+const secretRowsSchema = z.array(z.object({ key: z.string(), secret: z.string() }))
+
+const configureSchema = z
+  .object({
+    key: z.string().min(1, 'Pick a credential.'),
+    strategy: z.string().min(1),
+    material: configRowsSchema,
+    secretMaterial: secretRowsSchema,
+    expires: z.string(),
+  })
+  .superRefine((v, ctx) => {
+    v.secretMaterial.forEach((r, i) => {
+      const k = r.key.trim()
+      if (!k && r.secret)
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Enter a key.',
+          path: ['secretMaterial', i, 'key'],
+        })
+      else if (k && !CONFIG_KEY_RE.test(k))
+        ctx.addIssue({
+          code: 'custom',
+          message: `${k} may use only letters, digits, '.', '_' and '-'.`,
+          path: ['secretMaterial', i, 'key'],
+        })
+      else if (k && !r.secret)
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Pick a secret.',
+          path: ['secretMaterial', i, 'secret'],
+        })
+    })
+    const { both, repeated } = materialKeyProblems(v)
+    if (both.length)
+      ctx.addIssue({
+        code: 'custom',
+        message: `A material key comes from either a value or a secret, not both: ${both.join(', ')}.`,
+        path: ['secretMaterial'],
+      })
+    if (repeated.length)
+      ctx.addIssue({
+        code: 'custom',
+        message: `Each secret-backed material key can appear once: ${repeated.join(', ')}.`,
+        path: ['secretMaterial'],
+      })
+  })
 type ConfigureValues = z.infer<typeof configureSchema>
 
 function ConfigureForm({
@@ -250,51 +308,47 @@ function ConfigureForm({
 }: {
   gw: string
   ws: string
-  provider: string
+  provider: Provider
   keys: string[]
   initialKey: string
   onDone: () => void
 }) {
-  // Material values are secrets: submitted value-safe, so they stay out of the
-  // mutation cache, and emptied from the form after every attempt.
-  const configure = useValueSafeSubmit()
-  const { control, handleSubmit, getValues, setValue } = useForm<ConfigureValues>({
+  const name = provider.metadata?.name ?? ''
+  // Material values go through the value-safe path: never into a mutation's variables.
+  const { run, pending, error } = useValueSafeSubmit(secretErrorText)
+  const {
+    control,
+    handleSubmit,
+    getValues,
+    setValue,
+    formState: { errors },
+  } = useForm<ConfigureValues>({
     resolver: zodResolver(configureSchema),
     defaultValues: {
       key: initialKey || keys[0] || '',
       strategy: STRATEGIES[0].value,
       material: [],
+      secretMaterial: [],
       expires: '',
     },
   })
   const clearMaterial = () =>
-    setValue(
-      'material',
-      getValues('material').map((r) => ({ key: r.key, value: '' })),
-    )
-  const submit = handleSubmit(async (v) => {
-    const ok = await configure.run(async (qc) => {
-      const material = rowsToMap(v.material)
-      await submitValueSafe(qc, gw, ws, 'ConfigureProviderRefresh', {
-        provider,
-        credential_key: v.key,
-        strategy: v.strategy as ProviderCredentialRefreshStrategy,
-        material,
-        secret_material_keys: Object.keys(material),
-        expiration_time: v.expires ? new Date(v.expires).toISOString() : undefined,
-      })
+    getValues('material').forEach((_, i) => setValue(`material.${i}.value`, ''))
+  const onValid = async (v: RefreshFormValues) => {
+    const ok = await run(async (qc) => {
+      await submitValueSafe(qc, gw, ws, 'ConfigureProviderRefresh', buildRefreshRequest(name, v))
     }, clearMaterial)
     if (ok) {
       toast.success(`Refresh configured for ${v.key}.`)
       onDone()
     }
-  })
+  }
   return (
     <DialogForm
-      onSubmit={submit}
+      onSubmit={(e) => void handleSubmit(onValid)(e)}
       submitLabel="Save"
-      pending={configure.pending}
-      error={configure.error}
+      pending={pending}
+      error={error}
     >
       <div className="grid gap-4 sm:grid-cols-2">
         <FormField
@@ -341,6 +395,13 @@ function ConfigureForm({
           valuePlaceholder="value"
         />
       </FieldSet>
+      <SecretMaterial gw={gw} ws={ws} provider={provider} control={control} />
+      {/* Key collisions are reported on the whole list (field-array root). */}
+      {(errors.secretMaterial?.root?.message ?? errors.secretMaterial?.message) && (
+        <p className="text-sm text-destructive">
+          {errors.secretMaterial?.root?.message ?? errors.secretMaterial?.message}
+        </p>
+      )}
       <FormField
         control={control}
         name="expires"
@@ -351,5 +412,145 @@ function ConfigureForm({
         )}
       />
     </DialogForm>
+  )
+}
+
+/** "Material from workspace secrets": key + secret rows from the provider's workspace. */
+function SecretMaterial({
+  gw,
+  ws,
+  provider,
+  control,
+}: {
+  gw: string
+  ws: string
+  provider: Provider
+  control: Control<ConfigureValues>
+}) {
+  const secrets = useSecrets(gw, ws)
+  const profile = useProviderProfileFor(gw, provider)
+  const { fields, append, remove } = useFieldArray({ control, name: 'secretMaterial' })
+  const [key, material, secretMaterial] = useWatch({
+    control,
+    name: ['key', 'material', 'secretMaterial'],
+  })
+  // Only the provider's own profile counts; anything unresolved means "unknown".
+  const resolved = profile.data?.profile?.id === provider.type ? profile.data?.profile : undefined
+  const endpoint = effectiveTokenEndpoint(resolved, key, {
+    material: material ?? [],
+    secretMaterial: secretMaterial ?? [],
+  })
+  const eligible = (secrets.data?.secrets ?? []).filter(isRefreshEligible)
+  const options = eligible
+    .map((s) => {
+      const name = s.metadata?.name ?? ''
+      const c = secretCompatibility(s, endpoint)
+      return c.kind === 'incompatible'
+        ? { value: name, label: `${name} (Not allowed for ${c.endpoint})`, disabled: true }
+        : { value: name, label: name }
+    })
+    .sort((a, b) => Number(!!a.disabled) - Number(!!b.disabled))
+
+  let content: React.ReactNode
+  if (secrets.error) {
+    content = <p className="text-sm text-muted-foreground">{secretErrorMessage(secrets.error)}</p>
+  } else if (!secrets.data) {
+    content = <p className="text-sm text-muted-foreground">Loading secrets…</p>
+  } else if (!eligible.length) {
+    content = (
+      <p className="text-sm text-muted-foreground">
+        No secret in this workspace can be used for refresh. Create one with allowed refresh
+        endpoints on the{' '}
+        <Link to="/secrets" className="underline underline-offset-2">
+          Secrets page
+        </Link>
+        .
+      </p>
+    )
+  } else {
+    content = (
+      <div className="space-y-2">
+        {endpoint && (
+          <FieldDescription>
+            Secrets are disabled unless they allow {endpoint}, the token endpoint of this
+            credential. The gateway has the final say; the OpenShell CLI remains available.
+          </FieldDescription>
+        )}
+        {fields.map((f, i) => (
+          <div key={f.id} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] gap-2">
+            <Controller
+              control={control}
+              name={`secretMaterial.${i}.key`}
+              render={({ field, fieldState }) => (
+                <div className="space-y-1">
+                  <Input
+                    {...field}
+                    aria-label={`Secret material key ${i + 1}`}
+                    aria-invalid={fieldState.invalid || undefined}
+                    className="font-mono text-xs"
+                    placeholder="client_secret"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  {fieldState.error && (
+                    <p className="text-xs text-destructive">{fieldState.error.message}</p>
+                  )}
+                </div>
+              )}
+            />
+            <Controller
+              control={control}
+              name={`secretMaterial.${i}.secret`}
+              render={({ field, fieldState }) => (
+                <div className="space-y-1">
+                  <SimpleSelect
+                    aria-label={`Secret for material ${i + 1}`}
+                    className="w-full font-mono text-xs"
+                    value={field.value}
+                    onValueChange={field.onChange}
+                    options={options}
+                    placeholder="Pick a secret"
+                  />
+                  {fieldState.error && (
+                    <p className="text-xs text-destructive">{fieldState.error.message}</p>
+                  )}
+                </div>
+              )}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={`Remove secret material ${i + 1}`}
+              onClick={() => remove(i)}
+            >
+              <XIcon />
+            </Button>
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  return (
+    <FieldSet>
+      <FieldLegend variant="label">Material from workspace secrets</FieldLegend>
+      <FieldDescription>
+        The gateway reads the value from the secret at each refresh. Only secrets with allowed
+        refresh endpoints are listed.
+      </FieldDescription>
+      {content}
+      {secrets.data && eligible.length > 0 && (
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          className="w-fit"
+          onClick={() => append({ key: '', secret: '' })}
+        >
+          <PlusIcon /> Add secret material
+        </Button>
+      )}
+    </FieldSet>
   )
 }

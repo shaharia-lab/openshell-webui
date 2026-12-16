@@ -6,6 +6,7 @@ import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
 import { ALL_WORKSPACES } from './types'
 import { usePreferences } from '@/lib/preferences'
 import { isTransitional, sandboxPhase } from '@/lib/sandbox'
+import type { Provider } from '@/gen/datamodel'
 import type * as pb from '@/gen/openshell'
 import type * as sb from '@/gen/sandbox'
 
@@ -222,6 +223,32 @@ export const useSecret = (gw: string, ws: string, name: string) =>
       enabled: !!name && ws !== ALL_WORKSPACES,
     },
   )
+
+/**
+ * The profile a provider was created from, in the scope the provider names
+ * (`profile_workspace`: empty is platform scope, else the provider's own
+ * workspace), never the selected workspace. Any other value is an invalid
+ * cross-workspace reference: the query stays disabled. Undefined data means
+ * loading or unresolvable.
+ */
+export function useProviderProfileFor(gw: string, provider: Provider) {
+  const profileWs = provider.profile_workspace ?? ''
+  const valid = profileWs === '' || profileWs === (provider.metadata?.workspace || 'default')
+  const id = provider.type ?? ''
+  return useQuery({
+    queryKey: ['gw', gw, 'call', 'GetProviderProfile', profileWs || 'platform', { id }],
+    queryFn: () =>
+      profileWs
+        ? api.call(gw, 'GetProviderProfile', { id }, profileWs)
+        : api.call(gw, 'GetProviderProfile', { id }, '', true),
+    enabled: !!gw && !!id && valid,
+    placeholderData: undefined,
+    retry: false,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    staleTime: 60_000,
+  })
+}
 
 // ---------- local machine and WebUI ----------
 
