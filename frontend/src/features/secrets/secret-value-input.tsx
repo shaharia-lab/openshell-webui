@@ -48,9 +48,11 @@ export function SecretValueInput({
   useEffect(() => {
     mountedRef.current = true
     const gen = genRef
+    const content = contentRef
     return () => {
       mountedRef.current = false
       gen.current++
+      content.current = null
     }
   }, [])
 
