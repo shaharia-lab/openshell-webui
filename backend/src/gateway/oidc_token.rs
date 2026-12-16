@@ -49,7 +49,7 @@ struct TokenFile {
     expires_at: Option<u64>,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -92,6 +92,77 @@ pub async fn token_state(gateway_dir: &Path) -> TokenState {
         Ok(Ok(t)) => TokenState::Valid { expires_at: t.expires_at },
         Ok(Err(state)) => state,
         Err(_) => TokenState::Unreadable,
+    }
+}
+
+// ---- write side (PR 12) ----
+
+/// The CLI's token bundle (`openshell-bootstrap/src/oidc_token.rs`): the same
+/// fields, attributes and order, so the file is byte-for-byte what the CLI
+/// writes. `Debug` redacts both tokens.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct OidcTokenBundle {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub issuer: String,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_credentials: bool,
+}
+
+impl std::fmt::Debug for OidcTokenBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcTokenBundle")
+            .field("access_token", &"[redacted]")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[redacted]"))
+            .field("expires_at", &self.expires_at)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_credentials", &self.client_credentials)
+            .finish()
+    }
+}
+
+/// The bundle the CLI stores after an interactive login
+/// (`bundle_from_oauth2_response`): `expires_at = now + expires_in`, the
+/// refresh token as returned (even blank), the issuer verbatim, no id token.
+pub fn bundle_from_tokens(t: &crate::oauth::Tokens, issuer: &str, client_id: &str, now: u64) -> OidcTokenBundle {
+    OidcTokenBundle {
+        access_token: t.access_token.clone(),
+        refresh_token: t.refresh_token.clone(),
+        expires_at: t.expires_in.map(|s| now.saturating_add(s)),
+        issuer: issuer.to_owned(),
+        client_id: client_id.to_owned(),
+        client_credentials: false,
+    }
+}
+
+/// The file bytes: pretty JSON as `serde_json::to_string_pretty`, no trailing newline.
+pub fn to_json(b: &OidcTokenBundle) -> Vec<u8> {
+    serde_json::to_vec_pretty(b).expect("a token bundle always serializes")
+}
+
+/// What `/api/gateways` reports about a gateway's token: no timestamp, no token.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenSummary {
+    Valid,
+    Expired,
+    Missing,
+    Unreadable,
+}
+
+impl From<&TokenState> for TokenSummary {
+    fn from(s: &TokenState) -> Self {
+        match s {
+            TokenState::Missing => TokenSummary::Missing,
+            TokenState::Unreadable | TokenState::NoAccessToken => TokenSummary::Unreadable,
+            TokenState::Expired { .. } => TokenSummary::Expired,
+            TokenState::Valid { .. } => TokenSummary::Valid,
+        }
     }
 }
 
@@ -155,5 +226,89 @@ mod tests {
             serde_json::to_value(TokenState::Expired { expires_at: 1 }).unwrap(),
             serde_json::json!({"Expired": {"expires_at": 1}})
         );
+    }
+}
+
+#[cfg(test)]
+mod write_side_tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::oauth::Tokens;
+
+    const FIXTURE: &str = include_str!("testdata/oidc-token-bundle.json");
+
+    fn tokens(access: &str, refresh: Option<&str>, expires_in: Option<u64>) -> Tokens {
+        Tokens {
+            access_token: access.into(),
+            refresh_token: refresh.map(str::to_owned),
+            id_token: Some("fake-id-token-not-real".into()),
+            expires_in,
+            token_type: Some("Bearer".into()),
+        }
+    }
+
+    #[test]
+    fn serialization_matches_the_cli_fixture_byte_for_byte() {
+        let t = tokens("conformance-access-token", Some("conformance-refresh-token"), Some(4_102_444_800 - 1_000));
+        let b = bundle_from_tokens(&t, "https://issuer.example.com", "openshell-cli", 1_000);
+        assert_eq!(b.expires_at, Some(4_102_444_800));
+        assert_eq!(to_json(&b), FIXTURE.trim_end().as_bytes());
+        assert_eq!(serde_json::from_str::<OidcTokenBundle>(FIXTURE).unwrap(), b);
+    }
+
+    #[test]
+    fn bundle_matches_cli_for_optional_fields() {
+        let t = Tokens {
+            access_token: "a".into(),
+            refresh_token: None,
+            id_token: None,
+            expires_in: None,
+            token_type: None,
+        };
+        let b = bundle_from_tokens(&t, "https://idp.test/realms/x/", "c", 1_000);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_json(&b)).unwrap(),
+            json!({"access_token":"a","issuer":"https://idp.test/realms/x/","client_id":"c"})
+        );
+        let blank = bundle_from_tokens(&tokens("a", Some(""), None), "i", "c", 5);
+        assert_eq!(blank.refresh_token.as_deref(), Some(""));
+        assert!(String::from_utf8(to_json(&blank)).unwrap().contains(r#""refresh_token": """#));
+        let sat = bundle_from_tokens(&tokens("a", None, Some(u64::MAX)), "i", "c", 5);
+        assert_eq!(sat.expires_at, Some(u64::MAX));
+        assert!(!to_json(&b).ends_with(b"\n"));
+    }
+
+    #[tokio::test]
+    async fn the_read_side_parses_what_the_write_side_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let b = bundle_from_tokens(&tokens("fake-written-access", Some("r"), Some(3600)), "i", "c", now);
+        std::fs::write(tmp.path().join(TOKEN_FILE), to_json(&b)).unwrap();
+        assert_eq!(token_state(tmp.path()).await, TokenState::Valid { expires_at: Some(now + 3600) });
+        let loaded = read_token(tmp.path()).unwrap();
+        assert_eq!(loaded.access_token, "fake-written-access");
+        assert_eq!(loaded.expires_at, Some(now + 3600));
+        std::fs::write(tmp.path().join(TOKEN_FILE), FIXTURE).unwrap();
+        assert_eq!(token_state(tmp.path()).await, TokenState::Valid { expires_at: Some(4_102_444_800) });
+    }
+
+    #[test]
+    fn summary_projection_and_debug_redaction() {
+        assert_eq!(TokenSummary::from(&TokenState::Missing), TokenSummary::Missing);
+        assert_eq!(TokenSummary::from(&TokenState::Unreadable), TokenSummary::Unreadable);
+        assert_eq!(TokenSummary::from(&TokenState::NoAccessToken), TokenSummary::Unreadable);
+        assert_eq!(TokenSummary::from(&TokenState::Expired { expires_at: 7 }), TokenSummary::Expired);
+        assert_eq!(TokenSummary::from(&TokenState::Valid { expires_at: Some(9) }), TokenSummary::Valid);
+        assert_eq!(TokenSummary::from(&TokenState::Valid { expires_at: None }), TokenSummary::Valid);
+        let names: Vec<Value> =
+            [TokenSummary::Valid, TokenSummary::Expired, TokenSummary::Missing, TokenSummary::Unreadable]
+                .iter()
+                .map(|s| serde_json::to_value(s).unwrap())
+                .collect();
+        assert_eq!(names, [json!("valid"), json!("expired"), json!("missing"), json!("unreadable")]);
+        let b = bundle_from_tokens(&tokens("fake-acc-secret-1", Some("fake-ref-secret-1"), Some(1)), "i", "c", 1);
+        let dbg = format!("{b:?} {b:#?}");
+        assert!(!dbg.contains("fake-acc-secret-1") && !dbg.contains("fake-ref-secret-1"), "{dbg}");
     }
 }

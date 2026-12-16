@@ -216,4 +216,45 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert!(read_oidc_token("gw", &file).unwrap_err().message().starts_with("no OIDC token"));
     }
+
+    #[tokio::test]
+    async fn the_cached_client_picks_up_a_new_token_without_reconnect() {
+        use crate::{gateway::oidc_token, oauth::Tokens};
+        let tmp = tempfile::tempdir().unwrap();
+        let gw = Gateway {
+            name: "corp".into(),
+            endpoint: "https://127.0.0.1:1".into(),
+            auth_mode: AuthMode::Oidc,
+            is_remote: false,
+            remote_host: None,
+            oidc_issuer: Some("https://idp.test".into()),
+            oidc_client_id: None,
+            oidc_audience: None,
+            oidc_scopes: None,
+            oidc_token: None,
+            active: false,
+            local: true,
+            dir: tmp.path().to_path_buf(),
+        };
+        let client = GatewayClient::connect(&gw).unwrap();
+        assert_eq!(client.request((), None).unwrap_err().code(), tonic::Code::Unauthenticated);
+        let write = |t: &str| {
+            let tokens = Tokens {
+                access_token: t.into(),
+                refresh_token: None,
+                id_token: None,
+                expires_in: None,
+                token_type: None,
+            };
+            let b = oidc_token::bundle_from_tokens(&tokens, "https://idp.test", "openshell-cli", 1);
+            std::fs::write(tmp.path().join("oidc_token.json"), oidc_token::to_json(&b)).unwrap();
+        };
+        let bearer = |c: &GatewayClient| {
+            c.request((), None).unwrap().metadata().get("authorization").unwrap().to_str().unwrap().to_owned()
+        };
+        write("fake-t1");
+        assert_eq!(bearer(&client), "Bearer fake-t1");
+        write("fake-t2");
+        assert_eq!(bearer(&client), "Bearer fake-t2");
+    }
 }
