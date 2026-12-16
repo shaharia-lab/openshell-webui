@@ -16,6 +16,7 @@ use super::proto_json::ProtoJson;
 use crate::{
     error::{ApiError, ApiResult},
     gateway::Gateway,
+    ssh_config,
     state::AppState,
     validate,
     workspace::Workspace,
@@ -40,6 +41,38 @@ pub fn routes() -> Router<AppState> {
         .route("/api/gw/{gw}/sandboxes/{name}/effective-policy", get(effective_policy))
         .route("/api/gw/{gw}/sandboxes/{name}/policy-history", get(policy_history))
         .route("/api/gw/{gw}/sandboxes/{name}/logs", get(logs))
+        .route("/api/gw/{gw}/sandboxes/{name}/ssh-config", get(ssh_config))
+}
+
+const SSH_CONFIG_NEEDS_WORKSPACE: &str = "ssh-config needs the sandbox's workspace";
+const SSH_CONFIG_UNUSABLE_PATH: &str =
+    "the OpenShell config path cannot be used in an SSH config: it contains '\"', '\\', \"${\" or a newline";
+
+/// The CLI's `sandbox ssh-config` block. Makes no gateway call: the
+/// workspace is the one the browser's route names, as the CLI uses its
+/// `--workspace` as given.
+async fn ssh_config(
+    State(s): State<AppState>,
+    Path((gw, name)): Path<(String, String)>,
+    Query(q): Query<ScopeQuery>,
+) -> ApiResult<Json<Value>> {
+    let name = sandbox_name(&name)?;
+    let workspace = match q.workspace()? {
+        Workspace::Named(ws) => ws,
+        Workspace::All => return Err(ApiError::bad_request(SSH_CONFIG_NEEDS_WORKSPACE)),
+    };
+    let gateway = s.gateways.registry().get(&gw)?;
+    // `which` stats PATH entries: blocking file access.
+    let exe = tokio::task::spawn_blocking(|| crate::local::command::which("openshell")).await.ok().flatten();
+    let cli_found = exe.is_some();
+    let exe = exe.map_or_else(|| "openshell".to_owned(), |p| p.display().to_string());
+    let text = ssh_config::render(&exe, s.gateways.registry().dir(), &gateway.name, name, &workspace)
+        .map_err(|ssh_config::Error::UnusablePath| ApiError::internal(SSH_CONFIG_UNUSABLE_PATH))?;
+    Ok(Json(json!({
+        "text": text,
+        "cli_found": cli_found,
+        "cli_command": ssh_config::cli_command(&gateway.name, &workspace, name),
+    })))
 }
 
 #[derive(Debug, Default, Deserialize)]

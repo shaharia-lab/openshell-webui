@@ -1,5 +1,5 @@
-//! Endpoints for data from this machine: Docker containers and the local
-//! gateway's logs.
+//! Endpoints for data from this machine: Docker containers, the local
+//! gateway's logs, and diagnostics.
 
 use axum::{
     Json, Router,
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    diagnostics::{self, Report},
     error::{ApiError, ApiResult},
     local::docker::Container,
     state::AppState,
@@ -18,7 +19,14 @@ use crate::{
 };
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/local/containers", get(containers)).route("/api/local/gateway-log", get(gateway_log))
+    Router::new()
+        .route("/api/local/containers", get(containers))
+        .route("/api/local/gateway-log", get(gateway_log))
+        .route("/api/diagnostics", get(diagnostics))
+}
+
+async fn diagnostics(State(s): State<AppState>) -> ApiResult<Json<Report>> {
+    Ok(Json(diagnostics::collect(&s.gateways, s.docker.as_ref(), diagnostics::TIMEOUT).await?))
 }
 
 async fn containers(State(s): State<AppState>) -> ApiResult<Json<Vec<Container>>> {

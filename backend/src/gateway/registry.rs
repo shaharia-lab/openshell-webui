@@ -3,6 +3,7 @@
 //! `active_gateway` file (or `$OPENSHELL_GATEWAY`).
 
 use std::{
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
@@ -66,11 +67,7 @@ impl Registry {
     /// The registry the CLI uses: `$XDG_CONFIG_HOME/openshell`, by default
     /// `~/.config/openshell`.
     pub fn from_env() -> Self {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
-            .unwrap_or_else(|| PathBuf::from(".config"));
-        Self::new(base.join("openshell"))
+        Self::new(config_base(std::env::var_os("XDG_CONFIG_HOME"), std::env::home_dir()))
     }
 
     pub fn dir(&self) -> &Path {
@@ -114,6 +111,16 @@ impl Registry {
         }
         fs::read_to_string(self.dir.join("active_gateway")).ok().map(|s| s.trim().to_owned())
     }
+}
+
+/// `$XDG_CONFIG_HOME/openshell`, else `~/.config/openshell`. An empty
+/// `XDG_CONFIG_HOME` counts as unset, as it does for the CLI.
+fn config_base(xdg: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
+    xdg.filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("openshell")
 }
 
 /// A gateway name the CLI accepts: `[A-Za-z0-9._-]{1,64}`, not `.` or `..`.
@@ -192,6 +199,14 @@ mod tests {
         assert!(reg.list().unwrap().is_empty());
         assert_eq!(reg.get("nope").unwrap_err().status, axum::http::StatusCode::NOT_FOUND);
         assert_eq!(reg.get("../x").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn config_base_treats_empty_xdg_as_unset() {
+        let home = Some(PathBuf::from("/h"));
+        assert_eq!(config_base(Some("".into()), home.clone()), Path::new("/h/.config/openshell"));
+        assert_eq!(config_base(None, home.clone()), Path::new("/h/.config/openshell"));
+        assert_eq!(config_base(Some("/x".into()), home), Path::new("/x/openshell"));
     }
 
     #[test]

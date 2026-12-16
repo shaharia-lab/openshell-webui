@@ -115,6 +115,14 @@ mod tests {
     }
 
     #[test]
+    fn backend_only_methods_are_not_allowlisted() {
+        for name in ["CreateSshSession", "RevokeSshSession", "ForwardTcp", "Health"] {
+            assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
+            assert_eq!(lookup(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn sensitive_methods_are_not_allowlisted() {
         for name in [
             "IssueSandboxToken",

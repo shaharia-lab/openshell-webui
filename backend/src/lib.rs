@@ -23,6 +23,7 @@ pub mod reflect;
 pub mod rpcs;
 pub mod sandbox_fs;
 pub mod sensitive;
+pub mod ssh_config;
 pub mod state;
 pub mod validate;
 pub mod workspace;

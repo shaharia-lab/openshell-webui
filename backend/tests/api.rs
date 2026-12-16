@@ -1085,3 +1085,85 @@ async fn a_hanging_gateway_does_not_block_the_others() {
     assert_eq!(oidc["login_prompt_required"], false);
     assert_eq!(r["docker"]["available"], false);
 }
+
+#[tokio::test]
+async fn diagnostics_without_docker() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/diagnostics")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["docker"], json!({"available": false, "error": "docker CLI not found on the WebUI's PATH"}));
+    let mut row = body["gateways"][0].clone();
+    assert!(row["latency_ms"].is_u64(), "{row}");
+    row["latency_ms"] = json!(0);
+    assert_eq!(
+        row,
+        json!({"name": "fake", "auth_mode": "plaintext", "health": "ok", "latency_ms": 0,
+               "oidc_token": null, "login_prompt_required": false})
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_never_returns_token_strings() {
+    let h = harness(false).await;
+    add_gateway(&h, "oidc-gw", json!({ "gateway_endpoint": fake_endpoint(&h), "auth_mode": "oidc" }));
+    let dir = h.dir.path().join("gateways/oidc-gw");
+    std::fs::write(
+        dir.join("oidc_token.json"),
+        json!({"access_token": SENTINEL, "refresh_token": "SENTINEL-refresh", "expires_at": 99_999_999_999u64,
+               "issuer": "https://idp.test", "client_id": "c"})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("oidc_login_prompt_required"), "").unwrap();
+
+    let res = h.app.clone().oneshot(get("/api/diagnostics")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let text = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(!text.contains(SENTINEL) && !text.contains("SENTINEL-refresh"), "{text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    let r = row(&body, "oidc-gw");
+    assert_eq!(r["oidc_token"], json!({"state": "valid", "expires_at": "5138-11-16T09:46:39Z"}));
+    assert_eq!(r["login_prompt_required"], true);
+
+    std::fs::write(dir.join("oidc_token.json"), "{}").unwrap();
+    let (_, body) = send(&h.app, get("/api/diagnostics")).await;
+    assert_eq!(row(&body, "oidc-gw")["oidc_token"], json!({"state": "no_access_token"}));
+    assert!(h.audit.tail(10).is_empty(), "diagnostics is a read and is not audited");
+}
+
+#[tokio::test]
+async fn health_is_not_callable_from_the_browser() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/Health", json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body["error"].as_str().unwrap().contains("method not available in the WebUI"), "{body}");
+}
+
+#[tokio::test]
+async fn route_reports_cli_found_and_cli_command() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/gw/fake/sandboxes/demo/ssh-config?workspace=team")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body["text"].as_str().unwrap();
+    assert!(text.starts_with("Host openshell-demo.team\n    User sandbox\n"), "{text}");
+    let pin = format!("UserKnownHostsFile \"{}/known_hosts/fake/openshell-demo.team\"", h.dir.path().display());
+    assert!(text.contains(&pin), "{text}");
+    assert!(text.contains(" ssh-proxy --gateway-name fake --name demo --workspace team --known-hosts "), "{text}");
+    assert_eq!(body["cli_command"], "openshell -g fake --workspace team sandbox ssh-config demo");
+    let found = openshell_webui::local::command::which("openshell").is_some();
+    assert_eq!(body["cli_found"], found);
+    if !found {
+        assert!(text.contains("    ProxyCommand openshell ssh-proxy "), "{text}");
+    }
+
+    let (status, body) = send(&h.app, get("/api/gw/fake/sandboxes/demo/ssh-config?workspace=*")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "ssh-config needs the sandbox's workspace");
+    let (status, _) = send(&h.app, get("/api/gw/fake/sandboxes/bad%20name/ssh-config?workspace=team")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send(&h.app, get("/api/gw/nope/sandboxes/demo/ssh-config?workspace=team")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = send(&h.app, get("/api/gw/fake/sandboxes/demo/ssh-config")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["text"].as_str().unwrap().contains("openshell-demo.default"));
+}
