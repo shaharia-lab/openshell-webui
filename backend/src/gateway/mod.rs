@@ -2,6 +2,7 @@
 
 mod client;
 mod codec;
+pub mod endpoint;
 pub mod oidc_token;
 pub mod registry;
 pub mod registry_write;
