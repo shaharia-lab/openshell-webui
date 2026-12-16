@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     net::Ipv4Addr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -40,29 +40,37 @@ use crate::{
 #[derive(Default)]
 struct Live {
     connections: AtomicU32,
-    last_error: Mutex<Option<&'static str>>,
-    ended_at: Mutex<Option<String>>,
+    /// One lock for both, so no reader sees a reason without its `ended_at`.
+    outcome: Mutex<Outcome>,
+}
+
+#[derive(Default, Clone)]
+struct Outcome {
+    last_error: Option<&'static str>,
+    ended_at: Option<String>,
 }
 
 impl Live {
+    fn outcome(&self) -> MutexGuard<'_, Outcome> {
+        self.outcome.lock().expect("forward lock poisoned")
+    }
+
     /// Records a per-connection or health error; an ended forward keeps the
     /// reason it ended with.
     fn set_error(&self, text: &'static str) {
-        let ended = self.ended_at.lock().expect("forward lock poisoned");
-        if ended.is_none() {
-            *self.last_error.lock().expect("forward lock poisoned") = Some(text);
+        let mut outcome = self.outcome();
+        if outcome.ended_at.is_none() {
+            outcome.last_error = Some(text);
         }
     }
 
     /// Marks the forward ended with `text` as its reason.
     fn end(&self, text: &'static str) {
-        let mut ended = self.ended_at.lock().expect("forward lock poisoned");
-        *self.last_error.lock().expect("forward lock poisoned") = Some(text);
-        *ended = Some(audit::now_rfc3339());
+        *self.outcome() = Outcome { last_error: Some(text), ended_at: Some(audit::now_rfc3339()) };
     }
 
     fn ended(&self) -> bool {
-        self.ended_at.lock().expect("forward lock poisoned").is_some()
+        self.outcome().ended_at.is_some()
     }
 }
 
@@ -138,10 +146,11 @@ impl Slot {
     }
 
     fn snapshot(&self) -> ForwardInfo {
+        let Outcome { last_error, ended_at } = self.live.outcome().clone();
         ForwardInfo {
             connections: self.live.connections.load(Ordering::SeqCst),
-            last_error: self.live.last_error.lock().expect("forward lock poisoned").map(str::to_owned),
-            ended_at: self.live.ended_at.lock().expect("forward lock poisoned").clone(),
+            last_error: last_error.map(str::to_owned),
+            ended_at,
             ..self.info.clone()
         }
     }
@@ -325,10 +334,8 @@ fn running(slots: &HashMap<String, Slot>) -> usize {
 
 /// Keeps at most `MAX_FORWARDS` ended forwards, dropping the oldest ended first.
 fn prune(slots: &mut HashMap<String, Slot>) {
-    let mut ended: Vec<(String, String)> = slots
-        .iter()
-        .filter_map(|(id, s)| s.live.ended_at.lock().expect("forward lock poisoned").clone().map(|t| (t, id.clone())))
-        .collect();
+    let mut ended: Vec<(String, String)> =
+        slots.iter().filter_map(|(id, s)| s.live.outcome().ended_at.clone().map(|t| (t, id.clone()))).collect();
     if ended.len() <= MAX_FORWARDS {
         return;
     }
@@ -460,4 +467,71 @@ fn spawn_conn(fwd: &Arc<Fwd>, socket: TcpStream, token: &CancellationToken) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, thread};
+
+    use super::*;
+
+    /// Lists forwards while their tasks record an error and end them. A lock
+    /// order inversion would hang the lister, and a snapshot must never split
+    /// a reason from its `ended_at`.
+    #[tokio::test]
+    async fn listing_races_errors_and_ends_without_deadlock() {
+        const ROUNDS: usize = 25_000;
+        let fw = Forwards::new(Duration::from_secs(3600));
+        let live = Arc::new(Mutex::new(Arc::new(Live::default())));
+        let start = Arc::new(Barrier::new(3));
+        let finish = Arc::new(Barrier::new(3));
+        let accept = tokio::spawn(async {}).abort_handle();
+
+        for write in [|l: &Live| l.set_error(texts::HEALTH_UNKNOWN), |l: &Live| l.end(texts::SANDBOX_GONE)] {
+            let (live, start, finish) = (Arc::clone(&live), Arc::clone(&start), Arc::clone(&finish));
+            thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    start.wait();
+                    let current = Arc::clone(&live.lock().unwrap());
+                    write(&current);
+                    finish.wait();
+                }
+            });
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let info = ForwardInfo {
+                id: "f".into(),
+                gw: "gw".into(),
+                workspace: "default".into(),
+                sandbox: "sb".into(),
+                target: Target::Tcp { host: "127.0.0.1".into(), port: 8080 },
+                local_addr: "127.0.0.1:1".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                connections: 0,
+                last_error: None,
+                ended_at: None,
+            };
+            let mut mixed = 0;
+            for _ in 0..ROUNDS {
+                let fresh = Arc::new(Live::default());
+                *live.lock().unwrap() = Arc::clone(&fresh);
+                let slot =
+                    Slot { info: info.clone(), live: fresh, token: CancellationToken::new(), accept: accept.clone() };
+                fw.slots.lock().unwrap().insert("f".into(), slot);
+                start.wait();
+                for _ in 0..4 {
+                    let seen = &fw.list()[0];
+                    let gone = seen.last_error.as_deref() == Some(texts::SANDBOX_GONE);
+                    mixed += usize::from(gone != seen.ended_at.is_some());
+                }
+                finish.wait();
+                let last = &fw.list()[0];
+                mixed += usize::from(last.last_error.as_deref() != Some(texts::SANDBOX_GONE));
+            }
+            let _ = done.send(mixed);
+        });
+        let mixed = wait.recv_timeout(Duration::from_secs(60)).expect("listing deadlocked with a forward task");
+        assert_eq!(mixed, 0, "a snapshot split a reason from its ended_at");
+    }
 }
