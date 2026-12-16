@@ -9,6 +9,7 @@ import { DataTable } from '@/components/common/data-table'
 import { EmptyState } from '@/components/common/empty-state'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import {
   Card,
   CardAction,
@@ -32,12 +33,19 @@ const CLOCK_MS = 5000
 const NOTICE: ReadonlySet<PermanentKind> = new Set(['unsupported', 'disabled'])
 
 /**
+ * Stopped kinds that may clear without a gateway or workspace change: upstream
+ * answers FailedPrecondition both when discovery is off and when one route
+ * cannot be listed. Retried only on request, so a disabled gateway is not polled.
+ */
+const RETRY: ReadonlySet<PermanentKind> = new Set(['disabled'])
+
+/**
  * The service routes the gateway reports, kept live over SSE. Endpoints are
  * supervisor TLS endpoints, so hostnames and endpoints are plain text, never
  * links.
  */
 export function RoutesSection({ gw, ws }: { gw: string; ws: string }) {
-  const { routes, loaded, status, stopped, updatedAt } = useServiceRoutes(gw, ws)
+  const { routes, loaded, status, stopped, updatedAt, retry } = useServiceRoutes(gw, ws)
   const hasExpiry = routes.some((r) => r.expires_at)
 
   // One clock for "(expired)" and "Last updated"; it ticks even while live.
@@ -137,7 +145,14 @@ export function RoutesSection({ gw, ws }: { gw: string; ws: string }) {
       {status === 'stopped' && stopped ? (
         <CardContent className="py-4">
           {NOTICE.has(stopped) ? (
-            <p className="text-sm text-muted-foreground">{ROUTE_ERROR_TEXT[stopped]}</p>
+            <div className="flex items-center justify-between gap-4">
+              <p className="text-sm text-muted-foreground">{ROUTE_ERROR_TEXT[stopped]}</p>
+              {RETRY.has(stopped) && (
+                <Button variant="outline" size="sm" onClick={retry}>
+                  Retry
+                </Button>
+              )}
+            </div>
           ) : (
             <Alert variant="destructive">
               <TriangleAlertIcon />

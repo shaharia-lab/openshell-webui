@@ -1,4 +1,5 @@
 import { act, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -159,6 +160,43 @@ describe('Routes section', () => {
     const alert = await within(routesCard()).findByRole('alert')
     expect(alert).toHaveTextContent(ROUTE_ERROR_TEXT.denied)
     expect(screen.queryByText(/detail-not-for-browser/)).toBeNull()
+  })
+
+  it('an initial FailedPrecondition offers Retry, which shows the routes once the gateway is healthy', async () => {
+    let healthy = false
+    let fetches = 0
+    server.use(
+      http.get('/api/gw/:gw/service-routes', () => {
+        fetches++
+        return healthy
+          ? HttpResponse.json({ snapshot: { revision: 'r1', routes: [web] } })
+          : HttpResponse.json({ error: 'x', code: 'FailedPrecondition' }, { status: 400 })
+      }),
+    )
+    const user = userEvent.setup()
+    renderApp(<ServicesPage />, { route: '/services' })
+    expect(await within(routesCard()).findByText(ROUTE_ERROR_TEXT.disabled)).toBeInTheDocument()
+    expect(fetches).toBe(1)
+    healthy = true
+    await user.click(within(routesCard()).getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('web.apps.test')).toBeInTheDocument()
+    expect(within(routesCard()).queryByText(ROUTE_ERROR_TEXT.disabled)).toBeNull()
+    expect(within(routesCard()).queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(fetches).toBe(2)
+    expect(FakeEventSource.instances).toHaveLength(1)
+  })
+
+  it('an older gateway offers no Retry', async () => {
+    server.use(
+      http.get('/api/gw/:gw/service-routes', () =>
+        HttpResponse.json({ error: 'x', code: 'Unimplemented' }, { status: 501 }),
+      ),
+    )
+    renderApp(<ServicesPage />, { route: '/services' })
+    expect(
+      await screen.findByText('This gateway does not report service routes.'),
+    ).toBeInTheDocument()
+    expect(within(routesCard()).queryByRole('button', { name: 'Retry' })).toBeNull()
   })
 
   it('shows an empty state when there are no routes', async () => {

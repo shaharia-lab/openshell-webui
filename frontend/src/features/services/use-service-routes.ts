@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { api } from '@/api/client'
 import type { DiscoveredServiceRoute, ServiceRouteSnapshot } from '@/gen/openshell'
@@ -33,6 +33,11 @@ export interface ServiceRoutesState {
   updatedAt?: number
 }
 
+export interface ServiceRoutesResult extends ServiceRoutesState {
+  /** Starts the current gw/ws over from scratch, e.g. after a stop. */
+  retry: () => void
+}
+
 interface KeyedState extends ServiceRoutesState {
   /** The gw/ws this state belongs to; state of an older key is never returned. */
   key: string
@@ -52,7 +57,7 @@ const fresh = (key: string): KeyedState => ({
  * - Every snapshot replaces the whole list; an equal revision changes no route
  *   data, but every valid stream snapshot sets the status to `live`.
  * - Permanent errors (see `classifyRouteError`) clear the list and stop until
- *   gw/ws changes or the page reloads. Transient ones keep the list, mark it
+ *   gw/ws changes, `retry` is called or the page reloads. Transient ones keep the list, mark it
  *   `stale` and reconnect with jittered exponential backoff; only a healthy
  *   connection (open >= MIN_HEALTHY_MS and delivered a snapshot) resets it.
  * - One deadline timer per connection: CONNECT_TIMEOUT_MS for the snapshot GET
@@ -69,9 +74,11 @@ const fresh = (key: string): KeyedState => ({
  * documented exception to the `src/api/` rule, because streaming state with
  * reconnects and generations does not fit a query cache. No toasts.
  */
-export function useServiceRoutes(gw: string, ws: string): ServiceRoutesState {
+export function useServiceRoutes(gw: string, ws: string): ServiceRoutesResult {
   const key = `${gw}|${ws}`
   const [state, setState] = useState<KeyedState>(() => fresh(key))
+  /** Bumped by `retry` to run the effect again for the same gw/ws. */
+  const [run, setRun] = useState(0)
 
   useEffect(() => {
     if (!gw) return
@@ -248,8 +255,15 @@ export function useServiceRoutes(gw: string, ws: string): ServiceRoutesState {
       disposed = true
       finish()
     }
-  }, [gw, ws, key])
+  }, [gw, ws, key, run])
 
+  const retry = useCallback(() => {
+    setState(fresh(key))
+    setRun((n) => n + 1)
+  }, [key])
   const empty = useMemo(() => fresh(key), [key])
-  return state.key === key ? state : empty
+  return useMemo(
+    () => ({ ...(state.key === key ? state : empty), retry }),
+    [state, key, empty, retry],
+  )
 }

@@ -255,6 +255,25 @@ describe('error table', () => {
     await expectDelay(2000)
   })
 
+  it('retry restarts a stopped scope from scratch and does not poll on its own', async () => {
+    respond = () => gatewayError('FailedPrecondition')
+    const { result } = await start()
+    expect(result.current.stopped).toBe('disabled')
+    await advance(120_000)
+    expect(fetches).toBe(1)
+    respond = () => HttpResponse.json(r1)
+    drive(() => result.current.retry())
+    expect(result.current.status).toBe('connecting')
+    expect(result.current.stopped).toBeUndefined()
+    await settle()
+    expect(fetches).toBe(2)
+    expect(result.current.routes).toHaveLength(2)
+    expect(FakeEventSource.instances).toHaveLength(1)
+    drive(() => es(0).open())
+    drive(() => es(0).message(r1))
+    expect(result.current.status).toBe('live')
+  })
+
   it('Unauthenticated resumes only after the gateway or workspace changes', async () => {
     respond = () => gatewayError('Unauthenticated')
     const { result, rerender } = await start()
