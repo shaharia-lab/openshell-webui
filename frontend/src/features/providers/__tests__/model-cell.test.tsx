@@ -225,6 +225,20 @@ describe('ModelCell', () => {
     expect(calls.some((u) => u.searchParams.get('workspace') === '*')).toBe(false)
   })
 
+  it('falls back to the configured model when a row cannot be looked up', async () => {
+    setSession({ model_discovery: true })
+    const noWs = {
+      metadata: { id: 'x', name: 'nows', workspace: '' },
+      type: 'openai',
+      config: { model: 'gpt-5' },
+    }
+    const calls = setup({}, [noWs])
+    renderApp(<ProvidersPage />, { route: '/providers' })
+    act(() => usePreferences.setState({ workspace: '*' }))
+    expect(await (await modelCell('nows')).findByText('gpt-5 (configured)')).toBeInTheDocument()
+    expect(calls).toHaveLength(0)
+  })
+
   it('does not show old rows or look them up after a workspace switch', async () => {
     setSession({ model_discovery: true })
     const calls = setup({ 'old-a': endpoint([{ id: 'old-model', status: 'loaded' }]) })

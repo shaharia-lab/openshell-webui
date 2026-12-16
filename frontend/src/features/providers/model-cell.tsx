@@ -1,7 +1,7 @@
 import { RefreshCwIcon } from 'lucide-react'
 
 import { useProviderModels, useSession } from '@/api/queries'
-import type { ModelInfo } from '@/api/types'
+import { ALL_WORKSPACES, type ModelInfo } from '@/api/types'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -25,12 +25,14 @@ export function ModelCell({ gw, ws, provider }: { gw: string; ws: string; provid
   const session = useSession()
   const name = provider.metadata?.name ?? ''
   const discovery = session.data?.model_discovery === true
-  const query = useProviderModels(gw, provider.metadata?.workspace || ws, name, {
-    enabled: discovery,
-  })
+  const rowWs = provider.metadata?.workspace || ws
+  // Same condition as useProviderModels' `enabled`: a row it cannot look up
+  // shows the configured value instead of waiting forever.
+  const lookup = discovery && !!name && !!rowWs && rowWs !== ALL_WORKSPACES
+  const query = useProviderModels(gw, rowWs, name, { enabled: discovery })
   const result = query.data
 
-  if (!discovery || query.isError || result?.source === 'unsupported')
+  if (!lookup || query.isError || result?.source === 'unsupported')
     return <Configured provider={provider} />
   if (!result) return <span className="text-muted-foreground">…</span>
 
