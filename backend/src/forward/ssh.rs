@@ -1,7 +1,15 @@
 //! The SSH arm of a forward, as the CLI's `openshell ssh-proxy`: per
 //! connection, a `GetSandbox` lookup, then `ForwardTcp` with the sandbox's
-//! direct SSH target when the gateway advertises it (Task 3: otherwise a
-//! session token). Every connection's inbound side passes a `HostKeyGate`.
+//! direct SSH target when the gateway advertises it, otherwise with a
+//! single-use session token from `CreateSshSession`, revoked right after the
+//! open. Every connection's inbound side passes a `HostKeyGate`.
+//!
+//! The session token lives only in a `Grant`, which derives nothing. It is
+//! moved out of the response in the statement that receives it, and the
+//! grant is parked in `ctx.guards` before the next `.await`, so a connection
+//! cancelled at any later point still revokes it (from `Grant::drop`, on
+//! `ctx.tasks`). No session response, init frame or revoke request is ever
+//! logged, formatted, stored or put into an error.
 //!
 //! `GetSandbox` here, like `CreateSshSession` and `RevokeSshSession`, uses
 //! the typed client (`client.typed()` with `client.request`), not
@@ -13,9 +21,13 @@
 //! The forward uses its registry gateway's client only: no address that a
 //! gateway response names is ever dialled.
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::task::TaskTracker;
 use tonic::{
     Code, Status,
     metadata::{AsciiMetadataValue, MetadataMap},
@@ -29,7 +41,10 @@ use super::{
 use crate::{
     error::ApiError,
     gateway::GatewayClient,
-    proto::api::{GetSandboxRequest, TcpForwardFrame, TcpForwardInit, tcp_forward_frame, tcp_forward_init},
+    proto::api::{
+        CreateSshSessionRequest, CreateSshSessionResponse, GetSandboxRequest, RevokeSshSessionRequest, SshRelayTarget,
+        TcpForwardFrame, TcpForwardInit, tcp_forward_frame, tcp_forward_init,
+    },
     sensitive,
     ssh_host_key::{Fingerprint, HostKeyGate},
     state::AppState,
@@ -37,10 +52,92 @@ use crate::{
 
 /// `GetSandbox` reply metadata advertising tokenless SSH.
 const DIRECT_SSH_HEADER: &str = "x-openshell-direct-ssh";
-/// The lookup `GetSandbox` (and, Task 3, `CreateSshSession`).
+/// The lookup `GetSandbox` and `CreateSshSession`.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The `ForwardTcp` open.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// `RevokeSshSession`, as the CLI.
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One SSH session token, revoked exactly once: by `revoke_spawned` right
+/// after the stream open, or by `Drop` when the last holder goes while the
+/// token is still held. Derives nothing, so it cannot be logged, cloned,
+/// printed or serialized.
+pub(crate) struct Grant {
+    token: Mutex<Option<String>>,
+    client: GatewayClient,
+    tasks: TaskTracker,
+}
+
+impl Grant {
+    /// Takes the token, if still held, and revokes it on `tasks`, so that
+    /// cancelling whoever awaits the handle does not cancel the revoke.
+    fn revoke_spawned(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let token = self.token.lock().expect("grant lock poisoned").take()?;
+        // Without a runtime (process teardown) the gateway's TTL is the backstop.
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(self.tasks.spawn_on(revoke_token(self.client.clone(), token), &runtime))
+    }
+
+    /// A copy of the token for the init frame; it lives no longer than the open.
+    fn token(&self) -> String {
+        self.token.lock().expect("grant lock poisoned").clone().unwrap_or_default()
+    }
+}
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        let _ = self.revoke_spawned();
+    }
+}
+
+/// `RevokeSshSession {token, allow_missing: true}` with a 2 s timeout, as the
+/// CLI's `revoke_grant`. A failure is only warned about, with no fields.
+async fn revoke_token(client: GatewayClient, token: String) {
+    let revoked = match client.request(RevokeSshSessionRequest { token, allow_missing: true }, Some(REVOKE_TIMEOUT)) {
+        Ok(req) => {
+            matches!(tokio::time::timeout(REVOKE_TIMEOUT, client.typed().revoke_ssh_session(req)).await, Ok(Ok(_)))
+        }
+        Err(_) => false,
+    };
+    if !revoked {
+        tracing::warn!("could not revoke an SSH session token");
+    }
+}
+
+/// `[A-Za-z0-9._~+/=-]{1,4096}`, as upstream's `validate_ssh_session_response`.
+fn valid_token(token: &str) -> bool {
+    (1..=4096).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
+}
+
+/// `CreateSshSession` for the connection's sandbox. The grant is parked in
+/// `ctx.guards` with no `.await` between the response and the parking, then
+/// the session is validated; a refused session is revoked when `ctx` drops.
+async fn create(client: &GatewayClient, ctx: &ConnCtx) -> Result<(Arc<Grant>, String), ForwardError> {
+    let msg =
+        CreateSshSessionRequest { sandbox: ctx.sandbox.clone(), workspace_scope: Some(ctx.workspace.selector_proto()) };
+    let req = client.request(msg, Some(CALL_TIMEOUT)).map_err(|_| ForwardError::connection(texts::SESSION_FAILED))?;
+    let res = tokio::time::timeout(CALL_TIMEOUT, client.typed().create_ssh_session(req)).await;
+    // From here to the parking below there is no `.await`.
+    let CreateSshSessionResponse { token, sandbox_id, .. } = match res {
+        Ok(Ok(res)) => res.into_inner(),
+        Ok(Err(status)) if status.code() == Code::PermissionDenied => {
+            return Err(ForwardError::connection(texts::SESSION_DENIED));
+        }
+        Ok(Err(_)) | Err(_) => return Err(ForwardError::connection(texts::SESSION_FAILED)),
+    };
+    let held = (!token.is_empty()).then_some(token);
+    let grant = Arc::new(Grant { token: Mutex::new(held), client: client.clone(), tasks: ctx.tasks.clone() });
+    ctx.guards.lock().expect("guards lock poisoned").push(Box::new(Arc::clone(&grant)));
+    let valid = grant.token.lock().expect("grant lock poisoned").as_deref().is_some_and(valid_token);
+    if !valid || !valid_sandbox_id(&sandbox_id) {
+        return Err(ForwardError::connection(texts::BAD_SESSION));
+    }
+    Ok((grant, sandbox_id))
+}
 
 /// What a connection needs from `GetSandbox`.
 pub(crate) struct SshSandbox {
@@ -131,18 +228,32 @@ pub(crate) async fn open(
         Err(LookupError::Invalid(text)) => return Err(ForwardError::connection(text)),
     };
     let gate: Box<dyn InboundGate> = Box::new(HostKeyGate::new(sb.fingerprint));
-    if !sb.direct {
-        return Err(ForwardError::connection(texts::SESSION_FAILED));
+    if sb.direct {
+        // A denied direct connection is never retried with a session token.
+        let init = init_frame(ctx, target, tcp_forward_init::Target::DirectSshSandboxId(sb.id), String::new());
+        let inbound =
+            replica::open_routed(client, init, outbound, sb.owner.as_ref(), OPEN_TIMEOUT).await.map_err(|status| {
+                match status.code() {
+                    Code::PermissionDenied => ForwardError::connection(texts::DIRECT_DENIED),
+                    _ => from_status(&status, target),
+                }
+            })?;
+        return Ok(Opened { inbound, gate: Some(gate) });
     }
-    // A denied direct connection is never retried with a session token.
-    let init = init_frame(ctx, target, tcp_forward_init::Target::DirectSshSandboxId(sb.id), String::new());
-    let inbound =
-        replica::open_routed(client, init, outbound, sb.owner.as_ref(), OPEN_TIMEOUT).await.map_err(|status| {
-            match status.code() {
-                Code::PermissionDenied => ForwardError::connection(texts::DIRECT_DENIED),
-                _ => from_status(&status, target),
-            }
-        })?;
+
+    let (grant, sandbox_id) = create(client, ctx).await?;
+    if sandbox_id != sb.id {
+        return Err(ForwardError::connection(texts::REPLACED));
+    }
+    let init = init_frame(ctx, target, tcp_forward_init::Target::Ssh(SshRelayTarget {}), grant.token());
+    let opened = replica::open_routed(client, init, outbound, sb.owner.as_ref(), OPEN_TIMEOUT).await;
+    // Revoke right after the open, also when it failed, as the CLI. If this
+    // wait is cancelled the spawned revoke still runs, and the parked grant
+    // finds no token left.
+    if let Some(revoke) = grant.revoke_spawned() {
+        let _ = revoke.await;
+    }
+    let inbound = opened.map_err(|status| from_status(&status, target))?;
     Ok(Opened { inbound, gate: Some(gate) })
 }
 
