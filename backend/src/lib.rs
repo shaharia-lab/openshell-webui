@@ -33,7 +33,7 @@ use crate::{
     audit::AuditLog,
     config::Config,
     gateway::{Gateways, Registry},
-    local::{docker::Docker, gateway_log::LogSource},
+    local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
     state::{AppState, Inner},
 };
 
@@ -49,6 +49,8 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
     if docker.is_none() {
         tracing::warn!("docker CLI not found; local container stats are disabled");
     }
+    // A configured root that is missing or not a directory stops startup.
+    let host_dirs = HostDirs::new(&config.mount_root)?;
     let state = AppState::new(Inner {
         gateway_logs: LogSource::detect(config.gateway_log_dir.clone()).await,
         audit: AuditLog::new(config.audit_log.clone().unwrap_or_else(AuditLog::default_path)),
@@ -59,6 +61,7 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         allowed_hosts: state::allowed_hosts(addr, &config.allowed_host),
         write_timeout: WRITE_TIMEOUT.max(config.timeout()),
         updates: Updates::new((!config.no_update_check).then(|| about::LATEST_RELEASE_URL.to_owned())),
+        host_dirs,
     });
     Ok((listener, state))
 }

@@ -6,7 +6,7 @@ use crate::{
     about::Updates,
     audit::AuditLog,
     gateway::Gateways,
-    local::{docker::Docker, gateway_log::LogSource},
+    local::{docker::Docker, gateway_log::LogSource, host_dirs::HostDirs},
 };
 
 pub struct Inner {
@@ -23,6 +23,8 @@ pub struct Inner {
     pub write_timeout: Duration,
     /// The latest-release lookup behind the sidebar's update notice.
     pub updates: Updates,
+    /// Host folders the browser may list and pick as mounts.
+    pub host_dirs: HostDirs,
 }
 
 #[derive(Clone)]

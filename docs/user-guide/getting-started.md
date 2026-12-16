@@ -77,6 +77,8 @@ docker run --rm --name openshell-webui \
 | `-v openshell-webui-state:...` | Keeps the audit log across restarts. |
 
 Add WebUI flags after the image name, for example `--read-only` or `--addr 127.0.0.1:9000`.
+To use `--mount-root`, also bind-mount each root at the same path; see
+[Mount roots](configuration.md#mount-roots).
 
 > [!WARNING]
 > The image has no `docker` CLI and no systemd journal. The Overview's live container stats and

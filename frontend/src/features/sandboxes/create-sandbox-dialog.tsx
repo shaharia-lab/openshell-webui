@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { KeyRoundIcon } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { useNavigate } from 'react-router'
 import { toast } from 'sonner'
@@ -14,12 +14,23 @@ import {
 } from './create/policy-builder'
 import { PolicySection } from './create/policy-section'
 import { ProviderPicker } from './create/provider-picker'
+import {
+  mountErrorHint,
+  mountLimit,
+  mountRowsSchema,
+  mountsAllowed,
+  type MountRow,
+} from './create/mounts'
+import { MountsEditor } from './create/mounts-editor'
 import { createSandboxRequest } from './create/request'
 import { serviceRowsSchema, type ServiceRow } from './create/services'
 import { ServicesEditor } from './create/services-editor'
 import { useRpc } from '@/api/mutations'
+import { errorMessage } from '@/api/errors'
 import {
   useGatewayInfo,
+  useGateways,
+  useMountRoots,
   useProfiles,
   useProviders,
   useTemplates,
@@ -87,6 +98,7 @@ const schema = z.object({
   env: envRowsSchema,
   labels: labelRowsSchema,
   services: serviceRowsSchema,
+  mounts: mountRowsSchema,
   rules: ruleRowsSchema,
 })
 type Values = z.infer<typeof schema>
@@ -102,6 +114,7 @@ const FIELD_SECTION: Record<string, string> = {
   env: 'env',
   labels: 'labels',
   services: 'services',
+  mounts: 'mounts',
 }
 
 const count = (rows: { key?: string; name?: string }[], word: string) => {
@@ -170,6 +183,7 @@ function CreateSandboxForm({
       env: [],
       labels: [],
       services: [],
+      mounts: [],
       rules: [emptyRuleRow()],
     },
   })
@@ -179,9 +193,9 @@ function CreateSandboxForm({
   const rows = useWatch({ control, name: 'rules' })
   const gpu = useWatch({ control, name: 'gpu' })
   const templateName = useWatch({ control, name: 'template' })
-  const [command, cpu, memory, env, labels, services] = useWatch({
+  const [command, cpu, memory, env, labels, services, mounts] = useWatch({
     control,
-    name: ['command', 'cpu', 'memory', 'env', 'labels', 'services'],
+    name: ['command', 'cpu', 'memory', 'env', 'labels', 'services', 'mounts'],
   })
 
   const workspaces = useWorkspaces(gw)
@@ -193,6 +207,30 @@ function CreateSandboxForm({
   const gpuSupported = !!(
     caps?.gpu?.default_selection_supported || caps?.gpu?.count_selection_supported
   )
+
+  // Mounts: only on a local gateway with mount roots, without a template, for a known driver.
+  const gateways = useGateways()
+  const mountRoots = useMountRoots()
+  const local = !!gateways.data?.find((g) => g.name === gw)?.local
+  // Another gateway's info, kept while this one's loads, must not decide the driver. This
+  // gateway's last good info does, even when a background refetch fails.
+  const driver =
+    info.data && !info.isPlaceholderData ? info.data.compute_drivers?.[0]?.name : undefined
+  const allowMounts = mountsAllowed({
+    local,
+    hasRoots: !!mountRoots.data?.roots.length,
+    template: templateName,
+    driver,
+    gpu,
+  })
+  const limit = mountLimit(driver ?? '')
+  useEffect(() => {
+    if (!allowMounts) setValue('mounts', [])
+  }, [allowMounts, setValue])
+  // Folders picked for one gateway or driver don't carry over to another.
+  useEffect(() => {
+    setValue('mounts', [])
+  }, [gw, driver, setValue])
 
   const providerHints = useMemo(() => {
     const byId = new Map((profiles.data?.profiles ?? []).map((p) => [p.id, p]))
@@ -221,8 +259,25 @@ function CreateSandboxForm({
         )
         return
       }
-      const body = createSandboxRequest({ ...v, services: v.services as ServiceRow[] }, pol.policy)
-      await create.mutateAsync({ ws: v.workspace, body })
+      const body = createSandboxRequest(
+        {
+          ...v,
+          services: v.services as ServiceRow[],
+          mounts: v.mounts as MountRow[],
+          driver: driver ?? '',
+          mountsAllowed: allowMounts,
+        },
+        pol.policy,
+      )
+      try {
+        await create.mutateAsync({ ws: v.workspace, body })
+      } catch (e) {
+        // Name the gateway setting when it refused the mounts.
+        const hint = body.spec?.template?.driver_config
+          ? mountErrorHint(errorMessage(e), driver ?? '')
+          : null
+        throw hint ? new Error(`${hint}\n\n${errorMessage(e)}`) : e
+      }
 
       if (pol.rules.length) {
         // Gateway default base: add the rules to the default policy.
@@ -562,6 +617,21 @@ function CreateSandboxForm({
                 </>
               )}
             </FormSection>
+            {allowMounts && (
+              <FormSection
+                title="Mounts"
+                summary={mounts.length ? `${mounts.length} of ${limit}` : 'None'}
+                {...sectionProps('mounts')}
+              >
+                <FieldDescription>
+                  Folders on this machine, shared into the sandbox under /sandbox/. Read-only by
+                  default. The gateway must set <code>allow_driver_config = true</code> and{' '}
+                  <code>enable_bind_mounts = true</code> for its driver in <code>gateway.toml</code>
+                  .
+                </FieldDescription>
+                <MountsEditor control={control} name="mounts" limit={limit} />
+              </FormSection>
+            )}
             <FormSection
               title="Labels"
               summary={count(labels, 'label')}

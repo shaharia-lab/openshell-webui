@@ -16,6 +16,7 @@ use crate::{
     audit::Entry,
     convert,
     error::{ApiError, ApiResult},
+    local::mount_policy,
     redact, reflect,
     rpcs::{self, Access},
     state::AppState,
@@ -72,6 +73,17 @@ async fn call(
             "request contains a redacted value ({}); enter the real secret or leave the field out",
             redact::MASK
         )));
+    }
+    if mount_policy::applies(&s.host_dirs, &method_name) {
+        let (state, gw, method_name) = (s.clone(), gw.clone(), method_name.clone());
+        let normalized = reflect::to_json(&request);
+        tokio::task::spawn_blocking(move || {
+            // An unknown gateway is treated as not local.
+            let local = state.gateways.registry().get(&gw).is_ok_and(|g| g.local);
+            mount_policy::check_request(&state.host_dirs, &method_name, local, &normalized)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("mount check failed: {e}")))??;
     }
     let workspace = Workspace::parse(q.workspace.as_deref())?;
     let platform = match q.scope.as_deref() {

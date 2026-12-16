@@ -33,6 +33,10 @@ pub struct Config {
     #[arg(long, env = "OPENSHELL_UI_ALLOWED_HOSTS", value_delimiter = ',')]
     pub allowed_host: Vec<String>,
 
+    /// Host folders the UI may offer as sandbox mounts. Repeat the flag or separate paths with commas.
+    #[arg(long, env = "OPENSHELL_UI_MOUNT_ROOTS", value_delimiter = ',')]
+    pub mount_root: Vec<std::path::PathBuf>,
+
     /// Timeout for one gateway call, in seconds.
     #[arg(long, env = "OPENSHELL_UI_TIMEOUT", default_value_t = 20)]
     pub timeout_secs: u64,

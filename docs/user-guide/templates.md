@@ -57,6 +57,10 @@ CLI equivalent: `openshell sandbox template list`.
 | **Labels** | Key and value pairs on the template | `team` = `runtime` | No labels |
 | **Driver config** | JSON object keyed by compute driver name, passed to the driver as is | `{"kubernetes": {"pod": {"runtime_class_name": "kata-containers"}}}` | No driver config |
 
+When the WebUI runs with mount roots, the `mounts` in **Driver config** are checked against
+them before the template is created. See
+[What the roots restrict](configuration.md#what-the-roots-restrict).
+
 The gateway uses only the **Driver config** block for its own compute driver. The **Gateway**
 page lists the drivers. See [Concepts](concepts.md#compute-drivers).
 

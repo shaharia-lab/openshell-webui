@@ -1,6 +1,16 @@
 import { ApiError } from './errors'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
-import type { About, AuditLog, Container, FileListing, Gateway, GatewayLog, Session } from './types'
+import type {
+  About,
+  AuditLog,
+  Container,
+  FileListing,
+  Gateway,
+  GatewayLog,
+  HostDirListing,
+  MountRoots,
+  Session,
+} from './types'
 import type { SandboxPolicy } from '@/gen/sandbox'
 import type { ProviderProfile } from '@/gen/openshell'
 
@@ -108,6 +118,8 @@ export const api = {
   convertProfile: (text: string) => post<ProviderProfile>('/api/convert/profile', text),
 
   containers: () => request<Container[]>('/api/local/containers'),
+  mountRoots: () => request<MountRoots>('/api/local/mount-roots'),
+  dirs: (path: string) => request<HostDirListing>(`/api/local/dirs${query({ path })}`),
   gatewayLog: (n: number) => request<GatewayLog>(`/api/local/gateway-log${query({ n })}`),
   audit: (n: number) => request<AuditLog>(`/api/audit${query({ n })}`),
 

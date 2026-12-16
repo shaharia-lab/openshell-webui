@@ -16,6 +16,7 @@ Each flag can also be set with its environment variable. A flag on the command l
 | `--audit-log <file>` | `OPENSHELL_UI_AUDIT_LOG` | `$XDG_STATE_HOME/openshell-ui/audit.jsonl` | JSON-lines file that records every write |
 | `--gateway-log-dir <dir>` | `OPENSHELL_UI_GATEWAY_LOG_DIR` | Homebrew log directory, else the systemd journal | Directory with `openshell-gateway.out.log` and `openshell-gateway.err.log` of the local gateway |
 | `--allowed-host <host>` | `OPENSHELL_UI_ALLOWED_HOSTS` | none | Extra `Host` header values to accept, for a reverse proxy. Repeat the flag or separate values with commas. |
+| `--mount-root <dir>` | `OPENSHELL_UI_MOUNT_ROOTS` | none | Host folder the UI may offer as a sandbox bind mount. Repeat the flag or separate values with commas. Each root must exist, or the WebUI refuses to start. See [Mount roots](#mount-roots). |
 | `--timeout-secs <n>` | `OPENSHELL_UI_TIMEOUT` | `20` | Timeout for one gateway call, in seconds |
 | `--no-update-check` | `OPENSHELL_UI_NO_UPDATE_CHECK` | off | Never ask GitHub for the latest release |
 | `--help`, `--version` | none | | Print help or the version |
@@ -35,6 +36,57 @@ The WebUI also reads these standard variables:
 | `DOCKER_HOST` | Which Docker engine to ask for container stats (see [Docker engine](#docker-engine)) |
 | `RUST_LOG` | Server log verbosity, for example `RUST_LOG=debug`. Default `info`. |
 | `PATH` | Where to find `docker`, `openshell`, `brew` and `journalctl`. Each is optional. |
+
+## Mount roots
+
+`--mount-root` lets the UI list folders on this machine so you can pick one as a sandbox bind
+mount. Without it, the folder picker is off. The UI only lists directories, never files, and
+only inside a root. A path outside every root is refused, and so is a symlink or `..` that leads
+out of one. Prefer narrow roots such as `~/projects` over `~` or `/`.
+
+    openshell-webui --mount-root ~/projects --mount-root ~/data
+
+Notes:
+
+- The path is the path on the host. When the WebUI runs in Docker, bind-mount each root into the
+  container at the same path, read-only (`-v /home/me/projects:/home/me/projects:ro`), so the
+  path the UI shows is the path the gateway receives. The WebUI only lists folders; it never
+  writes to them.
+- The WebUI and the gateway must see the same filesystem. A gateway running in a container is not
+  supported for mounts.
+- A missing root, or one that is not a directory, stops startup with an error.
+
+### What the roots restrict
+
+With at least one root set, the WebUI checks every mount in a request to create a sandbox or a
+template, not only the ones picked in the folder picker. A request that breaks a rule is refused
+before it reaches the gateway, with `mount not allowed: <reason>` (HTTP 403) or
+`invalid mount: <reason>` (HTTP 400) for a malformed entry. Each mount must:
+
+- be a bind mount (`"type": "bind"`), with only the fields `type`, `source`, `target` and
+  `read_only` (`read_only` must be `true` or `false`);
+- have a `source` that is a folder inside a root, written as its real path: no symlink, no `..`
+  and no trailing `/`;
+- have a `target` under `/sandbox/` (not `/sandbox` itself), with no `.`, `..` or empty parts,
+  used by one mount only and not inside another mount's target.
+
+Only the `mounts` entries of each driver's config are checked. Other driver config keys pass
+through unchanged.
+
+Mounts are only accepted for a local gateway (one registered on a loopback address). A mount sent
+to any other gateway is refused; requests without mounts go through as usual. Each driver takes at
+most 3 mounts for `vm` and 10 for other drivers. These limits are the WebUI's, not the gateway's.
+
+This is a check on what the WebUI lets through, not a boundary on the gateway:
+
+- Templates already stored on the gateway (made with the CLI, or before you set roots) are not
+  checked again when a sandbox is created from them.
+- Other gateway clients, such as the CLI, are not affected.
+- The WebUI can't stop a folder from being swapped between its check and the moment the driver
+  opens it. Real isolation comes from the gateway's driver settings and from choosing narrow
+  roots.
+
+With no roots set, nothing is checked and requests pass through unchanged.
 
 ## Timeouts
 

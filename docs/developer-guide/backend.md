@@ -90,7 +90,7 @@ Every handler returns `ApiResult<T>`. `ApiError` renders as:
 
 ## Configuration flags
 
-Flags live in `backend/src/config.rs`: `--addr`, `--open`, `--read-only`, `--audit-log`, `--gateway-log-dir`, `--allowed-host`, `--timeout-secs`, `--no-update-check`. Writes use a timeout of at least 60 seconds (`WRITE_TIMEOUT` in `backend/src/lib.rs`). The [configuration reference](../user-guide/configuration.md) documents each flag for users.
+Flags live in `backend/src/config.rs`: `--addr`, `--open`, `--read-only`, `--audit-log`, `--gateway-log-dir`, `--allowed-host`, `--mount-root`, `--timeout-secs`, `--no-update-check`. Writes use a timeout of at least 60 seconds (`WRITE_TIMEOUT` in `backend/src/lib.rs`). The [configuration reference](../user-guide/configuration.md) documents each flag for users.
 
 When you add a flag, add an `env = "OPENSHELL_UI_..."` attribute, thread it through `Inner` in `state.rs`, and update the user guide and the README table.
 

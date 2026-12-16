@@ -69,7 +69,7 @@ The dialog has four parts:
 | Top | **Name**, **Workspace**, **Image**, **Template** |
 | **Providers** | The credentials the sandbox may use |
 | **Policy** | What the sandbox may reach and touch: **Network access**, **Filesystem**, **Process** |
-| **Runtime** | How it runs: **Command and restart**, **Resources**, **Environment**, **Labels**, **Expose services** |
+| **Runtime** | How it runs: **Command and restart**, **Resources**, **Environment**, **Mounts** (when offered), **Labels**, **Expose services** |
 
 The WebUI opens the new sandbox's detail page. If a field in a collapsed section is invalid,
 that section opens so you can see the error.
@@ -162,11 +162,78 @@ or `sandbox`. **Customize** takes `sandbox` or a numeric ID; root (`0`) is refus
 | **Request GPUs** | Requests GPUs. Shown only when the gateway's driver supports GPUs | Off |
 | **Count** | Number of GPUs. Shown when the driver supports a count | Empty means one |
 | **Environment** | Key and value pairs. Do not put secrets here; use providers | none |
+| **Mounts** | Folders on this machine shared into the sandbox. Shown only when allowed. See [Mounts](#mounts) | none |
 | **Labels** | Key and value pairs, such as `team` = `platform` | none |
 | **Expose services** | HTTP ports to publish through the gateway once the sandbox is ready. See [Services](services.md) | none |
 
 **CPU limit** and **Memory limit** are disabled when the gateway's compute driver does not
 support them.
+
+### Mounts
+
+**Mounts** shares folders from the machine running the WebUI into the sandbox. The section
+appears only when all of these hold:
+
+- the selected gateway is local (registered on a loopback address);
+- the WebUI was started with at least one `--mount-root` (see
+  [Mount roots](configuration.md#mount-roots));
+- no **Template** is picked;
+- the gateway's compute driver is `vm`, `docker` or `podman`;
+- for the `vm` driver, **Request GPUs** is off. A GPU VM takes no mounts.
+
+When any of these stops holding, for example when you pick a template, switch gateways or
+request GPUs on a VM gateway, the WebUI removes the mounts you added.
+
+Click **+ Add mount** to open the folder picker. It starts with the mount roots. Open a folder to
+see its subfolders; the path above the list goes back up, never above the root. Folders you
+can't read are greyed out. Symlinks are marked and can't be opened or picked, wherever they
+point; pick the folder they point to instead. Folders whose names start with `.` appear only
+with **Show hidden**. The picker reads at most 20,000 entries (files included) and shows at
+most 2000 subfolders of one folder; past either limit it shows some of them, not necessarily
+the first by name, with "This folder is too large to list in full; only some of its
+subfolders are shown." **Select this folder** picks
+the folder shown, once its listing has loaded. If the folder was removed or can't be read, the
+picker shows the error and **Select this folder** stays off.
+
+Each mount row has:
+
+| Field | What it does | Default |
+|---|---|---|
+| Source | The folder picked. **Browse…** picks another | none |
+| **Target** | Where it appears in the sandbox: a path under `/sandbox/`, used by one mount only and not inside another mount's target | `/sandbox/<folder name>`, updated when you pick another folder until you edit it |
+| **Read-only** | The sandbox can read but not change the folder | On |
+
+The section summary shows how many mounts you added and the limit, such as `1 of 3`. The WebUI
+allows 3 mounts for the `vm` driver and 10 for `docker` and `podman`; **+ Add mount** turns off at
+the limit. The gateway enforces its own limit too.
+
+> [!WARNING]
+> Read-only still exposes every file in the folder, including hidden ones, to whatever runs in
+> the sandbox. Mount only what the agent needs. Turning **Read-only** off asks "Let the sandbox
+> change or delete files in `<folder>`?": the sandbox can then change or delete those files on
+> your machine.
+
+#### Gateway prerequisites
+
+The gateway refuses mounts unless its driver allows them. In `gateway.toml`, under the active
+driver (`vm` here):
+
+```toml
+[openshell.drivers.vm]
+allow_driver_config = true
+enable_bind_mounts = true
+
+[openshell.drivers.vm.resource_admission]
+enabled = false
+```
+
+Restart the gateway after changing it. If a setting is missing, creating the sandbox fails and
+the dialog names the setting above the gateway's own message.
+
+Turning resource admission off removes the gateway's resource admission checks for every
+client, not only the WebUI. Leave it on if you don't need mounts. Likewise, `allow_driver_config`
+and `enable_bind_mounts` apply to every client of the gateway, the CLI included: any of them can
+then send driver config and bind mounts, and the WebUI's mount roots don't restrict them.
 
 ### With a template
 
@@ -174,6 +241,7 @@ When you pick a **Template**, the sandbox takes its workload from the template:
 
 - **Image**, **CPU limit** and **Memory limit** are locked. **Image** shows "Set by the template."
 - **Request GPUs** is hidden.
+- **Mounts** is hidden, and mounts you added are removed.
 - **Environment** says "Set by the template; a sandbox created from a template cannot add its
   own." To add variables, create a template with them, or create the sandbox without one.
 - Below **Template**, a summary shows what the template supplies, for example

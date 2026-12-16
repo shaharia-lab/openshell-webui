@@ -91,6 +91,8 @@ Then open **http://127.0.0.1:8787**. Add flags after the image name, e.g. `--rea
   registry is mounted read-only; the second volume keeps the audit log across restarts.
 - The image has no `docker` CLI and no journal, so the Overview's live container stats and
   the local gateway log are not available. Everything that goes through the gateway works.
+- For `--mount-root`, bind-mount each root into the container at the same path, read-only;
+  see [Mount roots](docs/user-guide/configuration.md#mount-roots).
 
 </details>
 
@@ -285,6 +287,7 @@ The WebUI holds the keys to your gateways, so it is built to be boring and stric
 | `--audit-log` | `OPENSHELL_UI_AUDIT_LOG` | `$XDG_STATE_HOME/openshell-ui/audit.jsonl` | JSON-lines record of every write |
 | `--gateway-log-dir` | `OPENSHELL_UI_GATEWAY_LOG_DIR` | Homebrew log dir, else the systemd journal | where the local gateway logs |
 | `--allowed-host` | `OPENSHELL_UI_ALLOWED_HOSTS` | none | extra `Host` values to accept, for a reverse proxy |
+| `--mount-root` | `OPENSHELL_UI_MOUNT_ROOTS` | none | host folders the UI may offer as sandbox mounts |
 | `--timeout-secs` | `OPENSHELL_UI_TIMEOUT` | `20` | timeout for one gateway call |
 | `--no-update-check` | `OPENSHELL_UI_NO_UPDATE_CHECK` | off | never ask GitHub for the latest release |
 
