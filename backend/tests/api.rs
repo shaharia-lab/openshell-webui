@@ -989,3 +989,122 @@ async fn stop_closes_the_listener_and_its_connections() {
     let e = fw.stop(&f.id).unwrap_err();
     assert_eq!((e.status, e.message.as_str()), (StatusCode::NOT_FOUND, texts::NO_SUCH_FORWARD));
 }
+
+/// The single forward of `fw`, by id.
+fn info(fw: &Forwards, id: &str) -> openshell_webui::forward::ForwardInfo {
+    fw.get(id).expect("the forward is listed")
+}
+
+#[tokio::test]
+async fn deleting_the_sandbox_ends_the_forward_and_its_connections() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert_eq!(echo(&mut sock, b"a").await, b"a");
+    h.fake.deleted.lock().unwrap().insert("sb".into());
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).ended_at.is_some()).await;
+    let ended = info(fw, &f.id);
+    assert_eq!(ended.last_error.as_deref(), Some(texts::SANDBOX_GONE));
+    eventually(|| info(fw, &f.id).connections == 0).await;
+    eventually_refused(&f.local_addr).await;
+    let streams = h.fake.forward_streams.clone();
+    eventually(|| streams.load(Ordering::SeqCst) == 0).await;
+}
+
+#[tokio::test]
+async fn an_old_gateway_ends_the_forward_with_the_cli_hint() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), tcp_req("sb", 9000, 0)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).ended_at.is_some()).await;
+    assert_eq!(info(fw, &f.id).last_error.as_deref(), Some(texts::OLD_GATEWAY));
+    assert_eq!(h.fake.forward_inits.lock().unwrap().len(), 1, "no retry");
+    assert_eq!(h.fake.ssh_sessions.load(Ordering::SeqCst), 0, "no CreateSshSession");
+    eventually_refused(&f.local_addr).await;
+}
+
+#[tokio::test]
+async fn not_found_and_failed_precondition_from_the_stream_end_the_forward() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    for (port, text) in [(9001, texts::SANDBOX_GONE), (9002, texts::REFUSED)] {
+        let f = fw.start(h.state.clone(), tcp_req("sb", port, 0)).await.unwrap();
+        let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+        assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+        eventually(|| info(fw, &f.id).ended_at.is_some()).await;
+        assert_eq!(info(fw, &f.id).last_error.as_deref(), Some(text), "{port}");
+    }
+    assert!(!serde_json::to_string(&fw.list()).unwrap().contains(SENTINEL));
+}
+
+#[tokio::test]
+async fn other_connection_errors_are_recorded_but_the_forward_keeps_running() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let f = fw.start(h.state.clone(), tcp_req("sb", 9003, 0)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    eventually(|| info(fw, &f.id).last_error.as_deref() == Some(texts::CONNECTION_FAILED)).await;
+    assert_eq!(info(fw, &f.id).ended_at, None);
+    let mut sock = tokio::net::TcpStream::connect(&f.local_addr).await.unwrap();
+    assert!(reads_eof(&mut sock, Duration::from_secs(2)).await);
+    let inits = h.fake.forward_inits.clone();
+    eventually(|| inits.lock().unwrap().len() == 2).await;
+    assert!(!serde_json::to_string(&fw.list()).unwrap().contains(SENTINEL));
+}
+
+#[tokio::test]
+async fn an_ended_forward_frees_its_slot_and_can_be_removed() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let doomed = fw.start(h.state.clone(), tcp_req("doomed", 8080, 0)).await.unwrap();
+    for _ in 0..31 {
+        fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    }
+    h.fake.deleted.lock().unwrap().insert("doomed".into());
+    eventually(|| info(fw, &doomed.id).ended_at.is_some()).await;
+    fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.expect("an ended forward does not count");
+    assert_eq!(fw.list().len(), 33);
+    fw.stop(&doomed.id).unwrap();
+    assert!(fw.get(&doomed.id).is_none());
+    assert_eq!(fw.list().len(), 32);
+}
+
+#[tokio::test]
+async fn shutdown_closes_every_listener() {
+    let h = harness(false).await;
+    let fw = &h.state.forwards;
+    let a = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap();
+    let b = fw.start(h.state.clone(), tcp_req("sb", 8081, 0)).await.unwrap();
+    let mut sock = tokio::net::TcpStream::connect(&a.local_addr).await.unwrap();
+    assert_eq!(echo(&mut sock, b"a").await, b"a");
+    fw.shutdown().await;
+    assert!(refused(&a.local_addr).await && refused(&b.local_addr).await);
+    assert!(reads_eof(&mut sock, Duration::from_secs(1)).await);
+    assert!(fw.list().is_empty());
+    let e = fw.start(h.state.clone(), tcp_req("sb", 8080, 0)).await.unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (StatusCode::SERVICE_UNAVAILABLE, texts::SHUT_DOWN));
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_tracked_cleanup_at_most_3s() {
+    let fw = Forwards::new(Duration::from_millis(100));
+    let done = Arc::new(AtomicUsize::new(0));
+    let d = done.clone();
+    fw.spawn_tracked(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        d.store(1, Ordering::SeqCst);
+    });
+    fw.shutdown().await;
+    assert_eq!(done.load(Ordering::SeqCst), 1, "shutdown waited for the cleanup");
+
+    let fw = Forwards::new(Duration::from_millis(100));
+    fw.spawn_tracked(tokio::time::sleep(Duration::from_secs(10)));
+    let t = Instant::now();
+    fw.shutdown().await;
+    assert!(t.elapsed() < Duration::from_millis(3500), "{:?}", t.elapsed());
+}

@@ -69,7 +69,14 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
 
 /// Serves until Ctrl+C or SIGTERM.
 pub async fn serve(listener: TcpListener, state: AppState) -> anyhow::Result<()> {
-    axum::serve(listener, http::router(state)).with_graceful_shutdown(shutdown()).await?;
+    let forwards = state.clone();
+    axum::serve(listener, http::router(state))
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            // Port forwards end with the WebUI.
+            forwards.forwards.shutdown().await;
+        })
+        .await?;
     Ok(())
 }
 

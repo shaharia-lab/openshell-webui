@@ -14,11 +14,14 @@ use std::{
 
 use axum::http::StatusCode;
 use serde_json::json;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::{
-    ForwardInfo, MAX_FORWARDS, StartForward, Target,
+    ForwardInfo, MAX_FORWARDS, SHUTDOWN_GRACE, StartForward, Target,
     conn::{self, ConnCtx, ForwardError},
     texts,
 };
@@ -41,8 +44,20 @@ struct Live {
 }
 
 impl Live {
+    /// Records a per-connection or health error; an ended forward keeps the
+    /// reason it ended with.
     fn set_error(&self, text: &'static str) {
+        let ended = self.ended_at.lock().expect("forward lock poisoned");
+        if ended.is_none() {
+            *self.last_error.lock().expect("forward lock poisoned") = Some(text);
+        }
+    }
+
+    /// Marks the forward ended with `text` as its reason.
+    fn end(&self, text: &'static str) {
+        let mut ended = self.ended_at.lock().expect("forward lock poisoned");
         *self.last_error.lock().expect("forward lock poisoned") = Some(text);
+        *ended = Some(audit::now_rfc3339());
     }
 
     fn ended(&self) -> bool {
@@ -77,6 +92,8 @@ struct Fwd {
     gateways: Gateways,
     tracker: TaskTracker,
     live: Arc<Live>,
+    /// Where a connection or the health loop sends the reason the forward ends.
+    end: mpsc::Sender<&'static str>,
 }
 
 struct Slot {
@@ -103,7 +120,6 @@ pub struct Forwards {
     root: CancellationToken,
     /// Accept, health and connection tasks plus tracked cleanup.
     tracker: TaskTracker,
-    #[allow(dead_code)] // read by the health loop (next change)
     health_interval: Duration,
 }
 
@@ -166,6 +182,7 @@ impl Forwards {
             ended_at: None,
         };
         let live = Arc::new(Live::default());
+        let (end, end_rx) = mpsc::channel(1);
         let fwd = Arc::new(Fwd {
             id: id.clone(),
             gw: req.gw,
@@ -175,21 +192,25 @@ impl Forwards {
             gateways: state.gateways.clone(),
             tracker: self.tracker.clone(),
             live: Arc::clone(&live),
+            end,
         });
 
         let mut slots = self.slots.lock().expect("forwards lock poisoned");
         if running(&slots) >= MAX_FORWARDS {
             return Err(limit());
         }
+        prune(&mut slots);
         let token = self.root.child_token();
-        self.tracker.spawn(accept_loop(listener, fwd, token.clone()));
+        self.tracker.spawn(health_loop(Arc::clone(&fwd), token.clone(), self.health_interval));
+        self.tracker.spawn(accept_loop(listener, fwd, end_rx, token.clone()));
         slots.insert(id, Slot { info: info.clone(), live, token });
         Ok(info)
     }
 
     /// Every forward, oldest first.
     pub fn list(&self) -> Vec<ForwardInfo> {
-        let slots = self.slots.lock().expect("forwards lock poisoned");
+        let mut slots = self.slots.lock().expect("forwards lock poisoned");
+        prune(&mut slots);
         let mut all: Vec<ForwardInfo> = slots.values().map(Slot::snapshot).collect();
         all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
         all
@@ -208,6 +229,21 @@ impl Forwards {
         Ok(())
     }
 
+    /// Ends every forward without recording `ended_at`, then waits at most
+    /// `SHUTDOWN_GRACE` for connection tasks and tracked cleanup.
+    pub async fn shutdown(&self) {
+        self.root.cancel();
+        self.slots.lock().expect("forwards lock poisoned").clear();
+        self.tracker.close();
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, self.tracker.wait()).await;
+    }
+
+    /// Runs `fut` as tracked cleanup, which `shutdown` waits for (a test seam).
+    #[doc(hidden)]
+    pub fn spawn_tracked(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.tracker.spawn(fut);
+    }
+
     fn running(&self) -> usize {
         running(&self.slots.lock().expect("forwards lock poisoned"))
     }
@@ -215,6 +251,21 @@ impl Forwards {
 
 fn running(slots: &HashMap<String, Slot>) -> usize {
     slots.values().filter(|s| !s.live.ended()).count()
+}
+
+/// Keeps at most `MAX_FORWARDS` ended forwards, dropping the oldest ended first.
+fn prune(slots: &mut HashMap<String, Slot>) {
+    let mut ended: Vec<(String, String)> = slots
+        .iter()
+        .filter_map(|(id, s)| s.live.ended_at.lock().expect("forward lock poisoned").clone().map(|t| (t, id.clone())))
+        .collect();
+    if ended.len() <= MAX_FORWARDS {
+        return;
+    }
+    ended.sort();
+    for (_, id) in ended.iter().take(ended.len() - MAX_FORWARDS) {
+        slots.remove(id);
+    }
 }
 
 fn limit() -> ApiError {
@@ -236,12 +287,56 @@ async fn sandbox_phase(
     Ok(resp.sandbox.and_then(|s| s.status).map_or(SandboxPhase::Unspecified, |s| s.phase()))
 }
 
-/// Accepts connections until the forward's token is cancelled.
-async fn accept_loop(listener: TcpListener, fwd: Arc<Fwd>, token: CancellationToken) {
+/// Checks the sandbox every `every` (first check after one interval). It
+/// never ends the forward itself: it sends the reason to the accept task.
+async fn health_loop(fwd: Arc<Fwd>, token: CancellationToken, every: Duration) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            _ = ticks.tick() => {}
+        }
+        let phase = tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            phase = sandbox_phase(&fwd.gateways, &fwd.gw, &fwd.workspace, &fwd.sandbox) => phase,
+        };
+        let reason = match phase {
+            Ok(SandboxPhase::Ready) => continue,
+            Ok(_) => texts::SANDBOX_STOPPED,
+            Err(e) if e.grpc_code == Some("NotFound") => texts::SANDBOX_GONE,
+            Err(_) => {
+                fwd.live.set_error(texts::HEALTH_UNKNOWN);
+                continue;
+            }
+        };
+        let _ = fwd.end.try_send(reason);
+        return;
+    }
+}
+
+/// Accepts connections until the forward's token is cancelled or a reason to
+/// end arrives. It never awaits a gateway call, so the listener closes at once.
+async fn accept_loop(
+    listener: TcpListener,
+    fwd: Arc<Fwd>,
+    mut end: mpsc::Receiver<&'static str>,
+    token: CancellationToken,
+) {
     loop {
         let accepted = tokio::select! {
             biased;
             () = token.cancelled() => break,
+            reason = end.recv() => {
+                if let Some(reason) = reason {
+                    fwd.live.end(reason);
+                    tracing::info!(forward = %fwd.id, reason, "port forward ended");
+                }
+                token.cancel();
+                break;
+            }
             accepted = listener.accept() => accepted,
         };
         match accepted {
@@ -277,7 +372,10 @@ fn spawn_conn(fwd: &Arc<Fwd>, socket: TcpStream, token: &CancellationToken) {
         let _guard = guard;
         match conn::serve_conn(client, ctx, fwd2.target.clone(), socket, cancel).await {
             Ok(()) => {}
-            Err(ForwardError::Connection(text) | ForwardError::Stop(text)) => fwd2.live.set_error(text),
+            Err(ForwardError::Connection(text)) => fwd2.live.set_error(text),
+            Err(ForwardError::Stop(text)) => {
+                let _ = fwd2.end.try_send(text);
+            }
         }
     });
 }
