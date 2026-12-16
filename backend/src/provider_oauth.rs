@@ -371,7 +371,15 @@ impl Completion {
                 {
                     Ok(())
                 }
-                _ => Err(ApiError::bad_request(text("oauthSavedRotateFailed"))),
+                // Only an explicit failure is one: a missing or unreadable
+                // status, or one like `refresh_in_progress`, is no verdict.
+                answer => {
+                    let status = answer.ok().and_then(|r| r.status).map(|st| st.status);
+                    if !matches!(status.as_deref(), Some("error" | "reauthorization_required")) {
+                        failed = "oauthSavedRotateUnconfirmed";
+                    }
+                    Err(ApiError::bad_request(text(failed)))
+                }
             },
         };
         self.audit("RotateProviderCredential", &key, refreshed.as_ref().map(|_| ()));

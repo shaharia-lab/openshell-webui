@@ -408,7 +408,9 @@ impl OpenShell for FakeGateway {
     }
 
     /// `sso-rotate-fails` reports an error status whose text echoes a value;
-    /// `sso-rotate-refused` and `sso-rotate-lost` fail the call itself.
+    /// `sso-rotate-refused` and `sso-rotate-lost` fail the call itself;
+    /// `sso-rotate-empty` answers without a status, and
+    /// `sso-rotate-status-{s}` with status `s`.
     async fn rotate_provider_credential(
         &self,
         req: tonic::Request<RotateProviderCredentialRequest>,
@@ -419,9 +421,12 @@ impl OpenShell for FakeGateway {
         match req.provider.as_str() {
             "sso-rotate-refused" => return Err(Status::failed_precondition(format!("refused {SENTINEL}"))),
             "sso-rotate-lost" => return Err(Status::unavailable(format!("connection lost {SENTINEL}"))),
+            "sso-rotate-empty" => return Ok(Response::new(RotateProviderCredentialResponse { status: None })),
             _ => {}
         }
-        let status = if req.provider == "sso-rotate-fails" {
+        let status = if let Some(s) = req.provider.strip_prefix("sso-rotate-status-") {
+            ProviderCredentialRefreshStatus { status: s.into(), ..Default::default() }
+        } else if req.provider == "sso-rotate-fails" {
             ProviderCredentialRefreshStatus {
                 status: "error".into(),
                 last_error: format!("boom {SENTINEL}"),
@@ -1501,6 +1506,23 @@ async fn a_rotation_without_an_answer_is_unconfirmed() {
     assert_eq!(poll["error"], sensitive::text("oauthSavedRotateUnconfirmed"));
     assert_eq!(h.fake.refresh_configs.lock().unwrap().len(), 1);
     assert!(!std::fs::read_to_string(h.audit.path()).unwrap().contains(SENTINEL));
+}
+
+/// The gateway answered, but without saying that the rotation failed.
+#[tokio::test]
+async fn a_rotation_answer_without_a_verdict_is_unconfirmed() {
+    for provider in ["sso-rotate-empty", "sso-rotate-status-", "sso-rotate-status-refresh_in_progress"] {
+        let (h, iss) = sso_harness(false).await;
+        let poll = failed_with(&h, &iss, provider, "access_token").await;
+        assert_eq!(poll["error"], sensitive::text("oauthSavedRotateUnconfirmed"), "{provider}");
+    }
+}
+
+#[tokio::test]
+async fn a_rotation_answer_that_needs_reauthorization_is_a_confirmed_failure() {
+    let (h, iss) = sso_harness(false).await;
+    let poll = failed_with(&h, &iss, "sso-rotate-status-reauthorization_required", "access_token").await;
+    assert_eq!(poll["error"], sensitive::text("oauthSavedRotateFailed"));
 }
 
 #[tokio::test]
