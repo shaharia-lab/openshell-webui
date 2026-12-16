@@ -53,6 +53,16 @@ struct FakeGateway {
     /// every stdin chunk received.
     files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     stdin_chunks: Arc<Mutex<Vec<usize>>>,
+    /// `ListSecrets` requests received.
+    secret_lists: Arc<Mutex<Vec<ListSecretsRequest>>>,
+}
+
+fn secret(name: &str) -> Secret {
+    Secret { metadata: Some(ObjectMeta { name: name.into(), ..Default::default() }), ..Default::default() }
+}
+
+fn is_workspace(scope: &Option<openshell_webui::proto::openshell::datamodel::v1::WorkspaceSelector>, ws: &str) -> bool {
+    matches!(scope.as_ref().and_then(|w| w.selection.as_ref()), Some(workspace_selector::Selection::Workspace(w)) if w == ws)
 }
 
 type EventStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<ExecSandboxEvent, Status>> + Send>>;
@@ -91,6 +101,32 @@ impl OpenShell for FakeGateway {
             other => return Err(Status::invalid_argument(format!("bad token {other}"))),
         };
         Ok(Response::new(page))
+    }
+
+    /// Two pages (`db`, then `api`); `legacy` is a gateway without secrets.
+    async fn list_secrets(
+        &self,
+        req: tonic::Request<ListSecretsRequest>,
+    ) -> Result<Response<ListSecretsResponse>, Status> {
+        let req = req.into_inner();
+        self.secret_lists.lock().unwrap().push(req.clone());
+        if is_workspace(&req.workspace_scope, "legacy") {
+            return Err(Status::unimplemented("secrets"));
+        }
+        let page = match req.page_token.as_str() {
+            "" => ListSecretsResponse { secrets: vec![secret("db")], next_page_token: "p2".into() },
+            "p2" => ListSecretsResponse { secrets: vec![secret("api")], next_page_token: String::new() },
+            other => return Err(Status::invalid_argument(format!("bad token {other}"))),
+        };
+        Ok(Response::new(page))
+    }
+
+    async fn get_secret(&self, req: tonic::Request<GetSecretRequest>) -> Result<Response<SecretResponse>, Status> {
+        let req = req.into_inner();
+        let mut s = secret(&req.name);
+        s.metadata.as_mut().unwrap().resource_version = 4;
+        s.refresh_use = Some(SecretRefreshUse { allowed_endpoints: vec!["https://auth.example.test/token".into()] });
+        Ok(Response::new(SecretResponse { secret: Some(s) }))
     }
 
     async fn get_provider(&self, _: tonic::Request<GetProviderRequest>) -> Result<Response<ProviderResponse>, Status> {
@@ -699,4 +735,27 @@ async fn malformed_bodies_of_sanitized_methods_get_a_fixed_message() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid request body"}));
+}
+
+#[tokio::test]
+async fn secret_reads_need_a_named_workspace() {
+    let h = harness(false).await;
+    let (s, b) = send(&h.app, get("/api/gw/fake/secrets?workspace=*")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(b["error"], "pick one workspace: secrets are per workspace");
+    assert!(h.fake.secret_lists.lock().unwrap().is_empty());
+    let (s, b) = send(&h.app, get("/api/gw/fake/secrets?workspace=team")).await;
+    assert_eq!(s, StatusCode::OK);
+    let names: Vec<_> = b["secrets"].as_array().unwrap().iter().map(|s| s["metadata"]["name"].clone()).collect();
+    assert_eq!(names, [json!("db"), json!("api")]);
+    assert_eq!(
+        h.fake.secret_lists.lock().unwrap()[0].workspace_scope.clone().and_then(|w| w.selection),
+        Some(workspace_selector::Selection::Workspace("team".into()))
+    );
+    let (s, b) = send(&h.app, get("/api/gw/fake/secrets/db?workspace=team")).await;
+    assert_eq!((s, b["secret"]["metadata"]["resource_version"].clone()), (StatusCode::OK, json!("4")));
+    assert_eq!(send(&h.app, get("/api/gw/fake/secrets/db?workspace=*")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&h.app, get("/api/gw/fake/secrets/bad%20name")).await.0, StatusCode::BAD_REQUEST);
+    let (s, b) = send(&h.app, get("/api/gw/fake/secrets?workspace=legacy")).await;
+    assert_eq!((s, b["code"].as_str()), (StatusCode::NOT_IMPLEMENTED, Some("Unimplemented")));
 }
