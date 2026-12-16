@@ -27,7 +27,7 @@ use openshell_webui::{
             service_discovery_server::{ServiceDiscovery, ServiceDiscoveryServer},
             *,
         },
-        openshell::datamodel::v1::{ObjectMeta, Provider, workspace_selector},
+        openshell::datamodel::v1::{ObjectMeta, Provider, WorkspaceSelector, workspace_selector},
     },
     reflect, rpcs,
     state::{self, AppState, Inner},
@@ -53,6 +53,8 @@ struct FakeGateway {
     /// every stdin chunk received.
     files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     stdin_chunks: Arc<Mutex<Vec<usize>>>,
+    /// The `workspace_scope` of every `ServiceDiscovery` request.
+    route_scopes: Arc<Mutex<Vec<Option<WorkspaceSelector>>>>,
 }
 
 type EventStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<ExecSandboxEvent, Status>> + Send>>;
@@ -211,10 +213,63 @@ impl SandboxUpdates for FakeGateway {
 
 type RouteStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<WatchServiceRoutesResponse, Status>> + Send>>;
 
-/// The only fake of the `ServiceDiscovery` service; `get_service_route_snapshot`
-/// keeps its default `UNIMPLEMENTED` stub.
+/// A route as the fake gateway reports it; an empty `name` is the unnamed service.
+fn route(workspace: &str, name: &str) -> DiscoveredServiceRoute {
+    let host = if name.is_empty() { "sb" } else { name };
+    DiscoveredServiceRoute {
+        workspace: workspace.into(),
+        sandbox: "sb".into(),
+        name: name.into(),
+        hostname: format!("{host}.apps.test"),
+        endpoint: Some(ServiceRouteEndpoint { host: "10.0.0.5".into(), port: 8443 }),
+        installation_version: "i1".into(),
+        declaration_revision: 3,
+        expires_at: Some(prost_types::Timestamp { seconds: 4_102_444_800, nanos: 0 }),
+    }
+}
+
+fn route_snapshot(revision: &str, routes: Vec<DiscoveredServiceRoute>) -> ServiceRouteSnapshot {
+    ServiceRouteSnapshot { routes, revision: revision.into() }
+}
+
+impl FakeGateway {
+    /// Records the request's scope and returns its workspace name (`default`
+    /// for all workspaces), or the fixture's error for that workspace.
+    fn route_scope(&self, scope: Option<WorkspaceSelector>) -> Result<String, Status> {
+        let ws = match scope.as_ref().and_then(|s| s.selection.as_ref()) {
+            Some(workspace_selector::Selection::Workspace(name)) => name.clone(),
+            _ => "default".into(),
+        };
+        self.route_scopes.lock().unwrap().push(scope);
+        match ws.as_str() {
+            "legacy" => Err(Status::unimplemented("")),
+            "denied" => Err(Status::permission_denied("detail-not-for-browser-1")),
+            "disabled" => {
+                Err(Status::failed_precondition("service discovery requires the supervisor app listener to be enabled"))
+            }
+            "conflicted" => Err(status_with_reason(
+                tonic::Code::Aborted,
+                "detail-not-for-browser-2",
+                "RESOURCE_VERSION_CONFLICT",
+                "openshell.nvidia.com",
+            )),
+            _ => Ok(ws),
+        }
+    }
+}
+
+/// The only fake of the `ServiceDiscovery` service, with fixtures by workspace.
 #[tonic::async_trait]
 impl ServiceDiscovery for FakeGateway {
+    async fn get_service_route_snapshot(
+        &self,
+        req: tonic::Request<GetServiceRouteSnapshotRequest>,
+    ) -> Result<Response<GetServiceRouteSnapshotResponse>, Status> {
+        let ws = self.route_scope(req.into_inner().workspace_scope)?;
+        let snapshot = route_snapshot("r1", vec![route(&ws, "web"), route(&ws, "")]);
+        Ok(Response::new(GetServiceRouteSnapshotResponse { snapshot: Some(snapshot) }))
+    }
+
     async fn watch_service_routes(
         &self,
         _: tonic::Request<WatchServiceRoutesRequest>,
@@ -363,6 +418,7 @@ async fn platform_scope_drops_the_workspace_for_profile_methods_only() {
         send(&h.app, post("/api/gw/fake/call/DeleteProviderProfile?scope=nope", json!({"id": "x"}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(h.fake.deletes.lock().unwrap().is_empty());
+    assert!(h.fake.route_scopes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -434,6 +490,7 @@ async fn invalid_requests_are_rejected_before_the_gateway() {
         (get("/api/gw/missing/health"), StatusCode::NOT_FOUND),
         (get("/api/gw/fake/sandboxes/bad%20name"), StatusCode::BAD_REQUEST),
         (get("/api/gw/fake/sandboxes/x/logs?level=loud"), StatusCode::BAD_REQUEST),
+        (get("/api/gw/fake/service-routes?workspace=bad%20name"), StatusCode::BAD_REQUEST),
         (get("/api/nope"), StatusCode::NOT_FOUND),
     ];
     for (req, want) in cases {
@@ -699,4 +756,69 @@ async fn malformed_bodies_of_sanitized_methods_get_a_fixed_message() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid request body"}));
+}
+
+fn named(ws: &str) -> Option<WorkspaceSelector> {
+    Some(WorkspaceSelector { selection: Some(workspace_selector::Selection::Workspace(ws.into())) })
+}
+
+fn all_workspaces() -> Option<WorkspaceSelector> {
+    Some(WorkspaceSelector {
+        selection: Some(workspace_selector::Selection::AllWorkspaces(
+            openshell_webui::proto::openshell::datamodel::v1::AllWorkspaces {},
+        )),
+    })
+}
+
+#[tokio::test]
+async fn service_route_snapshot_is_scoped_and_uses_proto_names() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/gw/fake/service-routes?workspace=team")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["snapshot"]["revision"], "r1");
+    let routes = body["snapshot"]["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2);
+    assert_eq!(
+        routes[0],
+        json!({"workspace":"team","sandbox":"sb","name":"web","hostname":"web.apps.test",
+            "endpoint":{"host":"10.0.0.5","port":8443},"installation_version":"i1","declaration_revision":"3",
+            "expires_at":"2100-01-01T00:00:00Z"})
+    );
+    assert_eq!(h.fake.route_scopes.lock().unwrap().pop().unwrap(), named("team"));
+
+    assert_eq!(send(&h.app, get("/api/gw/fake/service-routes")).await.0, StatusCode::OK);
+    assert_eq!(h.fake.route_scopes.lock().unwrap().pop().unwrap(), named("default"));
+
+    assert_eq!(send(&h.app, get("/api/gw/fake/service-routes?workspace=*")).await.0, StatusCode::OK);
+    assert_eq!(h.fake.route_scopes.lock().unwrap().pop().unwrap(), all_workspaces());
+}
+
+#[tokio::test]
+async fn service_route_snapshot_errors_are_fixed_text_with_code_and_reason() {
+    let h = harness(false).await;
+    let cases = [
+        (
+            "legacy",
+            StatusCode::NOT_IMPLEMENTED,
+            json!({"error":"not supported by this gateway","code":"Unimplemented"}),
+        ),
+        ("denied", StatusCode::FORBIDDEN, json!({"error":"permission denied","code":"PermissionDenied"})),
+        (
+            "disabled",
+            StatusCode::BAD_REQUEST,
+            json!({"error":"gateway refused the request in its current state","code":"FailedPrecondition"}),
+        ),
+        (
+            "conflicted",
+            StatusCode::CONFLICT,
+            json!({"error":"the resource changed since it was read","code":"Aborted","reason":"RESOURCE_VERSION_CONFLICT"}),
+        ),
+    ];
+    for (ws, want_status, want_body) in cases {
+        let res = h.app.clone().oneshot(get(&format!("/api/gw/fake/service-routes?workspace={ws}"))).await.unwrap();
+        assert_eq!(res.status(), want_status, "{ws}");
+        let raw = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), want_body, "{ws}");
+        assert!(!raw.contains("detail-not-for-browser") && !raw.contains("supervisor app listener"), "{raw}");
+    }
 }
