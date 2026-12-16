@@ -3,13 +3,251 @@
 //! [`RegistryWriter`](super::registry_write::RegistryWriter) inside one
 //! exclusive registry transaction.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use prost_reflect::DynamicMessage;
+use serde::{Deserialize, Serialize};
 use tonic::Code;
 
-use super::{AuthMode, Gateway, GatewayClient};
-use crate::reflect;
+use super::{
+    AuthMode, Gateway, GatewayClient, Gateways,
+    cli_metadata::{self, CliMetadata, DEFAULT_OIDC_CLIENT_ID, OidcFields},
+    endpoint::{self, Endpoint, Scheme},
+    local_tls,
+    registry::env_override,
+    registry_write::{GatewayFile, RegistryTxn, RegistryWriteError, RegistryWriter},
+};
+use crate::{error::ApiError, reflect};
+
+pub const INVALID_BODY: &str = "the request body is not a valid gateway registration";
+pub const EDGE_UNSUPPORTED: &str =
+    "Cloudflare edge gateways are registered with the CLI: openshell gateway add https://<host>";
+pub const SCHEME_MISMATCH_HTTP: &str = "plaintext gateways need an http:// endpoint";
+pub const SCHEME_MISMATCH_HTTPS: &str = "mTLS and OIDC gateways need an https:// endpoint";
+pub const NO_TLS: &str = "mTLS certificates were not found. Start the gateway package so it provisions client TLS \
+                          material, then try again";
+pub const UNREACHABLE: &str = "the gateway did not answer a health check; it was added anyway. Check that it is running and the endpoint is correct";
+
+/// How the gateway authenticates clients. Any other `mode` is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AddMode {
+    Plaintext,
+    Mtls,
+    Oidc {
+        issuer: String,
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        audience: Option<String>,
+        #[serde(default)]
+        scopes: Option<String>,
+    },
+}
+
+const MODES: [&str; 3] = ["plaintext", "mtls", "oidc"];
+
+fn yes() -> bool {
+    true
+}
+
+/// The body of `POST /api/gateways`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AddRequest {
+    pub endpoint: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub mode: AddMode,
+    #[serde(default = "yes")]
+    pub set_default: bool,
+}
+
+/// The result of an add.
+#[derive(Debug, Serialize)]
+pub struct Added {
+    pub gateway: Gateway,
+    pub reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_override: Option<String>,
+}
+
+/// A registration that passed every rule; nothing has touched the disk yet.
+#[derive(Debug, Clone)]
+pub struct Validated {
+    pub name: String,
+    pub endpoint: Endpoint,
+    pub meta: CliMetadata,
+}
+
+/// Parses the add body. Serde's messages can quote input, so every error is a
+/// fixed text: [`EDGE_UNSUPPORTED`] for an unknown `mode`, else [`INVALID_BODY`].
+pub fn parse_add_request(body: &[u8]) -> Result<AddRequest, ApiError> {
+    let invalid = || ApiError::bad_request(INVALID_BODY);
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if let Some(mode) = value.get("mode").and_then(serde_json::Value::as_str)
+        && !MODES.contains(&mode)
+    {
+        return Err(ApiError::bad_request(EDGE_UNSUPPORTED));
+    }
+    serde_json::from_value(value).map_err(|_| invalid())
+}
+
+/// Checks a registration as `openshell gateway add` would, before any I/O.
+pub fn validate(req: AddRequest) -> Result<Validated, ApiError> {
+    let ep = endpoint::normalize_endpoint(&req.endpoint)?;
+    match (&req.mode, ep.scheme) {
+        (AddMode::Plaintext, Scheme::Https) => return Err(ApiError::bad_request(SCHEME_MISMATCH_HTTP)),
+        (AddMode::Mtls | AddMode::Oidc { .. }, Scheme::Http) => {
+            return Err(ApiError::bad_request(SCHEME_MISMATCH_HTTPS));
+        }
+        _ => {}
+    }
+    let name = match req.name.as_deref().filter(|n| !n.is_empty()) {
+        Some(n) => {
+            endpoint::check_name(n)?;
+            n.to_owned()
+        }
+        None => endpoint::derive_name(&ep)?,
+    };
+    let meta = match req.mode {
+        AddMode::Plaintext => cli_metadata::plaintext(&name, &ep),
+        AddMode::Mtls => cli_metadata::mtls_local(&name, &ep),
+        AddMode::Oidc { issuer, client_id, audience, scopes } => {
+            let present = |v: Option<String>| v.filter(|s| !s.is_empty());
+            let (client_id, audience, scopes) = (present(client_id), present(audience), present(scopes));
+            for (v, spaces) in [(&client_id, false), (&audience, false), (&scopes, true)] {
+                if let Some(v) = v {
+                    endpoint::check_oidc_text(v, spaces)?;
+                }
+            }
+            let o = OidcFields {
+                issuer: endpoint::check_issuer(&issuer)?,
+                client_id: client_id.unwrap_or_else(|| DEFAULT_OIDC_CLIENT_ID.to_owned()),
+                audience,
+                scopes,
+            };
+            cli_metadata::oidc(&name, &ep, &o)
+        }
+    };
+    Ok(Validated { name, endpoint: ep, meta })
+}
+
+/// Registers a validated gateway; see the module docs. The reachability probe
+/// runs after the registry lock is released; failing it is only a warning.
+pub async fn add(
+    gws: &Gateways,
+    w: &RegistryWriter,
+    tls_dirs: &[PathBuf],
+    v: Validated,
+    set_default: bool,
+) -> Result<Added, ApiError> {
+    let name = v.name.clone();
+    let result = {
+        let txn = w.transaction_exclusive(&name).await;
+        let r = register(w, &txn, gws.registry().dir(), tls_dirs, &v, set_default);
+        gws.forget(&name);
+        r
+    };
+    result?;
+    let gateway = gws.registry().get(&name)?;
+    let reachable = probe(&gateway).await;
+    Ok(Added {
+        gateway,
+        reachable,
+        warning: (!reachable).then_some(UNREACHABLE),
+        env_override: if set_default { override_notice(env_override(), &name) } else { None },
+    })
+}
+
+const MTLS_FILES: [GatewayFile; 3] = [GatewayFile::MtlsCa, GatewayFile::MtlsCert, GatewayFile::MtlsKey];
+
+/// Steps 1 to 6 of an add, under the exclusive transaction. On a failure
+/// after the gateway directory exists, rolls back: a fresh entry (no file of
+/// it existed before) is removed entirely, which also clears a stale
+/// `active_gateway` naming it; otherwise the written files are restored or
+/// removed and `metadata.json` is removed.
+fn register(
+    w: &RegistryWriter,
+    txn: &RegistryTxn,
+    root: &std::path::Path,
+    tls_dirs: &[PathBuf],
+    v: &Validated,
+    set_default: bool,
+) -> Result<(), ApiError> {
+    if !w.is_writable() {
+        return Err(RegistryWriteError::NotWritable.into());
+    }
+    let fresh = !GatewayFile::ALL.iter().any(|f| txn.exists(*f));
+    txn.create_gateway()?;
+    let gw_dir = root.join("gateways").join(&v.name);
+    let mut written = Vec::new();
+    let result = write_files(txn, &gw_dir, tls_dirs, v, set_default, &mut written);
+    if result.is_err() {
+        if fresh {
+            let _ = txn.remove_gateway();
+        } else {
+            for (file, previous) in written.iter().rev() {
+                let _ = match previous {
+                    Some(bytes) => txn.write(*file, bytes),
+                    None => txn.remove(*file),
+                };
+            }
+            let _ = txn.remove(GatewayFile::Metadata);
+        }
+    }
+    result
+}
+
+/// Each written mTLS file with its previous bytes (`None`: it did not exist).
+type Written = Vec<(GatewayFile, Option<Vec<u8>>)>;
+
+fn write_files(
+    txn: &RegistryTxn,
+    gw_dir: &std::path::Path,
+    tls_dirs: &[PathBuf],
+    v: &Validated,
+    set_default: bool,
+    written: &mut Written,
+) -> Result<(), ApiError> {
+    if v.meta.auth_mode.as_deref() == Some("mtls") {
+        let bundle = local_tls::find_bundle(tls_dirs).unwrap_or_else(|e| {
+            tracing::warn!(kind = ?e.kind(), "could not read the local TLS bundle");
+            None
+        });
+        match bundle {
+            Some(b) => {
+                for (file, bytes) in MTLS_FILES.into_iter().zip([&b.ca, &b.cert, &b.key]) {
+                    let previous = if txn.exists(file) {
+                        Some(
+                            std::fs::read(gw_dir.join(file.relative_path()))
+                                .map_err(|_| ApiError::from(RegistryWriteError::Io))?,
+                        )
+                    } else {
+                        None
+                    };
+                    txn.write(file, bytes)?;
+                    written.push((file, previous));
+                }
+            }
+            None if MTLS_FILES.iter().all(|f| txn.exists(*f)) => {}
+            None => return Err(ApiError::bad_request(NO_TLS)),
+        }
+    }
+    txn.write(GatewayFile::Metadata, &cli_metadata::to_bytes(&v.meta))?;
+    if set_default {
+        txn.write_active(Some(&v.name))?;
+    }
+    Ok(())
+}
+
+/// The `OPENSHELL_GATEWAY` value when it names a gateway other than `name`:
+/// the CLI then ignores the default just written.
+fn override_notice(env: Option<String>, name: &str) -> Option<String> {
+    env.filter(|v| v != name)
+}
 
 /// The reachability probe's deadline (one `Health` call).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,4 +278,264 @@ fn probe_target(gw: &Gateway) -> Gateway {
         target.auth_mode = AuthMode::Plaintext;
     }
     target
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    use super::*;
+    use crate::gateway::Registry;
+
+    struct Reg {
+        tmp: tempfile::TempDir,
+        gws: Gateways,
+        w: RegistryWriter,
+    }
+
+    fn reg() -> Reg {
+        let tmp = tempfile::tempdir().unwrap();
+        let gws = Gateways::new(Registry::new(tmp.path()), Duration::from_secs(2));
+        let w = RegistryWriter::new(tmp.path().to_path_buf());
+        Reg { tmp, gws, w }
+    }
+
+    impl Reg {
+        fn gw(&self, name: &str) -> PathBuf {
+            self.tmp.path().join("gateways").join(name)
+        }
+        fn active(&self) -> Option<String> {
+            fs::read_to_string(self.tmp.path().join("active_gateway")).ok()
+        }
+        /// Makes `active_gateway` a directory, so writing it fails after the
+        /// gateway files are written.
+        fn break_active(&self) {
+            fs::create_dir_all(self.tmp.path().join("active_gateway")).unwrap();
+        }
+    }
+
+    fn req(v: serde_json::Value) -> AddRequest {
+        parse_add_request(v.to_string().as_bytes()).unwrap()
+    }
+
+    fn validated(v: serde_json::Value) -> Validated {
+        validate(req(v)).unwrap()
+    }
+
+    fn local_bundle(dir: &std::path::Path, key: Option<&[u8]>) {
+        fs::create_dir_all(dir.join("client")).unwrap();
+        fs::write(dir.join("ca.crt"), b"fake-local-ca").unwrap();
+        fs::write(dir.join("client/tls.crt"), b"fake-local-cert").unwrap();
+        if let Some(k) = key {
+            fs::write(dir.join("client/tls.key"), k).unwrap();
+        }
+    }
+
+    fn existing_mtls(r: &Reg, name: &str) {
+        let m = r.gw(name).join("mtls");
+        fs::create_dir_all(&m).unwrap();
+        for f in ["ca.crt", "tls.crt", "tls.key"] {
+            fs::write(m.join(f), format!("fake-existing-{f}")).unwrap();
+        }
+    }
+
+    fn assert_existing_mtls(r: &Reg, name: &str) {
+        for f in ["ca.crt", "tls.crt", "tls.key"] {
+            assert_eq!(fs::read_to_string(r.gw(name).join("mtls").join(f)).unwrap(), format!("fake-existing-{f}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn plaintext_add_writes_metadata_and_active() {
+        let r = reg();
+        let v = validated(json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1"}));
+        let added = add(&r.gws, &r.w, &[], v, true).await.unwrap();
+        assert_eq!(added.gateway.name, "openshell");
+        assert_eq!(added.gateway.auth_mode, AuthMode::Plaintext);
+        let meta = fs::read(r.gw("openshell").join("metadata.json")).unwrap();
+        let ep = endpoint::normalize_endpoint("http://127.0.0.1:1").unwrap();
+        assert_eq!(meta, cli_metadata::to_bytes(&cli_metadata::plaintext("openshell", &ep)));
+        assert_eq!(r.active().as_deref(), Some("openshell"));
+        assert!(!added.reachable);
+        assert_eq!(added.warning, Some(UNREACHABLE));
+        assert!(!r.gws.is_cached("openshell"));
+    }
+
+    #[tokio::test]
+    async fn set_default_false_leaves_active_alone() {
+        let r = reg();
+        fs::write(r.tmp.path().join("active_gateway"), "other").unwrap();
+        let v = validated(json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "dev"}));
+        add(&r.gws, &r.w, &[], v, false).await.unwrap();
+        assert_eq!(r.active().as_deref(), Some("other"));
+        assert!(r.gw("dev").join("metadata.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn existing_entry_is_a_conflict() {
+        let r = reg();
+        fs::create_dir_all(r.gw("dev")).unwrap();
+        fs::write(r.gw("dev").join("metadata.json"), "{\"keep\":1}").unwrap();
+        let v = validated(json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1", "name": "dev"}));
+        let e = add(&r.gws, &r.w, &[], v, true).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::CONFLICT);
+        assert_eq!(e.message, RegistryWriteError::Exists.text());
+        assert_eq!(fs::read_to_string(r.gw("dev").join("metadata.json")).unwrap(), "{\"keep\":1}");
+        assert_eq!(r.active(), None);
+    }
+
+    #[tokio::test]
+    async fn mtls_imports_the_local_bundle_with_key_mode_0600() {
+        let r = reg();
+        let local = r.tmp.path().join("local-tls");
+        local_bundle(&local, Some(b"fake-local-key"));
+        let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
+        let added = add(&r.gws, &r.w, &[local], v, true).await.unwrap();
+        assert_eq!(added.gateway.auth_mode, AuthMode::Mtls);
+        let m = r.gw("openshell").join("mtls");
+        assert_eq!(fs::read(m.join("ca.crt")).unwrap(), b"fake-local-ca");
+        assert_eq!(fs::read(m.join("tls.crt")).unwrap(), b"fake-local-cert");
+        assert_eq!(fs::read(m.join("tls.key")).unwrap(), b"fake-local-key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(m.join("tls.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn mtls_uses_certs_already_present() {
+        let r = reg();
+        existing_mtls(&r, "openshell");
+        let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
+        add(&r.gws, &r.w, &[r.tmp.path().join("no-local-tls")], v, true).await.unwrap();
+        assert_existing_mtls(&r, "openshell");
+        assert!(r.gw("openshell").join("metadata.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn missing_key_rolls_back_and_leaves_no_entry() {
+        let r = reg();
+        let local = r.tmp.path().join("local-tls");
+        local_bundle(&local, None);
+        let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
+        let e = add(&r.gws, &r.w, &[local], v, true).await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::BAD_REQUEST, NO_TLS));
+        assert!(!r.gw("openshell").exists());
+        assert_eq!(r.active(), None);
+    }
+
+    #[tokio::test]
+    async fn failed_metadata_write_rolls_back_imported_certs() {
+        let r = reg();
+        let local = r.tmp.path().join("local-tls");
+        local_bundle(&local, Some(b"fake-local-key"));
+        r.break_active();
+        let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
+        let e = add(&r.gws, &r.w, &[local], v, true).await.unwrap_err();
+        assert_eq!(e.message, RegistryWriteError::Io.text());
+        assert!(!r.gw("openshell").exists(), "a fresh entry is removed entirely");
+    }
+
+    #[tokio::test]
+    async fn existing_mtls_dir_is_kept_on_rollback() {
+        // Without a local bundle: the existing files are used, then kept.
+        let r = reg();
+        existing_mtls(&r, "openshell");
+        r.break_active();
+        let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
+        add(&r.gws, &r.w, &[], v, true).await.unwrap_err();
+        assert_existing_mtls(&r, "openshell");
+        assert!(!r.gw("openshell").join("metadata.json").exists());
+
+        // With a local bundle: it overwrote the existing files, which are restored.
+        let r = reg();
+        existing_mtls(&r, "openshell");
+        let local = r.tmp.path().join("local-tls");
+        local_bundle(&local, Some(b"fake-local-key"));
+        r.break_active();
+        let v = validated(json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1"}));
+        add(&r.gws, &r.w, &[local], v, true).await.unwrap_err();
+        assert_existing_mtls(&r, "openshell");
+        assert!(!r.gw("openshell").join("metadata.json").exists());
+    }
+
+    #[tokio::test]
+    async fn read_only_registry_is_refused_before_any_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gws = Gateways::new(Registry::new(tmp.path().join("missing")), Duration::from_secs(1));
+        let w = RegistryWriter::new(tmp.path().join("missing"));
+        let v = validated(json!({"mode": "plaintext", "endpoint": "http://127.0.0.1:1"}));
+        let e = add(&gws, &w, &[], v, true).await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::FORBIDDEN, RegistryWriteError::NotWritable.text()));
+        assert!(!tmp.path().join("missing").exists());
+    }
+
+    #[test]
+    fn validate_rejects_mode_scheme_mismatch_and_unknown_modes() {
+        let e = validate(req(json!({"mode": "plaintext", "endpoint": "https://gw.test"}))).unwrap_err();
+        assert_eq!(e.message, SCHEME_MISMATCH_HTTP);
+        for mode in ["mtls", "oidc"] {
+            let e = validate(req(json!({"mode": mode, "endpoint": "http://gw.test", "issuer": "https://idp.test"})))
+                .unwrap_err();
+            assert_eq!(e.message, SCHEME_MISMATCH_HTTPS, "{mode}");
+        }
+        for mode in ["cloudflare_jwt", "edge", "MTLS"] {
+            let e = parse_add_request(json!({"mode": mode, "endpoint": "https://gw.test"}).to_string().as_bytes())
+                .unwrap_err();
+            assert_eq!((e.status, e.message.as_str()), (StatusCode::BAD_REQUEST, EDGE_UNSUPPORTED), "{mode}");
+        }
+        for bad in [
+            "",
+            "[]",
+            "{}",
+            "not json",
+            r#"{"mode":"plaintext"}"#,
+            r#"{"endpoint":"http://x"}"#,
+            r#"{"mode":"oidc","endpoint":"https://SENTINEL"}"#,
+            r#"{"mode":3,"endpoint":"http://x"}"#,
+        ] {
+            let e = parse_add_request(bad.as_bytes()).unwrap_err();
+            assert_eq!(e.message, INVALID_BODY, "{bad}");
+        }
+        // The derived name, or the given one, checked before any I/O.
+        let v = validated(json!({"mode": "plaintext", "endpoint": "http://gw.example.test:8080"}));
+        assert_eq!(v.name, "gw.example.test");
+        assert!(v.meta.is_remote);
+        let e = validate(req(json!({"mode": "plaintext", "endpoint": "http://x", "name": "../evil"}))).unwrap_err();
+        assert_eq!(e.message, RegistryWriteError::InvalidName.text());
+        let e = validate(req(json!({"mode": "plaintext", "endpoint": "https://u:p@x"}))).unwrap_err();
+        assert_eq!(e.message, endpoint::CREDENTIALS_IN_URL);
+        // set_default defaults to true.
+        assert!(req(json!({"mode": "plaintext", "endpoint": "http://x"})).set_default);
+    }
+
+    #[test]
+    fn oidc_defaults_client_id() {
+        for client_id in [json!(null), json!("")] {
+            let v = validated(json!({"mode": "oidc", "endpoint": "https://gw.test", "issuer": "https://idp.test/",
+                "client_id": client_id, "audience": "", "scopes": "a b"}));
+            assert_eq!(v.meta.oidc_client_id.as_deref(), Some(DEFAULT_OIDC_CLIENT_ID));
+            assert_eq!(v.meta.oidc_issuer.as_deref(), Some("https://idp.test"));
+            assert_eq!(v.meta.oidc_audience, None);
+            assert_eq!(v.meta.oidc_scopes.as_deref(), Some("a b"));
+        }
+        let e = validate(req(json!({"mode": "oidc", "endpoint": "https://gw.test", "issuer": "http://idp.test"})))
+            .unwrap_err();
+        assert_eq!(e.message, endpoint::BAD_ISSUER);
+        let e = validate(req(json!({"mode": "oidc", "endpoint": "https://gw.test", "issuer": "https://idp.test",
+            "client_id": "a b"})))
+        .unwrap_err();
+        assert_eq!(e.message, endpoint::BAD_OIDC_FIELD);
+    }
+
+    #[test]
+    fn env_override_notice_only_for_another_gateway() {
+        assert_eq!(override_notice(None, "a"), None);
+        assert_eq!(override_notice(Some("a".into()), "a"), None);
+        assert_eq!(override_notice(Some("b".into()), "a").as_deref(), Some("b"));
+    }
 }
