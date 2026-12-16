@@ -4,6 +4,8 @@
 export interface Session {
   csrf_token: string
   read_only: boolean
+  /** Whether the operator allowlisted endpoints for the Providers page's Model column. */
+  model_discovery: boolean
 }
 
 /** The WebUI's own version, the local OpenShell CLI's, and the latest release. */

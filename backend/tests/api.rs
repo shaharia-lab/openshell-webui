@@ -18,6 +18,7 @@ use openshell_webui::{
     gateway::{Gateways, Registry},
     http::router,
     local::gateway_log::LogSource,
+    models::ModelDiscovery,
     proto::{
         api::{
             open_shell_server::{OpenShell, OpenShellServer},
@@ -168,7 +169,10 @@ async fn harness(read_only: bool) -> Harness {
 }
 
 async fn harness_with(read_only: bool, updates: Updates) -> Harness {
-    let fake = FakeGateway::default();
+    harness_full(read_only, updates, FakeGateway::default(), ModelDiscovery::new(vec![])).await
+}
+
+async fn harness_full(read_only: bool, updates: Updates, fake: FakeGateway, models: ModelDiscovery) -> Harness {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = OpenShellServer::new(fake.clone());
@@ -197,6 +201,7 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
         allowed_hosts: state::allowed_hosts(HOST.parse::<SocketAddr>().unwrap(), &[]),
         write_timeout: Duration::from_secs(5),
         updates,
+        models,
     }));
     Harness { app, fake, audit, _dir: dir }
 }
@@ -373,7 +378,7 @@ async fn invalid_requests_are_rejected_before_the_gateway() {
 async fn session_and_convert() {
     let h = harness(true).await;
     let (_, body) = send(&h.app, get("/api/session")).await;
-    assert_eq!(body, json!({"csrf_token": CSRF, "read_only": true}));
+    assert_eq!(body, json!({"csrf_token": CSRF, "read_only": true, "model_discovery": false}));
 
     let req = Request::post("/api/convert/profile")
         .header("host", HOST)
@@ -384,6 +389,15 @@ async fn session_and_convert() {
     let (status, body) = send(&h.app, req).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["category"], "PROVIDER_PROFILE_CATEGORY_AGENT");
+}
+
+#[tokio::test]
+async fn session_reports_model_discovery_when_allowlisted() {
+    let models = ModelDiscovery::new(vec!["127.0.0.1:9".parse().unwrap()]);
+    let h = harness_full(false, Updates::new(None), FakeGateway::default(), models).await;
+    let (status, body) = send(&h.app, get("/api/session")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["model_discovery"], true);
 }
 
 #[tokio::test]
