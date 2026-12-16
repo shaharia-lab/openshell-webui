@@ -17,7 +17,10 @@ use openshell_webui::{
     audit::AuditLog,
     gateway::{Gateways, Registry},
     http::router,
-    local::gateway_log::LogSource,
+    local::{
+        gateway_log::LogSource,
+        host_dirs::{HostDirs, OUTSIDE_ROOTS},
+    },
     proto::{
         api::{
             open_shell_server::{OpenShell, OpenShellServer},
@@ -160,6 +163,7 @@ struct Harness {
     app: Router,
     fake: FakeGateway,
     audit: AuditLog,
+    root: std::path::PathBuf,
     _dir: TempDir,
 }
 
@@ -186,6 +190,12 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
     std::fs::write(gw_dir.join("metadata.json"), json!({ "gateway_endpoint": format!("http://{addr}") }).to_string())
         .unwrap();
 
+    let root = dir.path().join("roots/WS");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+
     let audit = AuditLog::new(dir.path().join("audit.jsonl"));
     let app = router(AppState::new(Inner {
         gateways: Gateways::new(Registry::new(dir.path()), Duration::from_secs(5)),
@@ -197,8 +207,9 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
         allowed_hosts: state::allowed_hosts(HOST.parse::<SocketAddr>().unwrap(), &[]),
         write_timeout: Duration::from_secs(5),
         updates,
+        host_dirs: HostDirs::new(std::slice::from_ref(&root)).unwrap(),
     }));
-    Harness { app, fake, audit, _dir: dir }
+    Harness { app, fake, audit, root, _dir: dir }
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -490,4 +501,64 @@ async fn about_does_not_offer_an_older_or_unreachable_release() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["latest_release"], Value::Null);
     assert_eq!(body["update_available"], false);
+}
+
+#[tokio::test]
+async fn mount_roots_lists_configured_roots() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/local/mount-roots")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["roots"].as_array().unwrap().len(), 1);
+    assert_eq!(body["roots"][0]["path"], h.root.to_str().unwrap());
+}
+
+#[tokio::test]
+async fn dirs_inside_root_lists_folders() {
+    let h = harness(false).await;
+    let uri = format!("/api/local/dirs?path={}", h.root.display());
+    let (status, body) = send(&h.app, get(&uri)).await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<_> = body["entries"].as_array().unwrap().iter().map(|e| e["name"].clone()).collect();
+    assert_eq!(names, [json!("a"), json!("b")]);
+    assert_eq!(body["truncated"], false);
+}
+
+#[tokio::test]
+async fn dirs_outside_root_is_forbidden() {
+    let h = harness(false).await;
+    let outside = h.root.parent().unwrap().parent().unwrap().join("outside");
+    let uri = format!("/api/local/dirs?path={}", outside.display());
+    let (status, body) = send(&h.app, get(&uri)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], OUTSIDE_ROOTS);
+}
+
+#[tokio::test]
+async fn dirs_without_path_is_a_bad_request() {
+    let h = harness(false).await;
+    let (status, _) = send(&h.app, get("/api/local/dirs")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dirs_needs_known_host() {
+    let h = harness(false).await;
+    let uri = format!("/api/local/dirs?path={}", h.root.display());
+    let req = Request::get(uri).header("host", "evil.example").body(Body::empty()).unwrap();
+    let (status, _) = send(&h.app, req).await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+}
+
+#[tokio::test]
+async fn dirs_cross_site_refused() {
+    let h = harness(false).await;
+    let uri = format!("/api/local/dirs?path={}", h.root.display());
+    let req = Request::get(uri)
+        .header("host", HOST)
+        .header("sec-fetch-site", "cross-site")
+        .header("origin", "http://evil.example")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = send(&h.app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

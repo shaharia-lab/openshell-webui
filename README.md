@@ -285,6 +285,7 @@ The WebUI holds the keys to your gateways, so it is built to be boring and stric
 | `--audit-log` | `OPENSHELL_UI_AUDIT_LOG` | `$XDG_STATE_HOME/openshell-ui/audit.jsonl` | JSON-lines record of every write |
 | `--gateway-log-dir` | `OPENSHELL_UI_GATEWAY_LOG_DIR` | Homebrew log dir, else the systemd journal | where the local gateway logs |
 | `--allowed-host` | `OPENSHELL_UI_ALLOWED_HOSTS` | none | extra `Host` values to accept, for a reverse proxy |
+| `--mount-root` | `OPENSHELL_UI_MOUNT_ROOTS` | none | host folders the UI may offer as sandbox mounts |
 | `--timeout-secs` | `OPENSHELL_UI_TIMEOUT` | `20` | timeout for one gateway call |
 | `--no-update-check` | `OPENSHELL_UI_NO_UPDATE_CHECK` | off | never ask GitHub for the latest release |
 

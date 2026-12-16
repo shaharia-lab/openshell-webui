@@ -16,6 +16,7 @@ The WebUI holds the keys to your gateways and has no login. Anyone who can send 
 | Writes respect `--read-only` | `call` (for `Write` methods), `exec` in `http/terminal.rs`, `write_op` in `http/files.rs` |
 | Writes are audited without credentials or bodies | `AuditLog` and `target` in `backend/src/audit.rs` |
 | Loopback by default; unknown `Host` headers are rejected | `--addr` default in `backend/src/config.rs`; `allowed_hosts` in `backend/src/state.rs`; `check` in `guard.rs` |
+| Host folder listing is read-only, directories only, and confined to `--mount-root` | `HostDirs` in `backend/src/local/host_dirs.rs`; `dirs` in `backend/src/http/local.rs` |
 | `script-src 'self'`, no third-party CDNs or fonts | `CSP` in `backend/src/http/mod.rs`; `frontend/public/theme-init.js`; `@fontsource-variable/geist` |
 | No `unsafe` code | `unsafe_code = "forbid"` in `backend/Cargo.toml` |
 
@@ -40,6 +41,27 @@ The CSRF token is 32 random bytes made at startup (`state::random_token`). The b
 - File paths must be absolute, without `..` or NUL, and are passed to `sh -c` as positional arguments (`backend/src/sandbox_fs.rs`). The sandbox policy still decides what the command may touch.
 - The audit log is created with mode `0600`.
 - The update check sends one request to GitHub's releases API at most every six hours and carries no gateway data. `--no-update-check` turns it off (`backend/src/about.rs`).
+
+## Host directory listing
+
+`GET /api/local/mount-roots` and `GET /api/local/dirs?path=` let the browser browse folders on the
+machine that runs the WebUI, so it can offer them as sandbox bind mounts. The feature is off unless
+the operator passes `--mount-root`.
+
+- Read-only: only subdirectory names are returned, never file names or contents.
+- Contained: `HostDirs` canonicalizes the roots at startup and a requested path must lie inside one.
+  `..` and symlinks that leave a root are refused, and an outside path gets the same 403 whether or
+  not it exists, so the listing does not reveal what exists elsewhere.
+- Fail closed: a missing or non-directory root stops startup.
+- Both routes pass the Host and cross-site guard like every other `/api/*` GET.
+
+Residual risks:
+
+- Check-then-use race: a path validated at pick time can be replaced by a symlink before the
+  gateway mounts it. The WebUI cannot close this window.
+- `--mount-root` asserts that the WebUI and the gateway share one filesystem. If they do not, the
+  path the user picks means something else to the gateway.
+- Whatever a root contains can be mounted into a sandbox. Prefer narrow roots.
 
 ## Threat model
 

@@ -16,6 +16,7 @@ Each flag can also be set with its environment variable. A flag on the command l
 | `--audit-log <file>` | `OPENSHELL_UI_AUDIT_LOG` | `$XDG_STATE_HOME/openshell-ui/audit.jsonl` | JSON-lines file that records every write |
 | `--gateway-log-dir <dir>` | `OPENSHELL_UI_GATEWAY_LOG_DIR` | Homebrew log directory, else the systemd journal | Directory with `openshell-gateway.out.log` and `openshell-gateway.err.log` of the local gateway |
 | `--allowed-host <host>` | `OPENSHELL_UI_ALLOWED_HOSTS` | none | Extra `Host` header values to accept, for a reverse proxy. Repeat the flag or separate values with commas. |
+| `--mount-root <dir>` | `OPENSHELL_UI_MOUNT_ROOTS` | none | Host folder the UI may offer as a sandbox bind mount. Repeat the flag or separate values with commas. Each root must exist, or the WebUI refuses to start. See [Mount roots](#mount-roots). |
 | `--timeout-secs <n>` | `OPENSHELL_UI_TIMEOUT` | `20` | Timeout for one gateway call, in seconds |
 | `--no-update-check` | `OPENSHELL_UI_NO_UPDATE_CHECK` | off | Never ask GitHub for the latest release |
 | `--help`, `--version` | none | | Print help or the version |
@@ -35,6 +36,24 @@ The WebUI also reads these standard variables:
 | `DOCKER_HOST` | Which Docker engine to ask for container stats (see [Docker engine](#docker-engine)) |
 | `RUST_LOG` | Server log verbosity, for example `RUST_LOG=debug`. Default `info`. |
 | `PATH` | Where to find `docker`, `openshell`, `brew` and `journalctl`. Each is optional. |
+
+## Mount roots
+
+`--mount-root` lets the UI list folders on this machine so you can pick one as a sandbox bind
+mount. Without it, the folder picker is off. The UI only lists directories, never files, and
+only inside a root. A path outside every root is refused, and so is a symlink or `..` that leads
+out of one. Prefer narrow roots such as `~/projects` over `~` or `/`.
+
+    openshell-webui --mount-root ~/projects --mount-root ~/data
+
+Notes:
+
+- The path is the path on the host. When the WebUI runs in Docker, bind-mount each root into the
+  container at the same path (`-v /home/me/projects:/home/me/projects`), so the path the UI shows
+  is the path the gateway receives.
+- The WebUI and the gateway must see the same filesystem. A gateway running in a container is not
+  supported for mounts.
+- A missing root, or one that is not a directory, stops startup with an error.
 
 ## Timeouts
 
