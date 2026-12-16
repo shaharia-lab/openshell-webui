@@ -13,9 +13,16 @@ const TAG = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/
 const DIGEST = /^[A-Za-z][A-Za-z0-9]*(?:[-_+.][A-Za-z][A-Za-z0-9]*)*:[0-9a-fA-F]{32,}$/
 const NAME_MAX = 255
 
-/** A first path component is a registry only with a '.', a ':', brackets or as localhost. */
+/**
+ * A first path component is a registry with a '.', a ':', brackets, as
+ * localhost, or with an uppercase letter (as in distribution/reference).
+ */
 const isRegistry = (c: string) =>
-  c.includes('.') || c.includes(':') || c.startsWith('[') || c === 'localhost'
+  c.includes('.') ||
+  c.includes(':') ||
+  c.startsWith('[') ||
+  c === 'localhost' ||
+  c !== c.toLowerCase()
 
 export function isValidImageRef(ref: string): boolean {
   if (!ref || /\s/.test(ref)) return false

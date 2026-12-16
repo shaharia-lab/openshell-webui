@@ -288,6 +288,8 @@ describe('image references', () => {
     'a__b/c-d.e',
     '[::1]:5000/app:1',
     '[2001:db8::1]/ns/app@sha256:' + 'c'.repeat(64),
+    // distribution/reference: an uppercase first component is a registry host.
+    'MyRegistry/app:1',
   ])('accepts the image reference %s', (ref) => expect(isValidImageRef(ref)).toBe(true))
 
   it.each([
