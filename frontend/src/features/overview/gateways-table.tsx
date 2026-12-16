@@ -1,4 +1,4 @@
-import { CheckIcon } from 'lucide-react'
+import { CheckIcon, EllipsisIcon } from 'lucide-react'
 import { useMemo } from 'react'
 
 import { useHealth, useSandboxes, useWhoami } from '@/api/queries'
@@ -7,7 +7,18 @@ import { ALL_WORKSPACES } from '@/api/types'
 import { columnsFor } from '@/components/common/columns'
 import { DataTable } from '@/components/common/data-table'
 import { StatusBadge } from '@/components/common/status-badge'
-import { useScope } from '@/hooks/use-scope'
+import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { useGatewayActions } from '@/features/gateway-registry/gateway-actions'
+import { useCanWrite, useScope } from '@/hooks/use-scope'
 import { enumLabel } from '@/lib/format'
 import { usePreferences } from '@/lib/preferences'
 import { isReady } from '@/lib/sandbox'
@@ -56,12 +67,55 @@ function Roles({ gw }: { gw: string }) {
   return <span className="text-muted-foreground">{w.data?.roles?.join(', ') || '—'}</span>
 }
 
+const READ_ONLY = 'The WebUI runs in read-only mode.'
+
+/** The row menu. Clicks stay inside it, so they do not select the row. */
+function RowActions({ g, actions }: { g: Gateway; actions: ReturnType<typeof useGatewayActions> }) {
+  const canWrite = useCanWrite()
+  return (
+    <div className="flex justify-end" onClick={(e) => e.stopPropagation()}>
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={<Button size="icon-xs" variant="ghost" aria-label={`Actions for ${g.name}`} />}
+        >
+          <EllipsisIcon />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="min-w-48">
+          <DropdownMenuGroup>
+            {!canWrite && (
+              <>
+                <DropdownMenuLabel className="font-normal text-muted-foreground">
+                  {READ_ONLY}
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+              </>
+            )}
+            {!g.active && (
+              <DropdownMenuItem disabled={!canWrite} onClick={() => actions.setDefault(g)}>
+                Set as CLI default
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem
+              variant="destructive"
+              disabled={!canWrite}
+              onClick={() => actions.remove(g)}
+            >
+              Remove…
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  )
+}
+
 const col = columnsFor<Gateway>()
 
 /** Every gateway registered in the CLI, with live health. */
 export function GatewaysTable() {
   const { gw, gateways } = useScope()
   const setGateway = usePreferences((s) => s.setGateway)
+  const actions = useGatewayActions()
   const columns = useMemo(
     () => [
       col.accessor('name', {
@@ -105,16 +159,24 @@ export function GatewaysTable() {
         cell: ({ row }) => <Roles gw={row.original.name} />,
         meta: { className: 'hidden @3xl/table:table-cell' },
       }),
+      col.display({
+        id: 'actions',
+        header: () => <span className="sr-only">Actions</span>,
+        cell: ({ row }) => <RowActions g={row.original} actions={actions} />,
+      }),
     ],
-    [gw],
+    [gw, actions],
   )
   return (
-    <DataTable
-      data={gateways.data ?? []}
-      columns={columns}
-      getRowId={(g) => g.name}
-      onRowClick={(g) => setGateway(g.name)}
-      empty="No gateways registered. Use openshell gateway add."
-    />
+    <>
+      {actions.dialog}
+      <DataTable
+        data={gateways.data ?? []}
+        columns={columns}
+        getRowId={(g) => g.name}
+        onRowClick={(g) => setGateway(g.name)}
+        empty="No gateways registered. Add one above, or use openshell gateway add."
+      />
+    </>
   )
 }
