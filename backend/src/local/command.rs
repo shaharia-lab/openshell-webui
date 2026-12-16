@@ -91,15 +91,31 @@ pub fn exists(bin: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
 }
 
+/// Writes a test script with `mode`. A child `sh` writes it, so this process
+/// never holds a write handle that a test thread's fork could inherit; running
+/// the script would otherwise fail at random with "Text file busy".
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &Path, body: &str, mode: u32) {
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf '%s' "$1" > "$2" && chmod "$3" "$2""#)
+        .arg("sh")
+        .arg(body)
+        .arg(path)
+        .arg(format!("{mode:o}"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not write {}", path.display());
+}
+
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{os::unix::fs::PermissionsExt, path::Path};
+    use std::path::Path;
 
     use super::*;
 
     fn write_exec(path: &Path, body: &str, mode: u32) {
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        write_script(path, body, mode);
     }
 
     #[test]

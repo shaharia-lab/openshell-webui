@@ -178,7 +178,8 @@ fn is_healthy(answer: &DynamicMessage) -> bool {
 
 fn status_error(s: &Status) -> &'static str {
     match s.code() {
-        Code::DeadlineExceeded => TIMED_OUT,
+        // tonic reports its own request-timeout timer as `Cancelled`.
+        Code::DeadlineExceeded | Code::Cancelled => TIMED_OUT,
         Code::Unavailable => UNREACHABLE,
         Code::Unauthenticated => UNAUTHENTICATED,
         _ => FAILED,
@@ -304,6 +305,9 @@ mod tests {
         use tonic::{Code, Status};
         let t = |c: Code| status_error(&Status::new(c, "SENTINEL detail"));
         assert_eq!(t(Code::DeadlineExceeded), "timed out");
+        // tonic's own request-timeout timer fires as `Cancelled("Timeout expired")`
+        // when it races the outer timeout; that is still a hang.
+        assert_eq!(t(Code::Cancelled), "timed out");
         assert_eq!(t(Code::Unavailable), "gateway unreachable");
         assert_eq!(t(Code::Unauthenticated), "not authenticated");
         assert_eq!(t(Code::Internal), "health check failed");

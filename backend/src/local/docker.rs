@@ -225,18 +225,14 @@ garbage"#;
 
 #[cfg(all(test, unix))]
 mod run_tests {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::local::command::RunFailure;
 
     fn script(dir: &tempfile::TempDir, body: &str) -> String {
         let path = dir.path().join("docker");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        command::write_script(&path, &format!("#!/bin/sh\n{body}\n"), 0o755);
         path.to_str().unwrap().to_owned()
     }
 
