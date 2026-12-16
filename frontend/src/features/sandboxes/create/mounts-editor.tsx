@@ -98,6 +98,8 @@ function MountRowFields<T extends FieldValues>({
   const roId = `mount-${id}-ro`
 
   const pick = (folder: string) => {
+    // Write access was confirmed for the old folder only; a new one starts read-only again.
+    if (folder !== path) readOnly.onChange(true)
     source.onChange(folder)
     // A target the user typed stays; an auto-filled one follows the folder.
     if (autoTarget.value) target.onChange(defaultTarget(folder))

@@ -212,9 +212,10 @@ function CreateSandboxForm({
   const gateways = useGateways()
   const mountRoots = useMountRoots()
   const local = !!gateways.data?.find((g) => g.name === gw)?.local
-  // Another gateway's info, kept while this one's loads, must not decide the driver.
+  // Another gateway's info, kept while this one's loads, must not decide the driver. This
+  // gateway's last good info does, even when a background refetch fails.
   const driver =
-    info.isSuccess && !info.isPlaceholderData ? info.data?.compute_drivers?.[0]?.name : undefined
+    info.data && !info.isPlaceholderData ? info.data.compute_drivers?.[0]?.name : undefined
   const allowMounts = mountsAllowed({
     local,
     hasRoots: !!mountRoots.data?.roots.length,
@@ -624,7 +625,9 @@ function CreateSandboxForm({
               >
                 <FieldDescription>
                   Folders on this machine, shared into the sandbox under /sandbox/. Read-only by
-                  default; the gateway must allow driver config and bind mounts.
+                  default. The gateway must set <code>allow_driver_config = true</code> and{' '}
+                  <code>enable_bind_mounts = true</code> for its driver in <code>gateway.toml</code>
+                  .
                 </FieldDescription>
                 <MountsEditor control={control} name="mounts" limit={limit} />
               </FormSection>

@@ -188,7 +188,8 @@ Click **+ Add mount** to open the folder picker. It starts with the mount roots.
 see its subfolders; the path above the list goes back up, never above the root. Folders you
 can't read are greyed out. Symlinks are marked and can't be picked; pick the folder they point
 to instead. Folders whose names start with `.` appear only with **Show hidden**. A folder with
-more than 2000 subfolders shows "Showing the first 2000 folders". **Select this folder** picks
+more than 2000 subfolders shows only 2000 of them, not necessarily the first by name, with
+"This folder has more than 2000 subfolders; only 2000 are shown." **Select this folder** picks
 the folder shown, once its listing has loaded. If the folder was removed or can't be read, the
 picker shows the error and **Select this folder** stays off.
 
@@ -228,7 +229,9 @@ Restart the gateway after changing it. If a setting is missing, creating the san
 the dialog names the setting above the gateway's own message.
 
 Turning resource admission off removes the gateway's resource admission checks for every
-client, not only the WebUI. Leave it on if you don't need mounts.
+client, not only the WebUI. Leave it on if you don't need mounts. Likewise, `allow_driver_config`
+and `enable_bind_mounts` apply to every client of the gateway, the CLI included: any of them can
+then send driver config and bind mounts, and the WebUI's mount roots don't restrict them.
 
 ### With a template
 

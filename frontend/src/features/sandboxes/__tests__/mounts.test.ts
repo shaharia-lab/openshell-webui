@@ -96,6 +96,8 @@ describe('mountErrorHint', () => {
     const h = mountErrorHint('caller driver config is disabled; set allow_driver_config', 'vm')
     expect(h).toContain('allow_driver_config = true')
     expect(h).toContain('[openshell.drivers.vm]')
+    // Matching is loose, so the hint says it applies only if the error is about the mounts.
+    expect(h).toMatch(/^If this is about the mounts:/)
   })
   it('names enable_bind_mounts', () => {
     expect(mountErrorHint('Bind mounts are disabled', 'docker')).toContain(

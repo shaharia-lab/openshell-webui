@@ -115,10 +115,10 @@ export function mountErrorHint(message: string, driver: string): string | null {
   const m = message.toLowerCase()
   const section = `[openshell.drivers.${driver || '<driver>'}]`
   if (m.includes('allow_driver_config'))
-    return `This gateway doesn't accept driver config, which mounts need. Set \`allow_driver_config = true\` under \`${section}\` ${restart}`
+    return `If this is about the mounts: this gateway may not accept driver config, which mounts need. Set \`allow_driver_config = true\` under \`${section}\` ${restart}`
   if (m.includes('enable_bind_mounts') || m.includes('bind mount'))
-    return `This gateway doesn't allow bind mounts. Set \`enable_bind_mounts = true\` under \`${section}\` ${restart}`
+    return `If this is about the mounts: this gateway may not allow bind mounts. Set \`enable_bind_mounts = true\` under \`${section}\` ${restart}`
   if (m.includes('admission'))
-    return `The gateway's resource admission rejected the mounts. Set \`enabled = false\` under \`${section.slice(0, -1)}.resource_admission]\` ${restart} This turns off the gateway's resource admission checks for all clients, not only this WebUI.`
+    return `If this is about the mounts: the gateway's resource admission may have rejected them. Set \`enabled = false\` under \`${section.slice(0, -1)}.resource_admission]\` ${restart} This turns off the gateway's resource admission checks for all clients, not only this WebUI.`
   return null
 }

@@ -18,6 +18,11 @@ The WebUI reads the CLI gateway registry (`~/.config/openshell/gateways/<name>/`
 each gateway with the same credentials as the CLI: an mTLS client certificate, an OIDC token,
 or nothing for plaintext gateways.
 
+With `--mount-root`, the WebUI also lists folders on this machine for the mount picker. It lists
+only directories, never files, and only inside a mount root. The listing endpoints are read-only
+and sit behind the same loopback binding and `Host` header check as the rest of the API. See
+[Mount roots](configuration.md#mount-roots).
+
 The gateway checks roles on every call. The WebUI can do only what that identity is allowed to
 do. If your identity is a platform admin, so is everyone who can reach the WebUI.
 

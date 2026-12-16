@@ -173,7 +173,9 @@ export const useTemplates = (gw: string, ws: string) =>
 
 export const useContainers = (enabled: boolean) =>
   useLiveQuery(qk.local('containers'), api.containers, { enabled, retry: false })
-export const useMountRoots = () => useLiveQuery(qk.local('mount-roots'), api.mountRoots)
+/** The roots are fixed at startup, so they are read once and never polled. */
+export const useMountRoots = () =>
+  useQuery({ queryKey: qk.local('mount-roots'), queryFn: api.mountRoots, staleTime: Infinity })
 /** One host folder listing; browsed on demand, so no polling and no stale placeholder. */
 export const useDirs = (path: string | null) =>
   useQuery({

@@ -91,6 +91,8 @@ Then open **http://127.0.0.1:8787**. Add flags after the image name, e.g. `--rea
   registry is mounted read-only; the second volume keeps the audit log across restarts.
 - The image has no `docker` CLI and no journal, so the Overview's live container stats and
   the local gateway log are not available. Everything that goes through the gateway works.
+- For `--mount-root`, bind-mount each root into the container at the same path, read-only;
+  see [Mount roots](docs/user-guide/configuration.md#mount-roots).
 
 </details>
 

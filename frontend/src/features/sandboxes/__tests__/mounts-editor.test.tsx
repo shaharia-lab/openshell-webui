@@ -7,6 +7,7 @@ import SandboxesPage from '../sandboxes-page'
 import type { Gateway, HostDirEntry, HostDirListing } from '@/api/types'
 import type { CreateSandboxRequest } from '@/gen/openshell'
 import { usePreferences } from '@/lib/preferences'
+import { qk } from '@/api/queries'
 import { renderApp } from '@/test/render'
 import { gateway, GW, server } from '@/test/server'
 
@@ -132,10 +133,10 @@ const targets = () => screen.queryAllByLabelText('Target') as HTMLInputElement[]
 
 async function start(s: Setup = {}) {
   const calls = setup(s)
-  renderApp(<SandboxesPage />, { route: '/sandboxes', routes: [] })
+  const { client } = renderApp(<SandboxesPage />, { route: '/sandboxes', routes: [] })
   const user = userEvent.setup()
   await openCreate(user)
-  return { user, calls }
+  return { user, calls, client }
 }
 
 describe('Mounts section', () => {
@@ -297,6 +298,26 @@ describe('Mounts section', () => {
     ).toBeInTheDocument()
   })
 
+  it('picking_another_folder_resets_read_only', async () => {
+    const { user } = await start()
+    await openMounts(user)
+    await addMount(user, 'proj')
+    await user.click(screen.getByRole('checkbox', { name: 'Read-only' }))
+    const confirm = await screen.findByRole('alertdialog')
+    await user.click(within(confirm).getByRole('button', { name: 'Make writable' }))
+    await waitFor(() =>
+      expect(screen.getByRole('checkbox', { name: 'Read-only' })).not.toBeChecked(),
+    )
+    // Another folder needs its own confirmation: the row goes back to read-only.
+    await user.click(screen.getByRole('button', { name: /Browse/ }))
+    await user.click(await within(picker()).findByRole('button', { name: /^~\/WS/ }))
+    await user.click(await within(picker()).findByRole('button', { name: /^docs/ }))
+    await selectEnabled()
+    await user.click(within(picker()).getByRole('button', { name: 'Select this folder' }))
+    await waitFor(() => expect(screen.getByText(`${ROOT}/docs`)).toBeInTheDocument())
+    expect(screen.getByRole('checkbox', { name: 'Read-only' })).toBeChecked()
+  })
+
   it('vm_mounts_hidden_when_gpu_requested', async () => {
     const { user } = await start({ gpu: true })
     await waitFor(() => expect(mountsTrigger()).toBeInTheDocument())
@@ -364,6 +385,23 @@ describe('Mounts section', () => {
     gate.resolve()
     await waitFor(() => expect(mountsTrigger()).toBeInTheDocument())
     void user
+  })
+
+  it('mounts_kept_when_gateway_info_refetch_fails', async () => {
+    const { user, client } = await start()
+    await openMounts(user)
+    await addMount(user, 'proj')
+    expect(mountsTrigger()).toHaveTextContent('1 of 3')
+    server.use(
+      http.get('/api/gw/:gw/info', () =>
+        HttpResponse.json({ error: 'unavailable' }, { status: 503 }),
+      ),
+    )
+    await act(() => client.refetchQueries({ queryKey: qk.gwRead(GW, 'info') }))
+    await waitFor(() => expect(client.getQueryState(qk.gwRead(GW, 'info'))?.status).toBe('error'))
+    // The last good info still names the driver, so the section and the mount stay.
+    expect(mountsTrigger()).toHaveTextContent('1 of 3')
+    expect(targets()).toHaveLength(1)
   })
 
   it('deleted_folder_cannot_be_selected', async () => {

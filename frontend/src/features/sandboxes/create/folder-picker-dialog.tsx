@@ -178,7 +178,9 @@ function Browser({ onSelect }: { onSelect: (path: string) => void }) {
         )}
       </div>
       {current && dirs.data.truncated && (
-        <p className="text-xs text-muted-foreground">Showing the first {LISTING_CAP} folders.</p>
+        <p className="text-xs text-muted-foreground">
+          This folder has more than {LISTING_CAP} subfolders; only {LISTING_CAP} are shown.
+        </p>
       )}
 
       <DialogFooter>

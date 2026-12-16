@@ -49,8 +49,9 @@ out of one. Prefer narrow roots such as `~/projects` over `~` or `/`.
 Notes:
 
 - The path is the path on the host. When the WebUI runs in Docker, bind-mount each root into the
-  container at the same path (`-v /home/me/projects:/home/me/projects`), so the path the UI shows
-  is the path the gateway receives.
+  container at the same path, read-only (`-v /home/me/projects:/home/me/projects:ro`), so the
+  path the UI shows is the path the gateway receives. The WebUI only lists folders; it never
+  writes to them.
 - The WebUI and the gateway must see the same filesystem. A gateway running in a container is not
   supported for mounts.
 - A missing root, or one that is not a directory, stops startup with an error.
@@ -68,6 +69,9 @@ before it reaches the gateway, with `mount not allowed: <reason>` (HTTP 403) or
   and no trailing `/`;
 - have a `target` under `/sandbox/` (not `/sandbox` itself), with no `.`, `..` or empty parts,
   used by one mount only and not inside another mount's target.
+
+Only the `mounts` entries of each driver's config are checked. Other driver config keys pass
+through unchanged.
 
 Mounts are only accepted for a local gateway (one registered on a loopback address). A mount sent
 to any other gateway is refused; requests without mounts go through as usual. Each driver takes at
