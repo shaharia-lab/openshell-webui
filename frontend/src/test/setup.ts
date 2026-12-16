@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterAll, afterEach, beforeAll } from 'vitest'
 
+import { FakeEventSource } from './event-source'
 import { resetServer, server } from './server'
 
 // jsdom lacks these browser APIs.
@@ -24,6 +25,7 @@ globalThis.ResizeObserver ??= class {
   disconnect() {}
 }
 Element.prototype.scrollIntoView ??= () => {}
+globalThis.EventSource ??= FakeEventSource as unknown as typeof EventSource
 
 // Node's fetch needs absolute URLs; the app calls relative /api paths.
 const nodeFetch = globalThis.fetch
@@ -35,5 +37,6 @@ afterEach(() => {
   cleanup()
   resetServer()
   localStorage.clear()
+  FakeEventSource.reset()
 })
 afterAll(() => server.close())

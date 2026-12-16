@@ -87,8 +87,8 @@ export const api = {
   about: () => request<About>('/api/about'),
 
   /** GET a gateway read endpoint, e.g. get(gw, 'sandboxes', { workspace }). */
-  get: <T>(gw: string, path: string, params?: Params) =>
-    request<T>(`${gwBase(gw)}/${path}${query(params)}`),
+  get: <T>(gw: string, path: string, params?: Params, init?: { signal?: AbortSignal }) =>
+    request<T>(`${gwBase(gw)}/${path}${query(params)}`, init),
 
   /** Runs an allowlisted gateway method in a workspace. */
   call: <M extends RpcMethod>(
