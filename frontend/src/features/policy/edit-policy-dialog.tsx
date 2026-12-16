@@ -27,6 +27,8 @@ interface EditPolicyDialogProps {
   onOpenChange: (open: boolean) => void
   policy?: SandboxPolicy
   version?: number
+  /** Runs right before the write; throwing refuses it (the error is shown). */
+  beforeSubmit: () => Promise<void>
 }
 
 export function EditPolicyDialog({
@@ -68,6 +70,7 @@ function EditPolicyForm({
   gw,
   sandboxRef,
   policy,
+  beforeSubmit,
   onDone,
 }: Omit<EditPolicyDialogProps, 'open' | 'onOpenChange' | 'version'> & { onDone: () => void }) {
   const [text, setText] = useState(() => policyToYaml(withoutProviderRules(policy)))
@@ -105,6 +108,7 @@ function EditPolicyForm({
         setError(null)
         try {
           const p = await api.convertPolicy(text)
+          await beforeSubmit()
           const r = await update.mutateAsync({
             ws: sandboxRef.workspace,
             body: { sandbox: sandboxRef.name, policy: p },

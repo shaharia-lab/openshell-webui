@@ -36,6 +36,10 @@ const RULE_EDIT_BLOCKED: Record<PolicyKind, string | undefined> = {
 /** Shown with Retry when the policy kind cannot be confirmed. */
 const POLICY_CHECK_FAILED = 'Could not confirm the sandbox policy, so rule edits are off.'
 
+/** Thrown when the check right before a policy write does not confirm YAML. */
+const POLICY_RECHECK_FAILED =
+  'Could not confirm the sandbox policy is YAML, so nothing was changed. Retry when the policy loads.'
+
 const STATUS_TONE: Partial<Record<PolicyStatus, 'success' | 'warning' | 'danger' | 'info'>> = {
   POLICY_STATUS_LOADED: 'success',
   POLICY_STATUS_PENDING: 'info',
@@ -48,11 +52,21 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
   const status = useSandboxPolicy(gw, ws, name)
   const effective = useEffectivePolicy(gw, ws, name)
   // Rule and policy edits wait until the policy is confirmed YAML.
-  const { kind, retry } = usePolicyKind(gw, ws, name)
+  const { kind, retry, confirmYaml } = usePolicyKind(gw, ws, name)
   const ruleEditBlocked = RULE_EDIT_BLOCKED[kind]
   const cedar = kind === 'cedar'
   const [adding, setAdding] = useState(false)
   const [editing, setEditing] = useState(false)
+  // Edit dialogs stay open only while the policy is confirmed YAML; a
+  // recheck (loading) or a failed check closes them for good.
+  if (kind !== 'yaml' && (adding || editing)) {
+    setAdding(false)
+    setEditing(false)
+  }
+  /** Re-checks the policy right before a write; throws unless it is still YAML. */
+  const ensureYaml = async () => {
+    if (!(await confirmYaml())) throw new Error(POLICY_RECHECK_FAILED)
+  }
   const confirm = useConfirm()
   const update = useRpc(gw, 'UpdateConfig', {
     toastErrors: false,
@@ -85,7 +99,10 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
       description,
       confirmLabel: 'Remove',
       destructive: true,
-      onConfirm: () => update.mutateAsync({ ws, body: { sandbox: name, merge_operations: [op] } }),
+      onConfirm: async () => {
+        await ensureYaml()
+        return update.mutateAsync({ ws, body: { sandbox: name, merge_operations: [op] } })
+      },
     })
 
   const actions: RuleActions = {
@@ -239,7 +256,7 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
         label="Effective policy and settings as JSON"
       />
 
-      {!cedar && (
+      {kind === 'yaml' && (
         <>
           <AddRulesDialog
             gw={gw}
@@ -248,6 +265,7 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
             onOpenChange={setAdding}
             existing={policy.network_policies ?? {}}
             version={rev.version}
+            beforeSubmit={ensureYaml}
           />
           <EditPolicyDialog
             gw={gw}
@@ -256,6 +274,7 @@ export function PolicyTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxR
             onOpenChange={setEditing}
             policy={rev.policy}
             version={rev.version}
+            beforeSubmit={ensureYaml}
           />
         </>
       )}

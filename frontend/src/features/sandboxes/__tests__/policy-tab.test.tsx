@@ -9,6 +9,11 @@ import { CEDAR_POLICY_NOTICE } from '@/lib/policy'
 import { renderApp } from '@/test/render'
 import { GW, server, setSession } from '@/test/server'
 
+// CodeMirror measures text ranges, which jsdom does not implement.
+Range.prototype.getClientRects ??= () =>
+  Object.assign([], { item: () => null }) as unknown as DOMRectList
+Range.prototype.getBoundingClientRect ??= () => new DOMRect()
+
 const ref = { workspace: 'default', name: 'box' }
 const yamlRevision = {
   revision: {
@@ -163,6 +168,102 @@ describe('PolicyTab', () => {
     expect(screen.queryByRole('button', { name: RULE_MUTATION })).toBeNull()
   })
 
+  describe('open edit dialogs need a confirmed YAML policy', () => {
+    /** Serves a YAML policy whose effective-policy answer the test can switch; records writes. */
+    function serveSwitchable() {
+      const state = { effective: 'yaml' as 'yaml' | 'fail' | 'hang' }
+      const writes: string[] = []
+      serve(yamlRevision, () => {
+        if (state.effective === 'fail')
+          return HttpResponse.json({ error: 'no', code: 'PermissionDenied' }, { status: 403 })
+        if (state.effective === 'hang') return new Promise<Response>(() => {})
+        return HttpResponse.json({
+          policy: yamlRevision.revision.policy,
+          policy_source: 'POLICY_SOURCE_SANDBOX',
+        })
+      })
+      server.use(
+        http.post('/api/gw/:gw/call/:method', ({ params }) => {
+          writes.push(String(params.method))
+          return HttpResponse.json({ version: 2 })
+        }),
+        http.post('/api/convert/policy', () => HttpResponse.json(yamlRevision.revision.policy)),
+      )
+      return { state, writes }
+    }
+
+    const isEffective = (q: { queryKey: readonly unknown[] }) =>
+      JSON.stringify(q.queryKey).includes('effective-policy')
+
+    it('an open Edit YAML dialog closes when the policy check starts failing', async () => {
+      const { state, writes } = serveSwitchable()
+      const { client } = renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
+      const user = userEvent.setup()
+      await waitFor(() => expect(button('Edit YAML')).toBeEnabled())
+      await user.click(button('Edit YAML'))
+      expect(await screen.findByRole('button', { name: /Apply policy/ })).toBeInTheDocument()
+      state.effective = 'fail'
+      await client.refetchQueries({ predicate: isEffective })
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(screen.queryByRole('button', { name: /Apply policy/ })).toBeNull()
+      expect(writes).toEqual([])
+    })
+
+    it('an open Add rules dialog closes while the policy is being checked again', async () => {
+      const { state, writes } = serveSwitchable()
+      const { client } = renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
+      const user = userEvent.setup()
+      await waitFor(() => expect(button('Add rules')).toBeEnabled())
+      await user.click(button('Add rules'))
+      expect(await screen.findByRole('dialog')).toBeInTheDocument()
+      state.effective = 'hang'
+      void client.resetQueries({ predicate: isEffective })
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      // Back to YAML: the dialog does not pop open again by itself.
+      state.effective = 'yaml'
+      await client.resetQueries({ predicate: isEffective })
+      await waitFor(() => expect(button('Add rules')).toBeEnabled())
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(writes).toEqual([])
+    })
+
+    it('Apply re-checks the policy and refuses when it is no longer confirmed YAML', async () => {
+      const { state, writes } = serveSwitchable()
+      renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
+      const user = userEvent.setup()
+      await waitFor(() => expect(button('Edit YAML')).toBeEnabled())
+      await user.click(button('Edit YAML'))
+      const apply = await screen.findByRole('button', { name: /Apply policy/ })
+      // The gateway now fails the check, but nothing has refetched yet.
+      state.effective = 'fail'
+      await user.click(apply)
+      await screen.findByRole('button', { name: /Retry/ })
+      expect(writes).toEqual([])
+    })
+
+    it('Apply still writes when the re-check confirms YAML', async () => {
+      const { writes } = serveSwitchable()
+      renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
+      const user = userEvent.setup()
+      await waitFor(() => expect(button('Edit YAML')).toBeEnabled())
+      await user.click(button('Edit YAML'))
+      await user.click(await screen.findByRole('button', { name: /Apply policy/ }))
+      await waitFor(() => expect(writes).toEqual(['UpdateConfig']))
+    })
+
+    it('rule removal re-checks the policy and refuses when it is not confirmed YAML', async () => {
+      const { state, writes } = serveSwitchable()
+      renderApp(<PolicyTab gw={GW} sandboxRef={ref} />)
+      const user = userEvent.setup()
+      await user.click(await screen.findByRole('button', { name: 'Actions for rule allow_a' }))
+      await user.click(await screen.findByRole('menuitem', { name: /Remove rule/ }))
+      state.effective = 'fail'
+      await user.click(await screen.findByRole('button', { name: 'Remove' }))
+      expect(await screen.findByText(/so nothing was changed/)).toBeInTheDocument()
+      expect(writes).toEqual([])
+    })
+  })
+
   it('edit-policy dialog refuses a Cedar policy', async () => {
     renderApp(
       <EditPolicyDialog
@@ -171,6 +272,7 @@ describe('PolicyTab', () => {
         open
         onOpenChange={() => {}}
         policy={{ cedar_policy: {} }}
+        beforeSubmit={async () => {}}
       />,
     )
     expect(await screen.findByText(CEDAR_POLICY_NOTICE)).toBeInTheDocument()

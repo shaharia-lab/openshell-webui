@@ -39,7 +39,9 @@ CLI equivalent: `openshell policy get <sandbox> --full`.
 **Edit YAML** and **Add rules** are available once the WebUI has confirmed the sandbox has a
 YAML policy. While it checks, they are disabled with **Checking the sandbox policy…**; if the
 effective policy cannot be loaded, they stay disabled until a reload succeeds. An older gateway
-that does not serve the effective policy still allows edits.
+that does not serve the effective policy still allows edits. An open **Edit YAML** or **Add
+rules** dialog closes if the check starts again or fails. Before applying a dialog or removing a
+rule, the WebUI checks the policy once more and sends nothing unless it is still YAML.
 
 ### Cedar policies
 
