@@ -109,6 +109,49 @@ describe('SandboxLifecycleButtons', () => {
     await waitFor(() => expect(calls.StartSandbox).toEqual([{ name: 'web' }]))
   })
 
+  describe('the clean-boot confirmation re-checks before StartSandbox', () => {
+    /** The first GET shows a suspended sandbox; every later one shows `later`. */
+    async function confirmCleanBoot(later: Sandbox) {
+      const suspended = lifecycleSandbox('SANDBOX_PHASE_SUSPENDED')
+      const { calls } = setup(lifecycleSandbox('SANDBOX_PHASE_STOPPED'), suspended)
+      let gets = 0
+      server.use(
+        http.get('/api/gw/:gw/sandboxes/:name', () =>
+          HttpResponse.json({ sandbox: gets++ === 0 ? suspended : later }),
+        ),
+      )
+      const user = userEvent.setup()
+      await enabled('Start')
+      await user.click(button('Start'))
+      await user.click(await screen.findByRole('button', { name: 'Start and discard memory' }))
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
+      expect(gets).toBe(2)
+      return calls
+    }
+
+    it('start_confirmation_rechecks_sandbox_identity', async () => {
+      const calls = await confirmCleanBoot(
+        lifecycleSandbox('SANDBOX_PHASE_SUSPENDED', { id: 'id-2' }),
+      )
+      expect(await screen.findByText(/deleted and recreated/)).toBeInTheDocument()
+      expect(calls.StartSandbox).toBeUndefined()
+    })
+
+    it('start_confirmation_rejects_changed_phase', async () => {
+      const calls = await confirmCleanBoot(lifecycleSandbox('SANDBOX_PHASE_READY'))
+      expect(await screen.findByText(/web is now Ready; nothing was started/)).toBeInTheDocument()
+      expect(calls.StartSandbox).toBeUndefined()
+    })
+
+    it('start_confirmation_rejects_pending_operation', async () => {
+      const calls = await confirmCleanBoot(
+        lifecycleSandbox('SANDBOX_PHASE_SUSPENDED', { pending: true }),
+      )
+      expect(await screen.findByText(/still pending; nothing was started/)).toBeInTheDocument()
+      expect(calls.StartSandbox).toBeUndefined()
+    })
+  })
+
   it('suspend re-checks the phase first', async () => {
     const { calls } = setup(
       lifecycleSandbox('SANDBOX_PHASE_READY'),

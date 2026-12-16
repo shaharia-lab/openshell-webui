@@ -176,7 +176,18 @@ export function useSandboxActions(gw: string) {
           description: `${MEMORY_LOSS_WARNING} Use Resume to keep it.`,
           confirmLabel: 'Start and discard memory',
           destructive: true,
-          onConfirm: () => doStart(ref),
+          // The confirmation can stay open for a while: check again right
+          // before sending, against the sandbox the user confirmed for.
+          onConfirm: async () => {
+            const again = await check({ ...ref, id: ref.id ?? fresh.metadata?.id }, 'started')
+            if (!again) return
+            if (!isSuspended(again)) {
+              void qc.invalidateQueries({ queryKey: qk.gw(gw) })
+              toast.warning(phaseChanged(ref, again, 'started'))
+              return
+            }
+            await doStart(ref)
+          },
         })
         return
       }
