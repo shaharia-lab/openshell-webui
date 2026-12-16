@@ -4,11 +4,12 @@ import { http, HttpResponse } from 'msw'
 import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { attemptKey, getAttempt } from '../edit/attempt-store'
+import { attemptKey, getAttempt, transmit } from '../edit/attempt-store'
 import { EditSandboxDialog } from '../edit/edit-sandbox-dialog'
 import { SandboxLifecycleButtons } from '../lifecycle-buttons'
 import type { Sandbox } from '@/gen/openshell'
 import { usePreferences } from '@/lib/preferences'
+import { createQueryClient } from '@/app/query-client'
 import { renderApp } from '@/test/render'
 import { GW, server } from '@/test/server'
 
@@ -409,6 +410,61 @@ describe('update outcome', () => {
       renderDialog(secret)
       expect(await screen.findByText(/can no longer confirm the result/)).toBeInTheDocument()
     })
+  })
+
+  it('closing the dialog during the pre-save check sends nothing from that form', async () => {
+    let releaseFirst: () => void = () => {}
+    const firstRead = new Promise<void>((r) => (releaseFirst = r))
+    const calls = serve([sb()], [timeout])
+    let gets = 0
+    server.use(
+      http.get('/api/gw/:gw/sandboxes/:name', async () => {
+        if (gets++ === 0) await firstRead
+        return HttpResponse.json({ sandbox: sb() })
+      }),
+    )
+    renderButtons()
+    const user = userEvent.setup()
+    await openEdit(user)
+    await changeImage(user, 'img:first')
+    await waitFor(() => expect(gets).toBe(1))
+    await closeDialog(user)
+    await openEdit(user)
+    await changeImage(user, 'img:second')
+    // Both checks share the held read (the query cache dedupes it).
+    releaseFirst()
+    await waitFor(() => expect(calls.length).toBeGreaterThanOrEqual(1))
+    await new Promise((r) => setTimeout(r, 100))
+    expect(calls).toHaveLength(1)
+    expect(calls[0].image).toBe('img:second')
+    expect(getAttempt(KEY)?.requestId).toBe(calls[0].request_id)
+  })
+
+  it('transmit settles only the attempt that is still stored', async () => {
+    let releaseA: (r: Reply) => void = () => {}
+    const heldA = new Promise<Reply>((r) => (releaseA = r))
+    serve([sb()], [{ hold: heldA }, timeout])
+    const qc = createQueryClient()
+    const entry = (requestId: string, image: string) => ({
+      gw: GW,
+      workspace: 'default',
+      target: { id: 'id-1', name: 'sb', resourceVersion: '7' },
+      requestId,
+      submittedAt: Date.now(),
+      payload: {
+        body: { name: 'sb', expected_resource_version: '7', image },
+        original: {} as never,
+      },
+      status: 'in-flight' as const,
+      mode: 'submit' as const,
+    })
+    const a = transmit(qc, KEY, entry('req-a', 'img:a'))
+    await waitFor(() => expect(getAttempt(KEY)?.requestId).toBe('req-a'))
+    await transmit(qc, KEY, entry('req-b', 'img:b'))
+    expect(getAttempt(KEY)).toMatchObject({ requestId: 'req-b', status: 'settled' })
+    releaseA(sb({ image: 'img:a', rv: '8' }))
+    await a
+    expect(getAttempt(KEY)).toMatchObject({ requestId: 'req-b', outcome: 'uncertain' })
   })
 
   it('a rejection before the gateway during Check outcome keeps the attempt', async () => {

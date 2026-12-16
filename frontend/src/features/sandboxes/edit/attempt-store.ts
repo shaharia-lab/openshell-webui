@@ -136,6 +136,10 @@ export async function transmit(
     confirmed: undefined,
   }
   put(key, base)
+  // Settles only the attempt this call sent: a later attempt for the key wins.
+  const settle = (e: AttemptEntry) => {
+    if (getAttempt(key)?.requestId === entry.requestId) put(key, e)
+  }
   const { body } = entry.payload
   try {
     const response = await submitValueSafe(qc, entry.gw, entry.workspace, 'UpdateSandbox', {
@@ -143,7 +147,7 @@ export async function transmit(
       request_id: entry.requestId,
     })
     const s = response.sandbox
-    put(key, {
+    settle({
       ...base,
       payload: undefined,
       status: 'settled',
@@ -155,7 +159,7 @@ export async function transmit(
     })
   } catch (err) {
     const outcome = classifyUpdateError(err)
-    put(key, {
+    settle({
       ...base,
       payload: DROPS_PAYLOAD.has(outcome) ? undefined : base.payload,
       status: 'settled',

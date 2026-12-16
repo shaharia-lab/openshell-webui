@@ -84,6 +84,14 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
     cb.current = callbacks
   })
   const seq = useRef(0)
+  /** False once the dialog unmounted: a Save still checking then sends nothing. */
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
   /** The body this dialog sent last, kept only while it is mounted. */
   const submitted = useRef<{ requestId: string; body: UpdateBody } | null>(null)
 
@@ -191,8 +199,14 @@ export function useUpdateOutcome(gw: string, sandbox: pb.Sandbox, callbacks: Out
 
   return {
     state,
-    /** Sends a new attempt (new request ID) for `body`, built against `baseline`. */
+    /**
+     * Sends a new attempt (new request ID) for `body`, built against
+     * `baseline`; nothing when the dialog closed or an attempt exists.
+     */
     submit: async (body: UpdateBody, baseline: EditBaseline): Promise<void> => {
+      // A closed dialog, or an attempt already recorded for this sandbox
+      // (from another form instance), means this Save must not send.
+      if (!alive.current || getAttempt(key)) return
       setLocal({ kind: 'submitting' })
       const { requestId, submittedAt } = newAttempt(body)
       submitted.current = { requestId, body }

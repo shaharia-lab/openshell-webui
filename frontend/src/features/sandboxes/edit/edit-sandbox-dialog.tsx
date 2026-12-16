@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQueryClient } from '@tanstack/react-query'
-import { useMemo, useState, type ReactNode } from 'react'
+import { useMemo, useRef, useState, type ReactNode } from 'react'
 import { useForm, useWatch, type Control } from 'react-hook-form'
 import { fetchSandboxFresh, useSandboxActions } from '../use-sandbox-actions'
 import { ArgvEditor } from './argv-editor'
@@ -76,6 +76,8 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
+  /** Double-submit guard; a ref so two clicks before a render cannot both pass. */
+  const saving = useRef(false)
   const workloadUnsupported = useWorkloadUnsupported(gw, ref)
 
   const schema = useMemo(() => editSchema(latest), [latest])
@@ -126,8 +128,9 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
     }
   }
 
-  const onSubmit = form.handleSubmit(async (mine) => {
-    if (pending) return
+  const save = async (mine: EditValues) => {
+    if (saving.current) return
+    saving.current = true
     setPending(true)
     setError(null)
     setNotice(null)
@@ -146,9 +149,11 @@ function EditForm({ gw, sandbox, onDone }: { gw: string; sandbox: Sandbox; onDon
       const req = buildUpdateRequest(fresh, mine)
       if (req) await outcome.submit(req.body, fresh)
     } finally {
+      saving.current = false
       setPending(false)
     }
-  })
+  }
+  const onSubmit = (e: React.FormEvent) => void form.handleSubmit(save)(e)
 
   const resolve = (c: FieldConflict, choice: 'mine' | 'theirs') => {
     const next = resolveConflict(form.getValues(), c, choice)
