@@ -41,6 +41,8 @@ export interface Gateway {
   oidc_issuer?: string
   active: boolean
   local: boolean
+  /** OIDC gateways only: the state of the CLI token file (never the token). */
+  oidc_token?: 'valid' | 'expired' | 'missing' | 'unreadable'
 }
 
 /** An OpenShell-managed container on the local Docker engine. */

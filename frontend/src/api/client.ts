@@ -135,6 +135,15 @@ export const api = {
   session: () => getSession(),
   oauthFlow,
   gateways: () => request<Gateway[]>('/api/gateways'),
+  /** Starts an OIDC sign-in to a gateway (`openshell gateway login`). */
+  gatewayLogin: (name: string) =>
+    post<{ flow_id: string; authorize_url: string }>(
+      `/api/gateways/${encodeURIComponent(name)}/login`,
+      {},
+    ),
+  /** Signs out of an OIDC gateway (`openshell gateway logout`). */
+  gatewayLogout: (name: string) =>
+    post<Record<string, never>>(`/api/gateways/${encodeURIComponent(name)}/logout`, {}),
   about: () => request<About>('/api/about'),
 
   /** GET a gateway read endpoint, e.g. get(gw, 'sandboxes', { workspace }). */

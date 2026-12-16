@@ -37,6 +37,11 @@ export const setSession = (s: Partial<Session>) => (session = { ...session, ...s
 export const defaultHandlers = [
   http.get('/api/session', () => HttpResponse.json(session)),
   http.get('/api/gateways', () => HttpResponse.json([gateway])),
+  http.post('/api/gateways/:name/login', () =>
+    HttpResponse.json({ flow_id: 'f1', authorize_url: 'http://127.0.0.1:9/authorize?state=s' }),
+  ),
+  http.post('/api/gateways/:name/logout', () => HttpResponse.json({})),
+  http.get('/api/oauth/flows/:id', () => HttpResponse.json({ status: 'pending' })),
   http.get('/api/about', () =>
     HttpResponse.json({
       version: '0.1.1',
