@@ -122,6 +122,14 @@ const MAX_METADATA_BYTES: u64 = 64 * 1024;
 const ACTIVE_GATEWAY: &str = "active_gateway";
 const GATEWAYS: &str = "gateways";
 
+/// What the CLI's `gateway remove` deletes in the gateway directory besides
+/// `metadata.json`: the OIDC token, its login marker, and the edge token with
+/// its legacy name.
+const CLI_CREDENTIALS: [&str; 4] = ["oidc_token.json", "oidc_login_prompt_required", "edge_token", "cf_token"];
+
+/// The removal unregistered the gateway but could not delete everything else.
+pub const REMOVE_INCOMPLETE: &str = "the gateway was removed, but some of its files could not be deleted and may still hold sign-in tokens; delete them in the gateway's directory in the OpenShell CLI configuration";
+
 /// An I/O failure: logs the path and the error kind, never file contents.
 fn io_err(path: &Path, e: &std::io::Error) -> RegistryWriteError {
     tracing::warn!(path = %path.display(), kind = ?e.kind(), "OpenShell CLI registry update failed");
@@ -470,6 +478,49 @@ impl RegistryTxn {
     /// this gateway. A missing directory is `NotFound`. Exclusive only.
     pub fn remove_gateway(&self) -> Result<(), ApiError> {
         Ok(self.try_remove_gateway()?)
+    }
+
+    /// False when the gateway is unregistered but another file stayed behind.
+    fn try_unregister_gateway(&self) -> WResult<bool> {
+        self.valid_name()?;
+        self.exclusive()?;
+        let dir = self.dir();
+        let metadata = dir.join(GatewayFile::Metadata.relative_path());
+        let credentials = CLI_CREDENTIALS.map(|f| dir.join(f));
+        let active = self.active_path();
+        // Refuse before the first deletion.
+        check_no_symlinks(&self.writer.chain(&self.name, Some(GatewayFile::Metadata)))?;
+        for p in credentials.iter().chain([&active]) {
+            check_no_symlinks(std::slice::from_ref(p))?;
+        }
+        self.writer.probe()?;
+        // The metadata first: if it stays, the gateway is still registered
+        // with its tokens; once it is gone, a leftover is never a listed
+        // gateway without its token.
+        remove_file(&metadata)?;
+        let mut complete = true;
+        if std::fs::read_to_string(&active).is_ok_and(|s| s.trim() == self.name) {
+            complete &= remove_file(&active).is_ok();
+        }
+        for p in &credentials {
+            complete &= remove_file(p).is_ok();
+        }
+        // Fails when `mtls/` or a file the WebUI does not know is left.
+        let _ = std::fs::remove_dir(&dir);
+        Ok(complete)
+    }
+
+    /// Deletes exactly what `openshell gateway remove` deletes: the metadata,
+    /// the stored tokens, and `active_gateway` when it names this gateway.
+    /// `mtls/` and every other file stay; the directory goes only when empty.
+    /// An error other than [`REMOVE_INCOMPLETE`] means nothing was deleted.
+    /// Exclusive only.
+    pub fn unregister_gateway(&self) -> Result<(), ApiError> {
+        if self.try_unregister_gateway()? {
+            Ok(())
+        } else {
+            Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, REMOVE_INCOMPLETE))
+        }
     }
 
     fn try_write_active(&self, name: Option<&str>) -> WResult<()> {

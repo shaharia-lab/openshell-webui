@@ -64,6 +64,9 @@ describe('gateway actions', () => {
     await user.click(await screen.findByRole('button', { name: 'remove it' }))
     expect(await screen.findByText(`Remove gateway "${GW}"?`)).toBeInTheDocument()
     expect(screen.getByText(/The gateway service keeps running/)).toBeInTheDocument()
+    expect(
+      screen.getByText(new RegExp(`mTLS certificates are kept in gateways/${GW}/mtls/`)),
+    ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Remove' })).toBeDisabled()
     await confirmRemove(user, GW)
     await waitFor(() => expect(seen.deleted).toEqual([GW]))

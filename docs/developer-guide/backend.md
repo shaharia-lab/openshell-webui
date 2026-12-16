@@ -36,7 +36,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/gateway/endpoint.rs` | Endpoint, name and OIDC field rules for `gateway add`; fixed error texts that never echo input |
 | `src/gateway/cli_metadata.rs` | `CliMetadata`: the CLI's `metadata.json` format, byte for byte (fixtures in `testdata/` from upstream's serializer) |
 | `src/gateway/local_tls.rs` | Finds the local gateway package's client TLS bundle, as CLI `--local` |
-| `src/gateway/registry_ops.rs` | `add` (with rollback), `remove` and `set_default`, each inside one `transaction_exclusive`; `remove` first cancels a pending `gateway-login:{name}` flow; `probe`, the reachability check (one `Health` call, fresh client, 5 s) |
+| `src/gateway/registry_ops.rs` | `add` (with rollback), `remove` and `set_default`, each inside one `transaction_exclusive`; `remove` first cancels a pending `gateway-login:{name}` flow, then deletes what the CLI's `gateway remove` deletes (never `mtls/`); `probe`, the reachability check (one `Health` call, fresh client, 5 s) |
 | `src/oauth/` | Browser sign-in: `discover` (OIDC discovery), PKCE S256, the code exchange, and `Flows`, the in-memory flow store with keys, deadlines and single completion |
 | `src/local/` | `docker.rs` container stats, `gateway_log.rs` local gateway log, `command.rs` CLI runner |
 | `src/http/mod.rs` | Router, layers, security headers, CSP |

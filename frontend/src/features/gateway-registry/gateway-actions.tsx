@@ -37,8 +37,7 @@ export function useGatewayActions(): Actions {
     }
     confirm({
       title: `Remove gateway "${g.name}"?`,
-      description:
-        'This removes its CLI registration and stored credentials on this machine. The gateway service keeps running.',
+      description: `This removes its CLI registration and stored sign-in tokens on this machine. mTLS certificates are kept in gateways/${g.name}/mtls/ in the CLI's configuration directory (~/.config/openshell by default). The gateway service keeps running.`,
       destructive: true,
       typeToConfirm: g.name,
       confirmLabel: 'Remove',

@@ -125,10 +125,21 @@ CLI equivalent: `openshell gateway add <endpoint> [--local] [--oidc-issuer <url>
 ### Remove a gateway
 
 Open the row menu (**…**) in the gateways table and select **Remove…**, then type the
-gateway's name. This deletes the gateway's directory in the CLI registry: its metadata, its
-stored OIDC token and, unlike `openshell gateway remove`, its `mtls/` certificates. If it was
-the CLI's active gateway, `active_gateway` is cleared. A browser login in progress for it is
-cancelled. The gateway service itself keeps running.
+gateway's name. This deletes what `openshell gateway remove` deletes: the gateway's metadata and
+its stored sign-in tokens. If it was the CLI's active gateway, `active_gateway` is cleared. A
+browser login in progress for it is cancelled. The gateway service itself keeps running.
+
+The mTLS certificates are kept in `~/.config/openshell/gateways/<name>/mtls/`, and so is any
+other file in the gateway's directory. The directory itself is deleted only when nothing is left
+in it. If you add a gateway with the same name in **mTLS** mode, it uses the kept certificates,
+unless a locally installed gateway package provides its own: those replace them, as with
+`openshell gateway add --local`. Delete the directory yourself if you no longer need the
+certificates.
+
+If the WebUI reports **the gateway was removed, but some of its files could not be deleted**,
+the gateway is no longer registered, but a stored token may be left. Delete `oidc_token.json`,
+`oidc_login_prompt_required`, `edge_token` and `cf_token` in that directory, if present, before
+you add a gateway with the same name.
 
 If the removed gateway was selected in the WebUI, the WebUI switches to the CLI's active
 gateway, or the first one.

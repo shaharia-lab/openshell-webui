@@ -255,8 +255,8 @@ fn write_files(
 }
 
 /// Removes a registration (`openshell gateway remove`): cancels a pending
-/// browser login for it, then deletes its directory and clears
-/// `active_gateway` when it names it. Unlike the CLI, `mtls/` goes too.
+/// browser login for it, then deletes what the CLI deletes: the metadata, the
+/// stored tokens, and `active_gateway` when it names it. `mtls/` stays.
 pub async fn remove(gws: &Gateways, w: &RegistryWriter, flows: &oauth::Flows, name: &str) -> Result<(), ApiError> {
     endpoint::check_name(name)?;
     // Same order as logout (PR 12): cancel, then the transaction.
@@ -274,7 +274,7 @@ pub async fn remove(gws: &Gateways, w: &RegistryWriter, flows: &oauth::Flows, na
     if !txn.exists(GatewayFile::Metadata) {
         return Err(RegistryWriteError::NotFound.into());
     }
-    let result = txn.remove_gateway();
+    let result = txn.unregister_gateway();
     gws.forget(name);
     drop(txn);
     result
@@ -340,7 +340,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::gateway::Registry;
+    use crate::gateway::{Registry, registry_write::REMOVE_INCOMPLETE};
 
     struct Reg {
         tmp: tempfile::TempDir,
@@ -611,13 +611,132 @@ mod tests {
     async fn remove_deletes_the_dir_and_clears_active() {
         let r = reg();
         registered(&r, "gw-1").await;
-        existing_mtls(&r, "gw-1");
         fs::write(r.tmp.path().join("active_gateway"), "gw-1").unwrap();
         r.gws.client("gw-1").unwrap();
         remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap();
-        assert!(!r.gw("gw-1").exists());
+        assert!(!r.gw("gw-1").exists(), "an empty directory goes too");
         assert_eq!(r.active(), None);
         assert!(!r.gws.is_cached("gw-1"));
+    }
+
+    /// The files `openshell gateway remove` deletes besides `metadata.json`.
+    const CREDENTIALS: [&str; 4] = ["oidc_token.json", "oidc_login_prompt_required", "edge_token", "cf_token"];
+
+    fn credentials(r: &Reg, name: &str) {
+        for f in CREDENTIALS {
+            fs::write(r.gw(name).join(f), format!("fake-{f}")).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_what_the_cli_deletes_and_keeps_the_rest() {
+        let r = reg();
+        registered(&r, "gw-1").await;
+        credentials(&r, "gw-1");
+        existing_mtls(&r, "gw-1");
+        fs::write(r.gw("gw-1").join("last_sandbox"), "default/sb-1").unwrap();
+        fs::write(r.tmp.path().join("active_gateway"), "gw-1").unwrap();
+        remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap();
+        assert_existing_mtls(&r, "gw-1");
+        let mut left: Vec<_> =
+            fs::read_dir(r.gw("gw-1")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["last_sandbox", "mtls"]);
+        assert_eq!(r.active(), None);
+        assert!(r.gws.registry().list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mtls_readd_after_remove_uses_the_kept_certificates() {
+        let r = reg();
+        existing_mtls(&r, "gw-1");
+        let mtls = json!({"mode": "mtls", "endpoint": "https://127.0.0.1:1", "name": "gw-1"});
+        add(&r.gws, &r.w, &[], validated(mtls.clone()), true).await.unwrap();
+        remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap();
+        // A failed re-add rolls back without touching them.
+        r.break_active();
+        add(&r.gws, &r.w, &[], validated(mtls.clone()), true).await.unwrap_err();
+        assert_existing_mtls(&r, "gw-1");
+        assert!(r.gws.registry().list().unwrap().is_empty());
+        fs::remove_dir(r.tmp.path().join("active_gateway")).unwrap();
+        let added = add(&r.gws, &r.w, &[], validated(mtls), true).await.unwrap();
+        assert_eq!(added.gateway.auth_mode, AuthMode::Mtls);
+        assert_existing_mtls(&r, "gw-1");
+        assert_eq!(r.active().as_deref(), Some("gw-1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_that_cannot_delete_the_metadata_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = reg();
+        registered(&r, "gw-1").await;
+        credentials(&r, "gw-1");
+        fs::write(r.tmp.path().join("active_gateway"), "gw-1").unwrap();
+        let set = |mode| fs::set_permissions(r.gw("gw-1"), fs::Permissions::from_mode(mode)).unwrap();
+        set(0o555);
+        if fs::write(r.gw("gw-1").join(".root-probe"), b"x").is_ok() {
+            eprintln!("skipped: running with permission overrides (root)");
+            return;
+        }
+        let e = remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap_err();
+        set(0o755);
+        assert_eq!(e.message, RegistryWriteError::Io.text());
+        assert_eq!(r.active().as_deref(), Some("gw-1"));
+        for f in CREDENTIALS {
+            assert!(r.gw("gw-1").join(f).is_file(), "{f}");
+        }
+        assert_eq!(r.gws.registry().list().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unregister_deletes_the_metadata_first() {
+        let r = reg();
+        // A directory in its place: only the metadata cannot be deleted.
+        fs::create_dir_all(r.gw("gw-1").join("metadata.json")).unwrap();
+        credentials(&r, "gw-1");
+        fs::write(r.tmp.path().join("active_gateway"), "gw-1").unwrap();
+        let txn = r.w.transaction_exclusive("gw-1").await;
+        assert_eq!(txn.unregister_gateway().unwrap_err().message, RegistryWriteError::Io.text());
+        assert_eq!(r.active().as_deref(), Some("gw-1"));
+        for f in CREDENTIALS {
+            assert!(r.gw("gw-1").join(f).is_file(), "{f}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_that_cannot_delete_a_token_says_so_and_deletes_the_rest() {
+        let r = reg();
+        registered(&r, "gw-1").await;
+        credentials(&r, "gw-1");
+        fs::write(r.tmp.path().join("active_gateway"), "gw-1").unwrap();
+        // A directory in the token's place cannot be unlinked as a file.
+        let token = r.gw("gw-1").join("oidc_token.json");
+        fs::remove_file(&token).unwrap();
+        fs::create_dir(&token).unwrap();
+        let e = remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap_err();
+        assert_eq!((e.status, e.message.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, REMOVE_INCOMPLETE));
+        assert!(r.gws.registry().list().unwrap().is_empty(), "no longer listed");
+        assert_eq!(r.active(), None);
+        for f in ["metadata.json", "oidc_login_prompt_required", "edge_token", "cf_token"] {
+            assert!(!r.gw("gw-1").join(f).exists(), "{f}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_refuses_a_symlinked_file_before_deleting_anything() {
+        for link in ["edge_token", "oidc_token.json", "../../active_gateway"] {
+            let r = reg();
+            registered(&r, "gw-1").await;
+            let target = r.tmp.path().join("target");
+            fs::write(&target, "gw-1").unwrap();
+            std::os::unix::fs::symlink(&target, r.gw("gw-1").join(link)).unwrap();
+            let e = remove(&r.gws, &r.w, &flows(), "gw-1").await.unwrap_err();
+            assert_eq!(e.message, RegistryWriteError::Symlink.text(), "{link}");
+            assert!(r.gw("gw-1").join("metadata.json").is_file(), "{link}");
+            assert!(target.is_file());
+        }
     }
 
     #[tokio::test]
