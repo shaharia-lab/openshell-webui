@@ -30,6 +30,7 @@ export const routes: RouteObject[] = [
           { path: 'providers', lazy: page(() => import('@/features/providers/providers-page')) },
           { path: 'profiles', lazy: page(() => import('@/features/profiles/profiles-page')) },
           { path: 'templates', lazy: page(() => import('@/features/templates/templates-page')) },
+          { path: 'secrets', lazy: page(() => import('@/features/secrets/secrets-page')) },
           { path: 'workspaces', lazy: page(() => import('@/features/workspaces/workspaces-page')) },
           { path: 'gateway/:tab?', lazy: page(() => import('@/features/gateway/gateway-page')) },
           { path: '*', Component: NotFoundPage },

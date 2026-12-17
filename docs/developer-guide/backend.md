@@ -13,12 +13,13 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/lib.rs` | `bind` builds `AppState`; `serve` runs axum until Ctrl+C or SIGTERM |
 | `src/config.rs` | Command-line flags, each with an `OPENSHELL_UI_*` variable |
 | `src/state.rs` | `AppState`, the Host allowlist, the random CSRF token |
-| `src/error.rs` | `ApiError`, gRPC to HTTP status mapping |
+| `src/error.rs` | `ApiError`, gRPC to HTTP status mapping, `reason` from `google.rpc.ErrorInfo` (`KNOWN_REASONS`) |
 | `src/proto.rs` | Generated types and the embedded descriptor `POOL` |
 | `src/reflect.rs` | Method lookup, proto JSON in and out, filling `workspace_scope`, clearing `request_id` |
 | `src/redact.rs` | Masks `(openshell.options.v1.secret)` fields; detects echoed masks |
 | `src/rpcs.rs` | `ALLOWED`: the methods the browser may call, each `Read` or `Write` |
 | `src/audit.rs` | Append-only JSON-lines audit log |
+| `src/sensitive.rs` | `SANITIZED`: methods whose gateway error messages are replaced by fixed texts (`TEXTS`) in responses and the audit log |
 | `src/convert.rs` | CLI-style policy and provider-profile YAML or JSON to proto |
 | `src/workspace.rs` | The `?workspace=` value and its `WorkspaceSelector` |
 | `src/validate.rs` | Name regex, `since` durations, clamped integer query values |
@@ -26,10 +27,14 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/sandbox_fs.rs` | Sandbox file operations on top of `exec` |
 | `src/files.rs` | `tail` of a local file |
 | `src/about.rs` | WebUI and CLI versions, cached latest-release check |
-| `src/gateway/registry.rs` | Reads the CLI gateway registry |
+| `src/gateway/registry.rs` | Reads the CLI gateway registry; `is_gateway_name` |
+| `src/gateway/registry_write.rs` | The only writer of the CLI registry: `RegistryWriter` (`is_writable`, `exists`, `fingerprint`) and `RegistryTxn` guards (`transaction` shared, `transaction_exclusive` for create, remove and `active_gateway`); atomic writes with CLI modes, symlinks refused |
+| `src/gateway/oidc_token.rs` | `TokenState` and `token_state`: the OIDC token file's state, bounded read, symlink refused; the client's bearer token comes from the same parser |
 | `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls |
 | `src/gateway/codec.rs` | `DynamicCodec` for `DynamicMessage` |
 | `src/gateway/mod.rs` | `Gateways`: connection pool, `call`, `call_json`, `list_all` |
+| `src/oauth/` | Browser sign-in: `discover` (OIDC discovery), PKCE S256, the code exchange, and `Flows`, the in-memory flow store with keys, deadlines and single completion |
+| `src/provider_oauth.rs` | Provider OAuth authorization (`provider refresh authorize`): the CLI's credential target rules, the profile resolution shared with the frontend, the start snapshot, `CredentialLocks` and the completion handler that saves refresh material and rotates once |
 | `src/local/` | `docker.rs` container stats, `gateway_log.rs` local gateway log, `command.rs` CLI runner |
 | `src/http/mod.rs` | Router, layers, security headers, CSP |
 | `src/http/guard.rs` | Host, `Sec-Fetch-Site`, Origin and CSRF checks |
@@ -39,10 +44,22 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/http/terminal.rs` | WebSocket terminal |
 | `src/http/files.rs` | File browser routes |
 | `src/http/local.rs` | Local containers and gateway log routes |
+| `src/http/oauth.rs` | `GET /callback` (static pages) and the flow status route |
+| `src/http/provider_oauth.rs` | `POST /api/gw/{gw}/providers/{name}/oauth-authorize` |
 | `src/http/proto_json.rs` | `ProtoJson`, the redacting response type |
 | `src/http/assets.rs` | Embedded frontend and SPA fallback |
 
 Keep domain logic outside `http/` so you can test it without HTTP. Handlers stay thin.
+
+### OAuth flows and registry writes
+
+PR 6 adds no route that starts a flow or writes the registry; features do that from their own write routes (which check `--read-only`, pass the guard and audit). A feature builds a `FlowSpec` (discovery, client id, scopes, extras, optional `key`, `on_tokens`, optional `on_failure`) and calls `s.oauth.start`, which returns `{flow_id, authorize_url}` for the browser.
+
+- Lifecycle: `Pending → Exchanging → Completing → Succeeded | Failed`, or `Pending → Expired | Cancelled`. Only `Pending` has the 120 s deadline; the exchange has 10 s and `on_tokens` 60 s. Finished flows stay visible for 60 s. A 5 s sweep expires flows nobody polls.
+- At most 8 non-terminal flows and one non-terminal flow per key (`provider-oauth:{gw}:{workspace}:{provider}:{credential_key}`, `gateway-login:{name}`). A new start cancels an older pending flow with the same key and is refused (409) while that key is completing. `cancel_key` cancels a pending flow or marks a completing one so it ends `cancelled`.
+- `on_failure` fires once, with a fixed text, whenever a flow ends without `on_tokens` running to completion. Hooks never run under the store lock.
+- `cancel_key` cannot stop an `on_tokens` that is already running, so a handler calls `oauth::flow_cancelled()` inside its registry transaction, right before it commits, and writes nothing when it is true. Without that check, a logout that lands during a login completion would be undone. A panicking `on_tokens` ends the flow `failed` ("the sign-in could not be completed") and frees its key.
+- Registry changes go through `s.registry_writer.transaction(name)` (or `transaction_exclusive` for create, remove and `active_gateway`); the guard holds the locks until it drops.
 
 ## API routes
 
@@ -50,7 +67,10 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 
 | Method and path | Handler | Purpose |
 |---|---|---|
-| `GET /api/session` | `calls.rs` | CSRF token and read-only flag |
+| `GET /api/session` | `calls.rs` | CSRF token, read-only flag, `registry_writable` (writable probe on every call), `oauth_redirect_uri` (`null` unless the WebUI listens on `127.0.0.1`) |
+| `GET /callback` | `oauth.rs` | OAuth redirect target, outside `/api`. Static HTML without script: 200 complete, 403 unknown/used/expired/cancelled `state`, 400 failed, 409 cancelled during completion. `HEAD` answers 200 and touches no flow |
+| `GET /api/oauth/flows/{id}` | `oauth.rs` | `{status: pending\|completing\|succeeded\|failed\|expired\|cancelled, error?}`; 404 `unknown sign-in` for unknown or malformed ids |
+| `POST /api/gw/{gw}/providers/{name}/oauth-authorize?workspace=` | `provider_oauth.rs` | Body `{credential_key, issuer, client_id}` → `{flow_id, authorize_url, credential_key}`, where the returned `credential_key` is the one the backend resolved and this flow configures and rotates. Refused in `--read-only`, for `?workspace=*` and without a loopback redirect URI. Audited as `ProviderOAuthAuthorize` (`step: start` and `complete`) |
 | `GET /api/about` | `calls.rs` | WebUI version, CLI version, update check |
 | `GET /api/gateways` | `reads.rs` | Registered gateways |
 | `GET /api/gw/{gw}/health` | `reads.rs` | `Health` |
@@ -58,6 +78,8 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/gw/{gw}/info` | `reads.rs` | `GetGatewayInfo` |
 | `GET /api/gw/{gw}/workspaces` | `reads.rs` | `ListWorkspaces` (all pages) |
 | `GET /api/gw/{gw}/{sandboxes,providers,profiles,services,templates}` | `reads.rs` | Paginated lists, workspace-scoped |
+| `GET /api/gw/{gw}/secrets?workspace=` | `reads.rs` | `ListSecrets` (all pages); one named workspace only, `*` is a 400 `pick one workspace: secrets are per workspace` |
+| `GET /api/gw/{gw}/secrets/{name}?workspace=` | `reads.rs` | `GetSecret`; one named workspace only |
 | `GET /api/gw/{gw}/sandboxes/{name}` | `reads.rs` | `GetSandbox` |
 | `GET /api/gw/{gw}/sandboxes/{name}/policy` | `reads.rs` | `GetSandboxPolicyStatus` |
 | `GET /api/gw/{gw}/sandboxes/{name}/effective-policy` | `reads.rs` | Policy fields of `GetSandboxConfig` |
@@ -112,12 +134,17 @@ Add one line to `ALLOWED` in `backend/src/rpcs.rs` as `Read` or `Write`. The gen
 
 The unit test `every_allowlisted_method_exists_and_is_unary` fails if you add a name that is not a unary gateway method.
 
+If the request carries values a gateway error could echo (secret material, argv, environment), add the method to `SANITIZED` in `backend/src/sensitive.rs` in the same change that allowlists it. A method-specific text goes into `TEXTS`, an arm of `method_text` and `frontend/src/api/sanitized-errors.json`; `fixed_texts_match_the_shared_fixture` fails until both sides match. The frontend shows such errors with `safeErrorMessage` from `src/api/errors.ts`, never `err.message`.
+
+The workspace secret writes (`CreateSecret`, `UpdateSecret`, `DeleteSecret`) are listed there and have their own arm: `secretStale` (UpdateSecret and DeleteSecret only: reason `RESOURCE_VERSION_CONFLICT`, `Aborted`, or a `FailedPrecondition` about the resource version; CreateSecret carries no version, so its `Aborted` — creation interrupted by workspace cleanup — gets the generic `conflict` text), `secretInUse` (referenced by a provider refresh configuration) and `noStorage` (no credential storage), matched on the server; `namedOnly` is the 400 that `call` returns for `?workspace=*` (`rpcs::named_workspace_only`). `RevealSecret` and `SetSecretRefreshUse` are never allowlisted.
+
 ## Tests
 
 | Kind | Where | How |
 |---|---|---|
 | Unit | `#[cfg(test)] mod tests` next to the code | Pure functions: parsing, redaction, audit targets, path checks |
 | HTTP integration | `backend/tests/api.rs` | The full router against an in-process fake gateway |
+| OAuth | `backend/tests/oauth.rs` | Discovery, code exchange, the flow lifecycle and `/callback`, against the shared fake issuer in `backend/tests/common/fake_issuer.rs` (`TokenMode` picks the token endpoint's answer) |
 
 The fake gateway in `backend/tests/api.rs` implements the generated `OpenShell` trait. `build.rs` generates the server with default stubs, so unimplemented methods return `Unimplemented`. `harness(read_only)` starts the fake on a random port, writes a temporary registry entry named `fake`, and builds the router with a fixed CSRF token. See [Testing](testing.md#backend-integration-tests).
 

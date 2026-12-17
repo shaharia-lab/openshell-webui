@@ -1,3 +1,4 @@
+import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -6,8 +7,11 @@ import {
   identityError,
   initialPolicyBuilder,
   pathsError,
+  resolvePolicy,
   stateFromPolicy,
 } from '../create/policy-builder'
+import { CEDAR_POLICY_NOTICE } from '@/lib/policy'
+import { server } from '@/test/server'
 
 describe('policy builder', () => {
   it('sends only network rules for the default policy', () => {
@@ -113,5 +117,31 @@ describe('policy builder', () => {
       expect(state.base?.network_policies?._provider_x).toBeUndefined()
       expect(state.filesystem).toBeNull()
     })
+  })
+})
+
+describe('Cedar policies in the create form', () => {
+  it('stateFromPolicy rejects a Cedar policy, with or without a copied base', () => {
+    expect(() => stateFromPolicy(initialPolicyBuilder, { cedar_policy: {} })).toThrow(
+      CEDAR_POLICY_NOTICE,
+    )
+    expect(() =>
+      stateFromPolicy({ ...initialPolicyBuilder, base: {}, baseName: 'x' }, { cedar_policy: {} }),
+    ).toThrow(CEDAR_POLICY_NOTICE)
+  })
+  it('formPolicy refuses a Cedar base instead of merging rules into it', () => {
+    expect(() =>
+      formPolicy({ ...initialPolicyBuilder, base: { cedar_policy: {} }, baseName: 'x' }, []),
+    ).toThrow(CEDAR_POLICY_NOTICE)
+  })
+  it('resolvePolicy rejects Cedar YAML instead of sending it', async () => {
+    server.use(
+      http.post('/api/convert/policy', () =>
+        HttpResponse.json({ cedar_policy: { source: 'permit(principal, action, resource);' } }),
+      ),
+    )
+    await expect(
+      resolvePolicy({ ...initialPolicyBuilder, yaml: 'cedar_policy: ...' }, []),
+    ).rejects.toThrow(CEDAR_POLICY_NOTICE)
   })
 })

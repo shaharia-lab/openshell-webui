@@ -89,13 +89,98 @@ refresh**, **Last refresh**, and any **Last error**, **Failure** or **Recovery**
 | Action | What it does | CLI equivalent |
 |---|---|---|
 | **Rotate now** | Asks the gateway to mint a new value right away | `openshell provider refresh rotate` |
+| **Authorize in browser** (or the sign-in icon on a card) | Signs in with the issuer in a new tab, saves the refresh token as refresh material and rotates once | `openshell provider refresh authorize` |
 | **Configure refresh** (or the gear icon) | Sets the **Strategy**, **Material** and optional expiry of the current value | `openshell provider refresh configure` |
 | Trash icon | Stops refreshing: deletes the refresh material; the current value stays until it expires | `openshell provider refresh delete` |
 
 Strategies offered: **OAuth2 refresh token**, **OAuth2 client credentials**, **Google service
-account JWT**, **AWS STS assume role**, **External updater** and **Static (no refresh)**.
+account JWT**, **AWS STS assume role**, **GitHub App installation**, **External updater** and
+**Static (no refresh)**.
 Material names depend on the strategy and profile, for example `refresh_token`, `client_id`
-or `role_arn`. Material values are stored as secrets.
+or `role_arn`. Material values are stored as secrets. They are write-only: the form clears them
+after every attempt, and an error never quotes them.
+
+**Material from workspace secrets** takes material from a [workspace secret](secrets.md)
+instead of a typed value: add a row, enter the material key and pick a secret. The gateway then
+reads the value from the secret at each refresh, so replacing the secret's value updates the
+provider from its next refresh.
+
+- Only secrets of the provider's workspace that have allowed refresh endpoints are listed.
+  Reveal-only secrets are not. If none qualifies, the form links to the **Secrets** page.
+- When the WebUI knows the token endpoint the gateway will check, secrets whose allowed
+  endpoints do not include it are shown disabled: "Not allowed for <url>". It follows the
+  gateway's rule for the chosen strategy:
+  - OAuth2 refresh token and client credentials: a typed `tenant_id` material selects
+    `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`; otherwise the token URL of
+    the provider's own profile for this credential.
+  - Google service account: the profile's token URL, or `https://oauth2.googleapis.com/token`
+    when it declares none.
+  - A `token_url` material key does not change the endpoint.
+
+  In every other case (GitHub App installations, AWS STS, a templated or missing URL, a
+  `tenant_id` taken from a secret, a profile the WebUI cannot read or could not reload) every
+  listed secret can be picked and the gateway decides.
+- If the secret list cannot be loaded (for example after you lose access), no secret is
+  offered, not even ones listed before.
+- **Save** checks the picked secrets again: a secret that was deleted, lost its allowed
+  endpoints, or is not allowed for the endpoint known now is refused on its row before
+  anything is sent. While the secret list cannot be loaded, every picked secret is refused on
+  its row: "The secret list could not be loaded, so <name> cannot be checked." Remove the row
+  or try again later.
+- Each material key comes from one source: "A material key comes from either a value or a
+  secret, not both" and "Each secret-backed material key can appear once" are refused in the
+  form.
+- On a gateway without workspace secrets the section says so; typed material still works.
+
+CLI equivalent: `openshell provider refresh configure … --material-secret KEY=SECRET`.
+
+#### Authorize in browser
+
+**Authorize in browser** gets a refresh token for an OAuth2 refresh-token credential by signing
+in with the identity provider, as `openshell provider refresh authorize <name> --credential <key>
+--issuer <url> --client-id <id>` does. The WebUI server runs the sign-in: the refresh token is
+saved as refresh material and never reaches the browser page, a log or the audit log.
+
+Prerequisites:
+
+- The credential's profile declares `oauth2_refresh_token` refresh and needs no material other
+  than `refresh_token` and `client_id` (a public client). The dialog offers only such
+  credentials, by their environment key (or by name for a credential without one). A
+  credential with several environment keys is offered once per key. When the WebUI cannot read
+  the provider's profile, it lists the provider's keys and the server checks when you start.
+- A public OAuth client registered for the redirect URI `http://127.0.0.1:<port>/callback`.
+- The WebUI listens on `127.0.0.1`. Otherwise the button is disabled: "Browser sign-in needs the
+  WebUI on a loopback address (127.0.0.1)." It is also disabled in read-only mode.
+
+Enter the **Issuer** (an `https` URL, `http` only for localhost) and the **Client ID**, then
+**Authorize**. A new tab opens at the issuer. The issuer's discovered token endpoint must equal
+the profile's `refresh.token_url` (case of the host, a default port and surrounding spaces do
+not matter); otherwise nothing is opened. Scopes come from the credential's refresh scopes.
+
+What can happen:
+
+- Success: "Authorized <key>." and the refresh status reloads.
+- "the issuer returned no refresh token…": the issuer did not grant offline access. Check the
+  client's scopes and consent settings; some issuers need `offline_access` in the credential's
+  refresh scopes.
+- "Refresh material was saved, but the first rotation did not complete…": the refresh token is
+  stored, but the first rotation failed. Check the refresh status and press **Rotate now** (in
+  the dialog or on the card) to retry.
+- "Refresh material was saved, but the first rotation had not finished or was not confirmed…":
+  the refresh token is stored and the gateway may still be rotating, so the dialog offers no
+  retry. Check the credential's refresh status on its card before you rotate again.
+- "the gateway has not confirmed the outcome of the request": the gateway did not confirm in time
+  that it saved the refresh token; the save may still finish. Check the credential's refresh
+  status before you authorize again.
+- "The provider, its profile or the gateway registration changed during sign-in. Nothing was
+  saved; authorize again.": the provider was deleted and created again, its profile's token URL
+  changed, or the gateway was registered again while the tab was open.
+- "This sign-in was replaced by a newer one for the same credential.": you started another
+  authorization for the same credential. Only one runs per credential; a new one is refused
+  while another is finishing.
+
+Closing the dialog does not cancel a sign-in in progress: finishing it in the other tab still
+saves the material.
 
 If no credential refreshes, the panel says so. Static credentials stay as entered until you
 update them.

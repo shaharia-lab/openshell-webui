@@ -36,6 +36,24 @@ problem** alert shows the error.
 
 CLI equivalent: `openshell policy get <sandbox> --full`.
 
+**Edit YAML** and **Add rules** are available once the WebUI has confirmed the sandbox has a
+YAML policy. While it checks, they are disabled with **Checking the sandbox policy…**; if the
+effective policy cannot be loaded, or the answer does not include the policy and where it comes
+from, they stay disabled until a reload succeeds. An older gateway that does not serve the
+effective policy still allows edits. An open **Edit YAML** or **Add rules** dialog closes if
+the check starts again or fails. Before applying a dialog or removing a rule, the WebUI checks
+the policy once more and sends nothing unless it is still YAML.
+
+### Cedar policies
+
+Sandboxes created with a Cedar policy show this notice instead of the rules table:
+
+> This sandbox uses a Cedar policy; view and edit it with the OpenShell CLI
+
+For these sandboxes the WebUI disables YAML editing, adding and removing rules, and approving
+proposals. Runtime settings stay editable (read-only mode still applies). A sandbox cannot
+switch between Cedar and YAML after creation.
+
 ### Reading the rules table
 
 Each row is one rule. The **Endpoints** column shows each `host:port` with an access badge:
@@ -94,7 +112,8 @@ rule allowed is denied afterwards.
 
 ### Edit the whole policy as YAML
 
-1. Select **Edit YAML**. The editor opens with the sandbox's own policy. Provider rules are
+1. Select **Edit YAML**. The editor opens with the sandbox's own policy. Rules the gateway
+   derives for attached providers (`_provider_*` rules and `provider_credential_rules`) are
    left out, because the gateway adds them.
 2. Edit the document. Select **Check** to parse it without applying. The result summarizes the
    rules and paths it found.
@@ -187,6 +206,11 @@ Filter with **Pending**, **Approved**, **Rejected** or **All**. Each card shows:
 
 > [!WARNING]
 > **Approve all** skips proposals with security notes. Review those one by one.
+
+**Approve**, **Approve all** and **Undo** are available only once the WebUI has confirmed the
+sandbox has a YAML policy. While it checks they are disabled; if the policy cannot be loaded or
+confirmed, an alert offers **Retry**; for a Cedar sandbox they stay disabled. **Reject**,
+**Clear** and **Edit** always work.
 
 When you **Edit** a proposal, keep exactly one rule under `network_policies`. Only its
 endpoints and binaries matter. Use it to remove binaries, methods or paths before approving.

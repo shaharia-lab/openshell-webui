@@ -29,8 +29,17 @@ pub mod openshell {
 
 pub use openshell::v1 as api;
 
-/// Fully qualified name of the gateway service.
-pub const SERVICE: &str = "openshell.v1.OpenShell";
+/// Gateway services reflection can resolve methods in. Being listed here does
+/// not expose a method to the browser: `rpcs.rs` `ALLOWED` stays the browser
+/// boundary.
+pub const SERVICES: [&str; 3] =
+    ["openshell.v1.OpenShell", "openshell.v1.SandboxUpdates", "openshell.v1.ServiceDiscovery"];
+
+/// Services in the descriptor pool that reflection deliberately does not
+/// resolve. When a proto refresh adds a service, decide whether to support it
+/// (add it to `SERVICES`) or exclude it (add it here);
+/// `every_pool_service_is_supported_or_excluded` fails until you do.
+pub const EXCLUDED_SERVICES: [&str; 0] = [];
 
 static FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/openshell_descriptor.bin"));
 

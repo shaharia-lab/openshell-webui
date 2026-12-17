@@ -15,6 +15,7 @@ import type {
   PolicySource,
   SandboxConfigSnapshot,
   SandboxPolicy,
+  SandboxServiceRoute,
   SettingValue,
 } from "./sandbox.ts";
 
@@ -58,6 +59,13 @@ export const SandboxPhase = {
   SANDBOX_PHASE_STARTING: "SANDBOX_PHASE_STARTING",
   /** SANDBOX_PHASE_COMPLETED - The canonical main process exited successfully and its result is final. */
   SANDBOX_PHASE_COMPLETED: "SANDBOX_PHASE_COMPLETED",
+  /** SANDBOX_PHASE_SUSPENDING - The gateway requested suspension and the driver has not confirmed it. */
+  SANDBOX_PHASE_SUSPENDING: "SANDBOX_PHASE_SUSPENDING",
+  /**
+   * SANDBOX_PHASE_SUSPENDED - The workload is frozen and its memory state is retained by the isolation
+   * backend. ResumeSandbox restores it; StartSandbox discards it.
+   */
+  SANDBOX_PHASE_SUSPENDED: "SANDBOX_PHASE_SUSPENDED",
 } as const;
 
 export type SandboxPhase = typeof SandboxPhase[keyof typeof SandboxPhase];
@@ -73,6 +81,8 @@ export namespace SandboxPhase {
   export type SANDBOX_PHASE_STOPPED = typeof SandboxPhase.SANDBOX_PHASE_STOPPED;
   export type SANDBOX_PHASE_STARTING = typeof SandboxPhase.SANDBOX_PHASE_STARTING;
   export type SANDBOX_PHASE_COMPLETED = typeof SandboxPhase.SANDBOX_PHASE_COMPLETED;
+  export type SANDBOX_PHASE_SUSPENDING = typeof SandboxPhase.SANDBOX_PHASE_SUSPENDING;
+  export type SANDBOX_PHASE_SUSPENDED = typeof SandboxPhase.SANDBOX_PHASE_SUSPENDED;
 }
 
 /** Operation whose installed authority is tracked by a receipt. */
@@ -287,6 +297,9 @@ export const ProviderCredentialRefreshStrategy = {
   PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GOOGLE_SERVICE_ACCOUNT_JWT:
     "PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GOOGLE_SERVICE_ACCOUNT_JWT",
   PROVIDER_CREDENTIAL_REFRESH_STRATEGY_AWS_STS_ASSUME_ROLE: "PROVIDER_CREDENTIAL_REFRESH_STRATEGY_AWS_STS_ASSUME_ROLE",
+  /** PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GITHUB_APP_INSTALLATION - Gateway signs an app JWT and mints a scoped installation access token. */
+  PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GITHUB_APP_INSTALLATION:
+    "PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GITHUB_APP_INSTALLATION",
 } as const;
 
 export type ProviderCredentialRefreshStrategy =
@@ -307,6 +320,8 @@ export namespace ProviderCredentialRefreshStrategy {
     typeof ProviderCredentialRefreshStrategy.PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GOOGLE_SERVICE_ACCOUNT_JWT;
   export type PROVIDER_CREDENTIAL_REFRESH_STRATEGY_AWS_STS_ASSUME_ROLE =
     typeof ProviderCredentialRefreshStrategy.PROVIDER_CREDENTIAL_REFRESH_STRATEGY_AWS_STS_ASSUME_ROLE;
+  export type PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GITHUB_APP_INSTALLATION =
+    typeof ProviderCredentialRefreshStrategy.PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GITHUB_APP_INSTALLATION;
 }
 
 /** Stable provider profile categories used by clients for grouping and filtering. */
@@ -602,6 +617,25 @@ export type EndpointFailureDomain = typeof EndpointFailureDomain[keyof typeof En
 export namespace EndpointFailureDomain {
   export type ENDPOINT_FAILURE_DOMAIN_UNSPECIFIED = typeof EndpointFailureDomain.ENDPOINT_FAILURE_DOMAIN_UNSPECIFIED;
   export type ENDPOINT_FAILURE_DOMAIN_TOKEN_GRANT = typeof EndpointFailureDomain.ENDPOINT_FAILURE_DOMAIN_TOKEN_GRANT;
+}
+
+/** HTTP version the supervisor uses to connect to a sandbox service. */
+export const ServiceBackendHttpVersion = {
+  /** SERVICE_BACKEND_HTTP_VERSION_UNSPECIFIED - Omission uses HTTP/1.1. */
+  SERVICE_BACKEND_HTTP_VERSION_UNSPECIFIED: "SERVICE_BACKEND_HTTP_VERSION_UNSPECIFIED",
+  /** SERVICE_BACKEND_HTTP_VERSION_HTTP1 - Cleartext HTTP/1.1. */
+  SERVICE_BACKEND_HTTP_VERSION_HTTP1: "SERVICE_BACKEND_HTTP_VERSION_HTTP1",
+  /** SERVICE_BACKEND_HTTP_VERSION_HTTP2 - Cleartext HTTP/2 with prior knowledge, via the supervisor app listener. */
+  SERVICE_BACKEND_HTTP_VERSION_HTTP2: "SERVICE_BACKEND_HTTP_VERSION_HTTP2",
+} as const;
+
+export type ServiceBackendHttpVersion = typeof ServiceBackendHttpVersion[keyof typeof ServiceBackendHttpVersion];
+
+export namespace ServiceBackendHttpVersion {
+  export type SERVICE_BACKEND_HTTP_VERSION_UNSPECIFIED =
+    typeof ServiceBackendHttpVersion.SERVICE_BACKEND_HTTP_VERSION_UNSPECIFIED;
+  export type SERVICE_BACKEND_HTTP_VERSION_HTTP1 = typeof ServiceBackendHttpVersion.SERVICE_BACKEND_HTTP_VERSION_HTTP1;
+  export type SERVICE_BACKEND_HTTP_VERSION_HTTP2 = typeof ServiceBackendHttpVersion.SERVICE_BACKEND_HTTP_VERSION_HTTP2;
 }
 
 /**
@@ -1280,6 +1314,63 @@ export interface CreateSandboxRequest_AnnotationsEntry {
   value: string;
 }
 
+/**
+ * Update selected configuration of a stopped sandbox. Omitted fields are unchanged.
+ * Start explicitly after a successful update. With no fields selected, resume
+ * the pending operation stored by the gateway using the current resource version.
+ */
+export interface UpdateSandboxRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?:
+    | WorkspaceSelector
+    | undefined;
+  /** Canonical name of the existing sandbox; this is not a rename or upsert. */
+  name?:
+    | string
+    | undefined;
+  /**
+   * Nonempty OCI workload image reference. This does not change trusted runtime
+   * images or reseed an existing workspace.
+   */
+  image?:
+    | string
+    | undefined;
+  /** Replace workload argv; an empty list restores image-resolved default shell behavior. */
+  command?:
+    | SandboxCommandUpdate
+    | undefined;
+  /** Replace sandbox-level overrides. Empty clears overrides; template defaults remain. */
+  environment?:
+    | SandboxMapUpdate
+    | undefined;
+  /** Replace user metadata, preserving gateway-owned keys. These do not set pod metadata. */
+  labels?: SandboxMapUpdate | undefined;
+  annotations?:
+    | SandboxMapUpdate
+    | undefined;
+  /** Required nonzero resource version read by the caller. */
+  expected_resource_version?:
+    | string
+    | undefined;
+  /** Optional nonzero UUID for durable at-most-once admission. */
+  request_id?: string | undefined;
+}
+
+/** Presence selects replacement, including an explicitly empty list. */
+export interface SandboxCommandUpdate {
+  argv?: string[] | undefined;
+}
+
+/** Presence selects replacement, including an explicitly empty map. */
+export interface SandboxMapUpdate {
+  values?: { [key: string]: string } | undefined;
+}
+
+export interface SandboxMapUpdate_ValuesEntry {
+  key: string;
+  value: string;
+}
+
 export interface CreateSandboxTemplateRequest {
   /** Workspace scope. Only a named workspace selection is accepted. */
   workspace_scope?: WorkspaceSelector | undefined;
@@ -1555,6 +1646,27 @@ export interface StartSandboxRequest {
   request_id?: string | undefined;
 }
 
+/** Suspend sandbox request. */
+export interface SuspendSandboxRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  name?: string | undefined;
+}
+
+/** Resume sandbox request. */
+export interface ResumeSandboxRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  name?:
+    | string
+    | undefined;
+  /**
+   * If true, the isolation backend may boot the workload cleanly when it
+   * cannot restore the retained memory state. If false, resume fails instead.
+   */
+  restart_if_restore_fails?: boolean | undefined;
+}
+
 /** Sandbox response. */
 export interface SandboxResponse {
   sandbox?:
@@ -1563,11 +1675,33 @@ export interface SandboxResponse {
   /**
    * Service URLs created by CreateSandbox, keyed by service name. The empty
    * key identifies the unnamed service. Other sandbox RPCs return an empty map.
+   * Idempotent retries preserve all originally returned addresses.
    */
-  service_urls?: { [key: string]: string } | undefined;
+  service_urls?:
+    | { [key: string]: string }
+    | undefined;
+  /**
+   * Configured application origins for the same services. These are
+   * authoritative public addresses, not installation or health evidence.
+   */
+  application_service_urls?:
+    | { [key: string]: string }
+    | undefined;
+  /** Gateway-routed alternatives, independent of application ingress. */
+  gateway_service_urls?: { [key: string]: string } | undefined;
 }
 
 export interface SandboxResponse_ServiceUrlsEntry {
+  key: string;
+  value: string;
+}
+
+export interface SandboxResponse_ApplicationServiceUrlsEntry {
+  key: string;
+  value: string;
+}
+
+export interface SandboxResponse_GatewayServiceUrlsEntry {
   key: string;
   value: string;
 }
@@ -1794,11 +1928,9 @@ export interface CreateSshSessionRequest {
 /**
  * Create SSH session response.
  *
- * Fields are interpolated into an SSH `ProxyCommand` string that OpenSSH
- * executes through `/bin/sh -c` on the caller's workstation. Servers MUST
- * uphold the charset contract below; clients MUST reject responses that
- * violate it. The client's own escaping provides defense-in-depth, but
- * narrow charsets close injection vectors at the trust boundary.
+ * Servers MUST uphold the charset contract below. Clients MUST validate the
+ * response before using it to open a relay. Send the session token only in the
+ * authenticated gateway RPCs that use it. Keep it out of SSH command lines.
  */
 export interface CreateSshSessionResponse {
   /** Sandbox id. [A-Za-z0-9._-]{1,128}. */
@@ -1867,7 +1999,11 @@ export interface ExposeServiceRequest {
     | string
     | undefined;
   /** Application authorization behavior. Omission resolves to STRIP. */
-  authorization_mode?: ServiceAuthorizationMode | undefined;
+  authorization_mode?:
+    | ServiceAuthorizationMode
+    | undefined;
+  /** HTTP version on the loopback hop. Omission uses HTTP/1.1. */
+  backend_http_version?: ServiceBackendHttpVersion | undefined;
 }
 
 /** Request to fetch an exposed sandbox service endpoint. */
@@ -1965,13 +2101,31 @@ export interface ServiceEndpoint {
     | boolean
     | undefined;
   /** Effective application authorization behavior for ingress requests. */
-  authorization_mode?: ServiceAuthorizationMode | undefined;
+  authorization_mode?:
+    | ServiceAuthorizationMode
+    | undefined;
+  /** HTTP version on the loopback hop. Omission uses HTTP/1.1. */
+  backend_http_version?: ServiceBackendHttpVersion | undefined;
 }
 
-/** Response containing a service endpoint and, when available, its local URL. */
+/** Service addresses. A configured address does not establish readiness. */
 export interface ServiceEndpointResponse {
-  endpoint?: ServiceEndpoint | undefined;
-  url?: string | undefined;
+  endpoint?:
+    | ServiceEndpoint
+    | undefined;
+  /**
+   * Preferred address: application_url when configured, otherwise gateway_url.
+   * Idempotent retries preserve all originally returned addresses.
+   */
+  url?:
+    | string
+    | undefined;
+  /** Authoritative configured public application address. Preserve its port. */
+  application_url?:
+    | string
+    | undefined;
+  /** Gateway-routed alternative; existing gateway routing remains available. */
+  gateway_url?: string | undefined;
 }
 
 /** Revoke SSH session request. */
@@ -2093,8 +2247,17 @@ export interface TcpForwardInit {
     | TcpRelayTarget
     | undefined;
   /**
-   * Optional target-specific authorization token. SSH targets use this as the
-   * short-lived SSH session token issued by CreateSshSession.
+   * Open SSH using the authenticated gateway caller. Set this to the
+   * immutable ID returned by GetSandbox and leave authorization_token empty.
+   * Use only when GetSandbox advertises x-openshell-direct-ssh: 1. A denied
+   * direct connection must not be retried with a session token.
+   */
+  direct_ssh_sandbox_id?:
+    | string
+    | undefined;
+  /**
+   * The ssh target requires the session token issued by CreateSshSession.
+   * The tcp target accepts tokens from older clients.
    */
   authorization_token?: string | undefined;
 }
@@ -2690,7 +2853,16 @@ export interface ProviderCredentialRefreshStatus {
    * values are not persisted or returned.
    */
   provider_error_subtype?: string | undefined;
-  last_error_time?: string | undefined;
+  last_error_time?:
+    | string
+    | undefined;
+  /** Material key to the name of the workspace secret that supplies it. */
+  material_secrets?: { [key: string]: string } | undefined;
+}
+
+export interface ProviderCredentialRefreshStatus_MaterialSecretsEntry {
+  key: string;
+  value: string;
 }
 
 /** Provider profile local discovery declaration. */
@@ -2721,8 +2893,9 @@ export interface ConfigureProviderRefreshRequest {
     | undefined;
   /**
    * Additional material names the caller requests be stored as secrets. Every
-   * name must be present in material. The server also classifies secrets from
-   * the authoritative provider profile and refresh strategy.
+   * name must be present in material or material_secrets. The server also
+   * classifies secrets from the authoritative provider profile and refresh
+   * strategy.
    */
   secret_material_keys?: string[] | undefined;
   expiration_time?:
@@ -2732,10 +2905,24 @@ export interface ConfigureProviderRefreshRequest {
    * Optional nonzero UUID for durable at-most-once admission. Successful results
    * can be replayed for 24 hours; see the API errors and retries reference.
    */
-  request_id?: string | undefined;
+  request_id?:
+    | string
+    | undefined;
+  /**
+   * Secret material supplied by a workspace secret in the same workspace: each
+   * key is a material key and each value names a Secret. Every key must also be
+   * listed in secret_material_keys, so gateways that predate workspace secrets
+   * reject the request instead of ignoring this field.
+   */
+  material_secrets?: { [key: string]: string } | undefined;
 }
 
 export interface ConfigureProviderRefreshRequest_MaterialEntry {
+  key: string;
+  value: string;
+}
+
+export interface ConfigureProviderRefreshRequest_MaterialSecretsEntry {
   key: string;
   value: string;
 }
@@ -2759,6 +2946,24 @@ export interface RotateProviderCredentialRequest {
 }
 
 export interface RotateProviderCredentialResponse {
+  status?: ProviderCredentialRefreshStatus | undefined;
+}
+
+export interface InlineProviderRefreshSecretsRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  provider?: string | undefined;
+  credential_key?:
+    | string
+    | undefined;
+  /**
+   * Optional nonzero UUID for durable at-most-once admission. Successful results
+   * can be replayed for 24 hours; see the API errors and retries reference.
+   */
+  request_id?: string | undefined;
+}
+
+export interface InlineProviderRefreshSecretsResponse {
   status?: ProviderCredentialRefreshStatus | undefined;
 }
 
@@ -2958,6 +3163,219 @@ export interface DeleteProviderProfileRequest {
 /** Delete custom provider profile response. */
 export interface DeleteProviderProfileResponse {
   outcome?: DeletionOutcome | undefined;
+}
+
+/**
+ * A workspace-scoped, non-injectable value. OpenShell never injects a secret
+ * into sandboxes and never returns its value from Get or List. A secret with
+ * refresh_use may also supply provider refresh material, such as an OAuth
+ * client secret shared by many providers; one without it is reveal-only.
+ */
+export interface Secret {
+  metadata?: ObjectMeta | undefined;
+  description?:
+    | string
+    | undefined;
+  /**
+   * Present only when the value may be used as provider refresh material.
+   * Only SetSecretRefreshUse changes it after creation.
+   */
+  refresh_use?:
+    | SecretRefreshUse
+    | undefined;
+  /** Last time the value was written. */
+  value_update_time?: string | undefined;
+}
+
+/** How a secret may be used as provider refresh material. */
+export interface SecretRefreshUse {
+  /**
+   * Token endpoints the value may be sent to during refresh: absolute https
+   * URLs, or http URLs for loopback hosts, compared exactly after
+   * normalization. Non-empty on create; SetSecretRefreshUse accepts an empty
+   * list to clear it.
+   */
+  allowed_endpoints?: string[] | undefined;
+}
+
+export interface CreateSecretRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  name?: string | undefined;
+  description?:
+    | string
+    | undefined;
+  /** Required and non-empty. */
+  value?:
+    | string
+    | undefined;
+  /**
+   * Set to allow provider refresh to use the value. Omit for a reveal-only
+   * secret. Only SetSecretRefreshUse changes it after creation.
+   */
+  refresh_use?: SecretRefreshUse | undefined;
+  labels?:
+    | { [key: string]: string }
+    | undefined;
+  /**
+   * Optional nonzero UUID for durable at-most-once admission. Successful results
+   * can be replayed for 24 hours; see the API errors and retries reference.
+   */
+  request_id?: string | undefined;
+}
+
+export interface CreateSecretRequest_LabelsEntry {
+  key: string;
+  value: string;
+}
+
+export interface GetSecretRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  name?: string | undefined;
+}
+
+export interface ListSecretsRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?:
+    | WorkspaceSelector
+    | undefined;
+  /**
+   * The maximum number of secrets to return. Zero uses 100. Values above 1000
+   * are coerced to 1000; negative values are invalid.
+   */
+  page_size?:
+    | number
+    | undefined;
+  /**
+   * Token from a previous ListSecrets response. All other request parameters
+   * except page_size must match the request that produced it.
+   */
+  page_token?:
+    | string
+    | undefined;
+  /** Optional label selector in key=value comma-separated form. */
+  label_selector?: string | undefined;
+}
+
+/** Presence selects replacement, including an explicitly empty map. */
+export interface SecretLabels {
+  labels?: { [key: string]: string } | undefined;
+}
+
+export interface SecretLabels_LabelsEntry {
+  key: string;
+  value: string;
+}
+
+export interface UpdateSecretRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  name?:
+    | string
+    | undefined;
+  /** Absent leaves the value unchanged. Present must be non-empty. */
+  value?:
+    | string
+    | undefined;
+  /** Absent leaves the description unchanged. */
+  description?:
+    | string
+    | undefined;
+  /** Absent leaves labels unchanged. Present replaces the full set. */
+  labels?:
+    | SecretLabels
+    | undefined;
+  /** Rejects the update unless it matches the current resource version. */
+  expected_resource_version?:
+    | string
+    | undefined;
+  /**
+   * Optional nonzero UUID for durable at-most-once admission. Successful results
+   * can be replayed for 24 hours; see the API errors and retries reference.
+   */
+  request_id?: string | undefined;
+}
+
+export interface DeleteSecretRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  name?:
+    | string
+    | undefined;
+  /**
+   * Succeed with ALREADY_ABSENT if the target is missing. Authorization and
+   * parent-workspace checks still apply.
+   */
+  allow_missing?:
+    | boolean
+    | undefined;
+  /** Optional nonzero UUID. Same ID and payload replay success for 24 hours. */
+  request_id?: string | undefined;
+}
+
+export interface SecretResponse {
+  secret?: Secret | undefined;
+}
+
+export interface ListSecretsResponse {
+  secrets?:
+    | Secret[]
+    | undefined;
+  /** Token for the next page. Empty when there are no subsequent pages. */
+  next_page_token?: string | undefined;
+}
+
+export interface DeleteSecretResponse {
+  outcome?: DeletionOutcome | undefined;
+}
+
+export interface RevealSecretRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  name?: string | undefined;
+}
+
+export interface RevealSecretResponse {
+  value?:
+    | string
+    | undefined;
+  /** Last time the value was written. */
+  value_update_time?: string | undefined;
+}
+
+export interface SetSecretRefreshUseRequest {
+  /** Workspace scope. Only a named workspace selection is accepted. */
+  workspace_scope?: WorkspaceSelector | undefined;
+  name?:
+    | string
+    | undefined;
+  /**
+   * Required. The secret's metadata.id, as GetSecret returns it. Rejects the
+   * edit if the secret was deleted and recreated under the same name.
+   */
+  expected_id?:
+    | string
+    | undefined;
+  /**
+   * Required and nonzero. Rejects the edit unless it matches the current
+   * resource version.
+   */
+  expected_resource_version?:
+    | string
+    | undefined;
+  /**
+   * Required. Replaces the whole list. An empty list removes refresh use, so
+   * the secret becomes reveal-only. The value is never read or rewritten.
+   */
+  refresh_use?:
+    | SecretRefreshUse
+    | undefined;
+  /**
+   * Optional nonzero UUID for durable at-most-once admission. Successful results
+   * can be replayed for 24 hours; see the API errors and retries reference.
+   */
+  request_id?: string | undefined;
 }
 
 /** Get sandbox provider environment request. */
@@ -3167,6 +3585,25 @@ export interface ProviderEnvironmentSnapshot_FilesEntry {
   value: string;
 }
 
+/**
+ * Supervisor-only request. Sandbox/workspace are derived from the verified
+ * session JWT. No caller-selected identity, endpoint, audience, or scope.
+ */
+export interface GetSandboxProviderAccessTokenRequest {
+  /**
+   * Opaque endpoint-bound credential key issued in the gateway's provider
+   * configuration. Echo the configured key without supervisor-local revision
+   * or installation decorations. Callers must not construct or parse it.
+   */
+  credential_key?: string | undefined;
+}
+
+export interface GetSandboxProviderAccessTokenResponse {
+  access_token?: string | undefined;
+  expires_after?: string | undefined;
+  token_type?: string | undefined;
+}
+
 export interface ExchangeProviderSubjectTokenRequest {
   /** The sandbox ID. Must match the authenticated sandbox principal. */
   sandbox_id?:
@@ -3203,8 +3640,8 @@ export interface UpdateConfigRequest {
    * The new policy to apply.
    *
    * Sandbox scope (`global=false`):
-   * - only network_policies may differ from create-time
-   *   policy; static fields must match version 1.
+   * - only network_policies and cedar_policy may differ from
+   *   create-time policy; static fields must match version 1.
    *
    * Global scope (`global=true`):
    * - applies to all sandboxes in full (no merge).
@@ -3575,6 +4012,7 @@ export interface SupervisorMessage {
   relay_open_result?: RelayOpenResult | undefined;
   relay_close?: RelayClose | undefined;
   config_update_result?: ConfigUpdateResult | undefined;
+  service_advertisement?: SupervisorServiceAdvertisement | undefined;
 }
 
 /** Envelope for gateway-to-supervisor messages on the ConnectSupervisor stream. */
@@ -3585,7 +4023,12 @@ export interface GatewayMessage {
   relay_open?: RelayOpen | undefined;
   relay_close?: RelayClose | undefined;
   session_redirect?: SessionRedirect | undefined;
-  config_update?: ConfigUpdate | undefined;
+  config_update?:
+    | ConfigUpdate
+    | undefined;
+  /** @deprecated */
+  service_route_lease?: ServiceRouteLease | undefined;
+  service_advertisement_ack?: ServiceAdvertisementAck | undefined;
 }
 
 /** Supervisor identifies itself and the sandbox it manages. */
@@ -3610,10 +4053,11 @@ export interface SupervisorHello {
     | boolean
     | undefined;
   /**
-   * Set when this connection is the result of following a SessionRedirect. The
-   * receiving gateway serves a redirected hello locally instead of redirecting
-   * again, so a disagreement about membership cannot bounce the supervisor
-   * between replicas. A gateway that is shutting down may still redirect it.
+   * Set when this connection follows a SessionRedirect, or dials the replica
+   * serving the sandbox's shared supervisor. The receiving gateway serves a
+   * redirected hello locally instead of redirecting again, so a disagreement
+   * about membership cannot bounce the supervisor between replicas. A gateway
+   * that is shutting down may still redirect it.
    */
   redirected?:
     | boolean
@@ -3632,6 +4076,14 @@ export interface SupervisorHello {
    * Gateways push configuration only to supervisors that set this.
    */
   supports_config_push?: boolean | undefined;
+  supports_service_advertisements?:
+    | boolean
+    | undefined;
+  /**
+   * Versioned capabilities of the supervisor's compiled policy backends.
+   * Missing capabilities never authorize a policy requiring that backend.
+   */
+  supported_capabilities?: string[] | undefined;
 }
 
 /** Gateway accepts the supervisor session. */
@@ -3873,7 +4325,15 @@ export interface PeerNotifyConfigUpdateRequest {
   sandbox?: PeerConfigSandboxTarget | undefined;
   workspace?: string | undefined;
   all_connected?: boolean | undefined;
-  provider?: PeerConfigProviderTarget | undefined;
+  provider?:
+    | PeerConfigProviderTarget
+    | undefined;
+  /**
+   * Best-effort invalidation of a workspace's derived discovery index,
+   * independent of config push. All-workspaces explicitly invalidates every
+   * cached workspace for a global routing change.
+   */
+  discovery?: WorkspaceSelector | undefined;
 }
 
 export interface PeerNotifyConfigUpdateResponse {
@@ -4894,4 +5354,115 @@ export interface EndpointFailure {
    * same value in the x-openshell-request-id response header.
    */
   request_id?: string | undefined;
+}
+
+/**
+ * Legacy gateway lease challenge. New deployments acknowledge installation
+ * snapshots without making serving authority depend on periodic renewal.
+ * Expiry is measured from gateway issuance, never report receipt.
+ *
+ * @deprecated
+ */
+export interface ServiceRouteLease {
+  sequence?: string | undefined;
+  duration?:
+    | string
+    | undefined;
+  /**
+   * Absolute deadline prevents a queued challenge extending serving authority
+   * after takeover. Hosts cap this by duration and require synchronized clocks.
+   */
+  expires_at?: string | undefined;
+}
+
+/**
+ * Experimental: complete installed-route replacement for the current sandbox attachment.
+ * No address is accepted from the supervisor; the compute driver supplies it.
+ * Unacknowledged reports are retried, without a serving-expiry deadline.
+ */
+export interface SupervisorServiceAdvertisement {
+  /** Session-local report ordering; the legacy field name is retained on wire. */
+  lease_sequence?: string | undefined;
+  configuration_instance_id?: string | undefined;
+  config_revision?: string | undefined;
+  routes?:
+    | SandboxServiceRoute[]
+    | undefined;
+  /** Domain actually installed by the process listener, not the gateway URL. */
+  service_domain?: string | undefined;
+}
+
+/**
+ * Experimental: acknowledges durable acceptance on the current authenticated supervisor
+ * session. Reports are retried until acknowledged; this grants no timed lease.
+ */
+export interface ServiceAdvertisementAck {
+  sequence?: string | undefined;
+}
+
+/** Select one workspace, or all active workspaces with an explicit platform grant. */
+export interface GetServiceRouteSnapshotRequest {
+  workspace_scope?: WorkspaceSelector | undefined;
+}
+
+export interface GetServiceRouteSnapshotResponse {
+  snapshot?: ServiceRouteSnapshot | undefined;
+}
+
+/**
+ * Same workspace authorization as GetServiceRouteSnapshot. A watch sends an
+ * initial replacement and later replacements, including freshness hints.
+ * Clients reconnect/relist when the bounded stream ends and choose their cache
+ * retention policy during discovery errors; errors are not empty replacements.
+ */
+export interface WatchServiceRoutesRequest {
+  workspace_scope?: WorkspaceSelector | undefined;
+}
+
+export interface WatchServiceRoutesResponse {
+  snapshot?: ServiceRouteSnapshot | undefined;
+}
+
+export interface ServiceRouteSnapshot {
+  routes?:
+    | DiscoveredServiceRoute[]
+    | undefined;
+  /**
+   * Opaque equality token for this complete view, including lease expiries.
+   * No ordering across replicas or server restarts is implied.
+   */
+  revision?: string | undefined;
+}
+
+/**
+ * Trusted supervisor TLS endpoint. Preserve DiscoveredServiceRoute.hostname
+ * as SNI and HTTP authority; this endpoint never addresses a workload port.
+ */
+export interface ServiceRouteEndpoint {
+  host?: string | undefined;
+  port?: number | undefined;
+}
+
+/** Accepted installation evidence, not application health or ingress readiness. */
+export interface DiscoveredServiceRoute {
+  workspace?: string | undefined;
+  sandbox?:
+    | string
+    | undefined;
+  /** Canonical service name; empty identifies the existing unnamed service. */
+  name?: string | undefined;
+  hostname?: string | undefined;
+  endpoint?:
+    | ServiceRouteEndpoint
+    | undefined;
+  /** Changes on attachment/backend/declaration replacement, not control-session reconnect. */
+  installation_version?: string | undefined;
+  declaration_revision?:
+    | string
+    | undefined;
+  /**
+   * Consumer refresh hint for this discovery observation. This does not expire
+   * the supervisor's installed route or grant/revoke serving authority.
+   */
+  expires_at?: string | undefined;
 }
