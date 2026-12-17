@@ -197,6 +197,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grpc_path_names_the_methods_own_service() {
+        let p = |n: &str| path(&crate::reflect::method(n).unwrap()).unwrap().as_str().to_owned();
+        assert_eq!(p("ListSandboxes"), "/openshell.v1.OpenShell/ListSandboxes");
+        assert_eq!(p("UpdateSandbox"), "/openshell.v1.SandboxUpdates/UpdateSandbox");
+        assert_eq!(p("GetServiceRouteSnapshot"), "/openshell.v1.ServiceDiscovery/GetServiceRouteSnapshot");
+    }
+
+    #[test]
     fn oidc_token_file_states() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("oidc_token.json");

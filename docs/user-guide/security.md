@@ -55,6 +55,21 @@ The CSRF token is new each time the server starts. The browser fetches it again 
 To serve the WebUI through a proxy, see
 [Configuration](configuration.md#behind-a-reverse-proxy).
 
+### Port forwards
+
+[Port forwards](services.md#port-forwards) listen on `127.0.0.1` only, whatever address the WebUI
+itself listens on. They have no authentication of their own: any process on the machine running
+the WebUI can connect to a forwarded port, as with the CLI's `openshell forward service`. Gateway
+errors about a forward are shown as fixed texts, never the gateway's own message.
+
+An [SSH port](sandboxes.md#ssh-port) is a port forward to the sandbox's SSH server, which accepts
+any connection that reaches it: while the port is open, any program or user on this machine can
+open a shell in the sandbox through it, as the WebUI's gateway identity. The WebUI asks you to
+confirm before it opens one. The SSH session tokens it uses stay in the backend: each is used for
+one connection, revoked right after the connection's stream opens, and never shown, logged or
+written to the audit log. The WebUI also checks the sandbox's SSH host key against the fingerprint
+the gateway publishes and closes a connection that does not match.
+
 ## Read-only mode
 
 Start with `--read-only` (or `OPENSHELL_UI_READ_ONLY=true`) and the server refuses every
@@ -63,6 +78,7 @@ action that changes state, before it reaches the gateway:
 - creating, changing or deleting anything
 - the terminal
 - uploads, edits and deletes in the file browser
+- starting and stopping port forwards
 
 The top bar shows **Read-only**, and write buttons are disabled with **The WebUI runs in
 read-only mode.** Refused requests return "the WebUI runs in read-only mode".

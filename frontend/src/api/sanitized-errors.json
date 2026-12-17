@@ -1,0 +1,16 @@
+{
+  "conflict": "the resource changed since it was read",
+  "outcomeUncertain": "the gateway has not confirmed the outcome of the request",
+  "requestIdMismatch": "the request ID was already used for a different request",
+  "invalid": "gateway rejected a field",
+  "precondition": "gateway refused the request in its current state",
+  "exists": "already exists",
+  "notFound": "not found",
+  "limit": "limit reached",
+  "denied": "permission denied",
+  "unauthenticated": "not authenticated",
+  "unsupported": "not supported by this gateway",
+  "other": "gateway request failed",
+  "invalidBody": "invalid request body",
+  "readOnly": "the WebUI runs in read-only mode"
+}

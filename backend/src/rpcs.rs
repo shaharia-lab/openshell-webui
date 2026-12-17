@@ -96,21 +96,36 @@ mod tests {
     #[test]
     fn every_allowlisted_method_exists_and_is_unary() {
         for (name, _) in ALLOWED {
-            let m = reflect::method(name).unwrap_or_else(|_| panic!("{name} is not a gateway method"));
+            let m = reflect::method(name).unwrap_or_else(|_| panic!("{name} is not a method of a gateway service"));
             assert!(!m.is_client_streaming() && !m.is_server_streaming(), "{name} is streaming");
         }
     }
 
+    /// The SSH handoff (PR 13): used only inside `forward::ssh`, never callable from the browser.
+    const SSH_HANDOFF_NEVER_ALLOWLISTED: &[&str] = &["CreateSshSession", "RevokeSshSession", "ForwardTcp"];
+
     #[test]
     fn sensitive_methods_are_not_allowlisted() {
+        for name in SSH_HANDOFF_NEVER_ALLOWLISTED {
+            assert_eq!(lookup(name), None, "{name}");
+            assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
+        }
         for name in [
             "IssueSandboxToken",
             "RefreshSandboxToken",
             "ExchangeProviderSubjectToken",
             "GetSandboxProviderEnvironment",
             "GetProviderCredentials",
+            "RevealSecret",
+            "GetSandboxProviderAccessToken",
+            "InlineProviderRefreshSecrets",
         ] {
             assert_eq!(lookup(name), None, "{name}");
+        }
+        // Gateway methods that reveal or copy secret material; they must exist
+        // so a typo cannot make the check above vacuous.
+        for name in ["RevealSecret", "GetSandboxProviderAccessToken", "InlineProviderRefreshSecrets"] {
+            assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
         }
         assert_eq!(lookup("DeleteSandbox"), Some(Write));
         for name in PLATFORM_SCOPED {
@@ -118,5 +133,13 @@ mod tests {
         }
         assert!(!platform_scoped("CreateSandbox"));
         assert_eq!(lookup("GetDraftPolicy"), Some(Read));
+    }
+
+    #[test]
+    fn session_and_forward_methods_are_not_allowlisted() {
+        for name in ["ForwardTcp", "CreateSshSession", "RevokeSshSession", "Health"] {
+            assert!(reflect::method(name).is_ok(), "{name} must exist so this check is not vacuous");
+            assert_eq!(lookup(name), None, "{name} must never be in rpcs.rs");
+        }
     }
 }

@@ -98,3 +98,28 @@ export interface FileListing {
   path: string
   entries: FileEntry[]
 }
+
+/** What a port forward reaches inside the sandbox. */
+export type ForwardTarget =
+  | { kind: 'tcp'; target_host: string; target_port: number }
+  /** The sandbox's SSH server: `ssh -p <local port> sandbox@127.0.0.1`. */
+  | { kind: 'ssh' }
+
+/** A port forward from 127.0.0.1 on the WebUI's machine into a sandbox. */
+export interface ForwardInfo {
+  id: string
+  gw: string
+  workspace: string
+  sandbox: string
+  target: ForwardTarget
+  local_addr: string
+  created_at: string
+  connections: number
+  /** The last error, as a fixed text. */
+  last_error?: string
+  /** Set when the forward ended on its own; it stays listed until removed. */
+  ended_at?: string
+}
+
+/** The POST body of a new forward; no local_port means any free port. */
+export type StartForwardBody = ForwardTarget & { local_port?: number }
