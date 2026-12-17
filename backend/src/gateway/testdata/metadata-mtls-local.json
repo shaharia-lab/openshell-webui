@@ -1,0 +1,7 @@
+{
+  "name": "openshell",
+  "gateway_endpoint": "https://127.0.0.1:17670",
+  "is_remote": false,
+  "gateway_port": 0,
+  "auth_mode": "mtls"
+}

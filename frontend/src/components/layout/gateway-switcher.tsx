@@ -1,4 +1,5 @@
-import { CheckIcon, ChevronsUpDownIcon, ServerIcon, TerminalIcon } from 'lucide-react'
+import { CheckIcon, ChevronsUpDownIcon, PlusIcon, ServerIcon, TerminalIcon } from 'lucide-react'
+import { useState } from 'react'
 
 import {
   DropdownMenu,
@@ -10,7 +11,9 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar'
-import { useScope } from '@/hooks/use-scope'
+import { AddGatewayDialog } from '@/features/gateway-registry/add-gateway-dialog'
+import { renderGatewayLogin } from '@/features/gateway-registry/login-slot'
+import { useCanWrite, useScope } from '@/hooks/use-scope'
 import { usePreferences } from '@/lib/preferences'
 
 /** Brand and gateway picker at the top of the sidebar. */
@@ -18,6 +21,8 @@ export function GatewaySwitcher() {
   const { gw, gateway, gateways } = useScope()
   const setGateway = usePreferences((s) => s.setGateway)
   const list = gateways.data ?? []
+  const canWrite = useCanWrite()
+  const [adding, setAdding] = useState(false)
 
   return (
     <SidebarMenu>
@@ -63,12 +68,19 @@ export function GatewaySwitcher() {
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
-              <DropdownMenuLabel className="font-normal">
-                Add one with <code className="font-mono">openshell gateway add</code>
-              </DropdownMenuLabel>
+              {canWrite ? (
+                <DropdownMenuItem onClick={() => setAdding(true)}>
+                  <PlusIcon /> Add gateway…
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuLabel className="font-normal">
+                  Add one with <code className="font-mono">openshell gateway add</code>
+                </DropdownMenuLabel>
+              )}
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
+        <AddGatewayDialog open={adding} onOpenChange={setAdding} loginAction={renderGatewayLogin} />
       </SidebarMenuItem>
     </SidebarMenu>
   )

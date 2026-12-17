@@ -8,6 +8,8 @@ const PHASE_TONE: Partial<Record<SandboxPhase, Tone>> = {
   SANDBOX_PHASE_STARTING: 'info',
   SANDBOX_PHASE_STOPPING: 'warning',
   SANDBOX_PHASE_DELETING: 'warning',
+  SANDBOX_PHASE_SUSPENDING: 'warning',
+  SANDBOX_PHASE_SUSPENDED: 'neutral',
   SANDBOX_PHASE_STOPPED: 'neutral',
   SANDBOX_PHASE_COMPLETED: 'neutral',
   SANDBOX_PHASE_ERROR: 'danger',
@@ -19,6 +21,7 @@ const TRANSITIONAL = new Set<SandboxPhase>([
   'SANDBOX_PHASE_STARTING',
   'SANDBOX_PHASE_STOPPING',
   'SANDBOX_PHASE_DELETING',
+  'SANDBOX_PHASE_SUSPENDING',
 ])
 
 export const sandboxPhase = (s?: Sandbox): SandboxPhase =>
@@ -30,7 +33,10 @@ export const isTransitional = (p: SandboxPhase) => TRANSITIONAL.has(p)
 
 export const isReady = (s?: Sandbox) => sandboxPhase(s) === 'SANDBOX_PHASE_READY'
 
-/** Stopped sandboxes (and ones whose process ended) can be started again. */
+/**
+ * Stopped sandboxes (and ones whose process ended) can be started again.
+ * Suspended is deliberately absent: Start would discard its retained memory.
+ */
 export const canStart = (s?: Sandbox) =>
   ['SANDBOX_PHASE_STOPPED', 'SANDBOX_PHASE_COMPLETED', 'SANDBOX_PHASE_ERROR'].includes(
     sandboxPhase(s),

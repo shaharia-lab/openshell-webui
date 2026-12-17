@@ -1,0 +1,7 @@
+{
+  "name": "gw.example.test",
+  "gateway_endpoint": "http://gw.example.test:8080",
+  "is_remote": true,
+  "gateway_port": 0,
+  "auth_mode": "plaintext"
+}

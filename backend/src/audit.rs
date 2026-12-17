@@ -41,6 +41,9 @@ pub struct Entry {
     pub result: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The gateway's allowlisted error reason (see `ApiError::reason`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl Entry {
@@ -63,9 +66,9 @@ impl Entry {
         target: BTreeMap<String, String>,
         outcome: Result<(), &ApiError>,
     ) -> Self {
-        let (result, error) = match outcome {
-            Ok(()) => ("ok".to_owned(), None),
-            Err(e) => (e.grpc_code.unwrap_or("Error").to_owned(), Some(e.message.clone())),
+        let (result, error, reason) = match outcome {
+            Ok(()) => ("ok".to_owned(), None, None),
+            Err(e) => (e.grpc_code.unwrap_or("Error").to_owned(), Some(e.message.clone()), e.reason.clone()),
         };
         Self {
             time: now_rfc3339(),
@@ -75,6 +78,7 @@ impl Entry {
             target,
             result,
             error,
+            reason,
         }
     }
 }
@@ -210,6 +214,22 @@ mod tests {
     }
 
     #[test]
+    fn secret_writes_record_the_name_only() {
+        let r = req(
+            "CreateSecret",
+            json!({"name": "db", "value": "not-a-real-secret", "description": "d", "labels": {"k": "v"},
+                   "refresh_use": {"allowed_endpoints": ["https://auth.example.test/token"]}}),
+        );
+        assert_eq!(target(&r), BTreeMap::from([("name".into(), "db".into())]));
+        let r = req(
+            "UpdateSecret",
+            json!({"name": "db", "value": "not-a-real-secret", "description": "d", "labels": {"labels": {"k": "v"}},
+                   "expected_resource_version": "4"}),
+        );
+        assert_eq!(target(&r), BTreeMap::from([("name".into(), "db".into())]));
+    }
+
+    #[test]
     fn records_and_tails_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let log = AuditLog::new(tmp.path().join("a/audit.jsonl"));
@@ -224,5 +244,24 @@ mod tests {
         assert_eq!(tail[1]["result"], "PermissionDenied");
         assert_eq!(log.tail(1).len(), 1);
         assert!(tail[0]["time"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn entries_record_the_reason() {
+        let json = |outcome: Result<(), &ApiError>| {
+            serde_json::to_value(Entry::with_target("gw", "default", "DeleteSandbox", BTreeMap::new(), outcome))
+                .unwrap()
+        };
+        let conflict = ApiError::from(crate::error::status_with_reason(
+            tonic::Code::Aborted,
+            "m",
+            "RESOURCE_VERSION_CONFLICT",
+            "openshell.nvidia.com",
+        ));
+        assert_eq!(json(Err(&conflict))["reason"], "RESOURCE_VERSION_CONFLICT");
+        assert_eq!(json(Err(&conflict))["result"], "Aborted");
+        assert!(json(Ok(())).get("reason").is_none());
+        let plain = ApiError::from(tonic::Status::aborted("m"));
+        assert!(json(Err(&plain)).get("reason").is_none());
     }
 }

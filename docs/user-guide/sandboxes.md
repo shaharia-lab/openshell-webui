@@ -101,6 +101,12 @@ The toolbar applies to the whole policy:
   `openshell sandbox create --policy`) in the YAML editor. It is handled exactly like pasted
   YAML.
 
+The WebUI cannot copy, convert or create Cedar policies. Copying from a sandbox with a Cedar
+policy, reading Cedar YAML into the form and creating a sandbox with Cedar YAML all stop with
+**This sandbox uses a Cedar policy; view and edit it with the OpenShell CLI**, and nothing is
+sent. Use the OpenShell CLI for Cedar sandboxes. Copying, pasting and loading YAML policies work
+as before.
+
 #### Network access
 
 Each row has a **Binary path** (an absolute path such as `/usr/bin/curl`), a **Host and port**

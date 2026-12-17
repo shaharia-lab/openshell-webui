@@ -1,12 +1,13 @@
 //! Shared application state, built once at startup and cloned into handlers.
 
-use std::{collections::HashSet, net::SocketAddr, ops::Deref, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
 use crate::{
     about::Updates,
     audit::AuditLog,
-    gateway::Gateways,
+    gateway::{Gateways, registry_write::RegistryWriter},
     local::{docker::Docker, gateway_log::LogSource},
+    oauth,
 };
 
 pub struct Inner {
@@ -23,6 +24,12 @@ pub struct Inner {
     pub write_timeout: Duration,
     /// The latest-release lookup behind the sidebar's update notice.
     pub updates: Updates,
+    /// Browser sign-in flows (OAuth authorization code + PKCE).
+    pub oauth: oauth::Flows,
+    /// The only writer of the OpenShell CLI registry.
+    pub registry_writer: RegistryWriter,
+    /// Where `openshell gateway add --local` looks for the client TLS bundle.
+    pub local_tls_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone)]

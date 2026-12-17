@@ -14,7 +14,23 @@ export const gateway: Gateway = {
   local: false,
 }
 
-let session: Session = { csrf_token: 'token-1', read_only: false }
+/**
+ * A sandbox's /effective-policy answer as a gateway (0.1.12 and later) gives
+ * it for a YAML policy: GetSandboxConfig always sets the policy body and its
+ * source. `policyKind` needs both to report `yaml`.
+ */
+export const yamlEffectivePolicy = (policy: object = {}) => ({
+  policy,
+  policy_source: 'POLICY_SOURCE_SANDBOX',
+})
+
+const defaultSession: Session = {
+  csrf_token: 'token-1',
+  read_only: false,
+  registry_writable: true,
+  oauth_redirect_uri: 'http://127.0.0.1:8787/callback',
+}
+let session: Session = { ...defaultSession }
 export const setSession = (s: Partial<Session>) => (session = { ...session, ...s })
 
 /** Handlers every page needs; tests add their own with server.use(). */
@@ -45,12 +61,19 @@ export const defaultHandlers = [
   http.get('/api/gw/:gw/profiles', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/templates', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/services', () => HttpResponse.json({})),
+  http.get('/api/gw/:gw/secrets', () => HttpResponse.json({})),
   http.get('/api/gw/:gw/info', () => HttpResponse.json({})),
+  http.get('/api/gw/:gw/sandboxes/:name/policy', () =>
+    HttpResponse.json({ revision: { version: 1, policy: {} } }),
+  ),
+  http.get('/api/gw/:gw/sandboxes/:name/effective-policy', () =>
+    HttpResponse.json(yamlEffectivePolicy()),
+  ),
 ]
 
 export const server = setupServer(...defaultHandlers)
 
 export function resetServer() {
-  session = { csrf_token: 'token-1', read_only: false }
+  session = { ...defaultSession }
   server.resetHandlers()
 }

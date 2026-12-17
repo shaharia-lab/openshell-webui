@@ -4,6 +4,19 @@
 export interface Session {
   csrf_token: string
   read_only: boolean
+  /** The WebUI can write the OpenShell CLI configuration (not a read-only mount). */
+  registry_writable: boolean
+  /** The OAuth redirect URI; null when browser sign-in is unavailable. */
+  oauth_redirect_uri: string | null
+}
+
+/** `useSession()` data: the session plus camelCase views of the newer fields. */
+export type SessionView = Session & { registryWritable: boolean; oauthRedirectUri: string | null }
+
+/** `GET /api/oauth/flows/{id}`. */
+export interface OAuthFlowState {
+  status: 'pending' | 'completing' | 'succeeded' | 'failed' | 'expired' | 'cancelled'
+  error?: string
 }
 
 /** The WebUI's own version, the local OpenShell CLI's, and the latest release. */
@@ -28,6 +41,28 @@ export interface Gateway {
   oidc_issuer?: string
   active: boolean
   local: boolean
+}
+
+/** The body of `POST /api/gateways` (`openshell gateway add`). */
+export type AddGatewayRequest = { endpoint: string; name?: string; set_default: boolean } & (
+  | { mode: 'plaintext' }
+  | { mode: 'mtls' }
+  | { mode: 'oidc'; issuer: string; client_id?: string; audience?: string; scopes?: string }
+)
+
+/** The result of an add. An unreachable gateway is still added, with a warning. */
+export interface AddGatewayResponse {
+  gateway: Gateway
+  reachable: boolean
+  warning?: string
+  /** `OPENSHELL_GATEWAY` when it overrides the CLI default just written. */
+  env_override?: string
+}
+
+/** The result of `POST /api/gateways/{name}/default`. */
+export interface SetDefaultGatewayResponse {
+  active: string
+  env_override?: string
 }
 
 /** An OpenShell-managed container on the local Docker engine. */
