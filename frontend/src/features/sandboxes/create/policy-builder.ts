@@ -2,7 +2,9 @@ import { api } from '@/api/client'
 import type { NetworkPolicyRule, ProcessPolicy, SandboxPolicy } from '@/gen/sandbox'
 import {
   buildRules,
+  CEDAR_POLICY_NOTICE,
   emptyRuleRow,
+  isCedarPolicy,
   splitPolicyRules,
   withoutProviderRules,
   type RuleRow,
@@ -103,8 +105,12 @@ export function identityError(value: string): string | null {
   return v === '0' ? 'Root (0) is not allowed.' : `${v} must be sandbox or a numeric ID.`
 }
 
-/** The policy document the form describes (network rules only for the gateway default). */
+/**
+ * The policy document the form describes (network rules only for the gateway
+ * default). Throws for a Cedar base: merging rules into it would be wrong.
+ */
 export function formPolicy(state: PolicyBuilderState, rows: RuleRow[]): SandboxPolicy {
+  if (isCedarPolicy(state.base ?? undefined)) throw new Error(CEDAR_POLICY_NOTICE)
   const rules = buildRules(rows, Object.keys(state.advanced))
   const network_policies = {
     ...state.advanced,
@@ -137,11 +143,13 @@ export function formPolicy(state: PolicyBuilderState, rows: RuleRow[]): SandboxP
  * The form state for a policy parsed from the YAML editor. With a copied base,
  * the edited policy becomes the new base; otherwise its filesystem and process
  * sections become custom settings, so the form still sends exactly that policy.
+ * Throws for a Cedar policy: the form would drop it or add YAML rules to it.
  */
 export function stateFromPolicy(
   state: PolicyBuilderState,
   parsed: SandboxPolicy,
 ): { state: PolicyBuilderState; rows: RuleRow[] } {
+  if (isCedarPolicy(parsed)) throw new Error(CEDAR_POLICY_NOTICE)
   const policy = withoutProviderRules(parsed)
   const split = splitPolicyRules(policy)
   const rows = split.rows.length ? split.rows : [emptyRuleRow()]
@@ -170,7 +178,7 @@ export function stateFromPolicy(
 /**
  * Returns either a full policy to send with CreateSandbox, or rules to merge
  * into the gateway default after creation (which keeps its filesystem and
- * process sections).
+ * process sections). Throws for a Cedar policy, before any request is built.
  */
 export async function resolvePolicy(
   state: PolicyBuilderState,
@@ -178,6 +186,7 @@ export async function resolvePolicy(
 ): Promise<{ policy?: SandboxPolicy; rules: NetworkPolicyRule[] }> {
   if (state.yaml !== null) {
     const p = await api.convertPolicy(state.yaml)
+    if (isCedarPolicy(p)) throw new Error(CEDAR_POLICY_NOTICE)
     const onlyNetwork = Object.keys(p).every((k) => k === 'network_policies' || k === 'version')
     if (!state.base && onlyNetwork) return { rules: Object.values(p.network_policies ?? {}) }
     return { policy: p, rules: [] }

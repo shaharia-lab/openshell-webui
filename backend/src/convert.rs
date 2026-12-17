@@ -101,6 +101,14 @@ mod tests {
     use super::*;
     use crate::reflect::to_json;
 
+    #[test]
+    fn cedar_policy_survives_conversion() {
+        let out = to_json(&policy("cedar_policy:\n  source: \"permit(principal, action, resource);\"\n").unwrap());
+        assert_eq!(out["cedar_policy"]["source"], "permit(principal, action, resource);");
+        let empty = to_json(&policy("cedar_policy: {}\n").unwrap());
+        assert!(empty.get("cedar_policy").is_some(), "presence of an empty Cedar policy must survive");
+    }
+
     const CLI_POLICY: &str = r#"
 version: 1
 filesystem_policy:

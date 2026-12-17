@@ -2,11 +2,14 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { RefreshCwIcon, SettingsIcon, Trash2Icon } from 'lucide-react'
 import { useState } from 'react'
 import { useForm } from 'react-hook-form'
+import { toast } from 'sonner'
 import { z } from 'zod'
 
 import { refreshHealth } from './refresh-health'
+import { STRATEGIES } from './refresh-strategies'
 import { useRpc } from '@/api/mutations'
 import { useGwCall } from '@/api/queries'
+import { submitValueSafe, useValueSafeSubmit } from '@/api/value-safe'
 import { useConfirm } from '@/components/common/confirm-context'
 import { DialogForm, FormDialog } from '@/components/common/form-dialog'
 import { FormField } from '@/components/common/form-field'
@@ -32,26 +35,6 @@ import type { ProviderCredentialRefreshStrategy } from '@/gen/openshell'
 import { enumLabel, formatDateTime } from '@/lib/format'
 import { configRowsSchema, rowsToMap } from '@/lib/validation'
 
-const STRATEGIES: { value: ProviderCredentialRefreshStrategy; label: string }[] = [
-  {
-    value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_REFRESH_TOKEN',
-    label: 'OAuth2 refresh token',
-  },
-  {
-    value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS',
-    label: 'OAuth2 client credentials',
-  },
-  {
-    value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_GOOGLE_SERVICE_ACCOUNT_JWT',
-    label: 'Google service account JWT',
-  },
-  {
-    value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_AWS_STS_ASSUME_ROLE',
-    label: 'AWS STS assume role',
-  },
-  { value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_EXTERNAL', label: 'External updater' },
-  { value: 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_STATIC', label: 'Static (no refresh)' },
-]
 const strategyLabel = (s?: string) => enumLabel(s, 'PROVIDER_CREDENTIAL_REFRESH_STRATEGY_')
 
 interface CredentialRefreshSheetProps {
@@ -272,11 +255,10 @@ function ConfigureForm({
   initialKey: string
   onDone: () => void
 }) {
-  const configure = useRpc(gw, 'ConfigureProviderRefresh', {
-    toastErrors: false,
-    success: (_, v) => `Refresh configured for ${v.body.credential_key}.`,
-  })
-  const { control, handleSubmit } = useForm<ConfigureValues>({
+  // Material values are secrets: submitted value-safe, so they stay out of the
+  // mutation cache, and emptied from the form after every attempt.
+  const configure = useValueSafeSubmit()
+  const { control, handleSubmit, getValues, setValue } = useForm<ConfigureValues>({
     resolver: zodResolver(configureSchema),
     defaultValues: {
       key: initialKey || keys[0] || '',
@@ -285,28 +267,33 @@ function ConfigureForm({
       expires: '',
     },
   })
-  const submit = handleSubmit((v) => {
-    const material = rowsToMap(v.material)
-    configure.mutate(
-      {
-        ws,
-        body: {
-          provider,
-          credential_key: v.key,
-          strategy: v.strategy as ProviderCredentialRefreshStrategy,
-          material,
-          secret_material_keys: Object.keys(material),
-          expiration_time: v.expires ? new Date(v.expires).toISOString() : undefined,
-        },
-      },
-      { onSuccess: onDone },
+  const clearMaterial = () =>
+    setValue(
+      'material',
+      getValues('material').map((r) => ({ key: r.key, value: '' })),
     )
+  const submit = handleSubmit(async (v) => {
+    const ok = await configure.run(async (qc) => {
+      const material = rowsToMap(v.material)
+      await submitValueSafe(qc, gw, ws, 'ConfigureProviderRefresh', {
+        provider,
+        credential_key: v.key,
+        strategy: v.strategy as ProviderCredentialRefreshStrategy,
+        material,
+        secret_material_keys: Object.keys(material),
+        expiration_time: v.expires ? new Date(v.expires).toISOString() : undefined,
+      })
+    }, clearMaterial)
+    if (ok) {
+      toast.success(`Refresh configured for ${v.key}.`)
+      onDone()
+    }
   })
   return (
     <DialogForm
       onSubmit={submit}
       submitLabel="Save"
-      pending={configure.isPending}
+      pending={configure.pending}
       error={configure.error}
     >
       <div className="grid gap-4 sm:grid-cols-2">

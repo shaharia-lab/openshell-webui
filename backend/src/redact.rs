@@ -92,6 +92,31 @@ mod tests {
     use crate::reflect::{from_json, message, to_json};
 
     #[test]
+    fn new_secret_fields_are_discovered() {
+        for f in [
+            "openshell.v1.CreateSecretRequest.value",
+            "openshell.v1.UpdateSecretRequest.value",
+            "openshell.v1.RevealSecretResponse.value",
+            "openshell.v1.GetSandboxProviderAccessTokenResponse.access_token",
+        ] {
+            assert!(SECRET_FIELDS.contains(f), "{f}");
+        }
+        // material_secrets maps name a workspace secret; they hold no secret value and are not marked.
+        assert!(!SECRET_FIELDS.contains("openshell.v1.ConfigureProviderRefreshRequest.material_secrets"));
+        assert!(!SECRET_FIELDS.contains("openshell.v1.ProviderCredentialRefreshStatus.material_secrets"));
+    }
+
+    #[test]
+    fn optional_secret_value_is_masked() {
+        let mut msg =
+            from_json(&message("openshell.v1.UpdateSecretRequest"), json!({"name": "s", "value": "not-a-real-secret"}))
+                .unwrap();
+        redact(&mut msg);
+        assert_eq!(to_json(&msg)["value"], MASK);
+        assert_eq!(to_json(&msg)["name"], "s");
+    }
+
+    #[test]
     fn secret_fields_are_discovered() {
         assert!(SECRET_FIELDS.contains("openshell.datamodel.v1.Provider.credentials"));
         assert!(!SECRET_FIELDS.contains("openshell.datamodel.v1.Provider.type"));

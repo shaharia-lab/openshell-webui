@@ -22,7 +22,16 @@ import {
 import { Input } from '@/components/ui/input'
 import type { ProviderProfile } from '@/gen/openshell'
 import type { Provider } from '@/gen/datamodel'
-import { configRowsSchema, envRowsSchema, mapToRows, nameSchema, rowsToMap } from '@/lib/validation'
+import {
+  configRowsSchema,
+  credentialRowsSchema,
+  envRowsSchema,
+  mapToRows,
+  nameSchema,
+  rowsToMap,
+} from '@/lib/validation'
+
+import { brokerOnlySubjectKeys, providerProfile } from './subject-credentials'
 
 /** <input type="datetime-local"> value for an RFC 3339 time, in local time. */
 function toLocalInput(iso?: string): string {
@@ -266,14 +275,16 @@ function CreateProviderForm({ gw, ws, onDone }: { gw: string; ws: string; onDone
 
 // ---------- update ----------
 
-const updateSchema = z.object({
-  existing: z.array(
-    z.object({ key: z.string(), value: z.string(), remove: z.boolean(), expires: z.string() }),
-  ),
-  added: envRowsSchema,
-  config: configRowsSchema,
-})
-type UpdateValues = z.infer<typeof updateSchema>
+/** Added keys may also be the broker-only subject credentials of the provider's profile. */
+const updateSchemaFor = (subjects: ReadonlySet<string>) =>
+  z.object({
+    existing: z.array(
+      z.object({ key: z.string(), value: z.string(), remove: z.boolean(), expires: z.string() }),
+    ),
+    added: credentialRowsSchema(subjects),
+    config: configRowsSchema,
+  })
+type UpdateValues = z.infer<ReturnType<typeof updateSchemaFor>>
 
 interface UpdateProviderDialogProps {
   gw: string
@@ -315,8 +326,19 @@ function UpdateProviderForm({
     success: (r) =>
       `Provider ${name} updated${r.target_receipts?.length ? ` for ${r.target_receipts.length} sandbox(es)` : ''}.`,
   })
+  // The gateway validates against the provider's own workspace's profiles.
+  // Errors and another workspace's placeholder data resolve no profile, so
+  // only environment variable names are accepted then.
+  const profiles = useProfiles(gw, ws)
+  const listed =
+    profiles.isSuccess && !profiles.isPlaceholderData ? profiles.data?.profiles : undefined
+  const subjects = useMemo(
+    () => brokerOnlySubjectKeys(providerProfile(listed, provider)),
+    [listed, provider],
+  )
+  const schema = useMemo(() => updateSchemaFor(subjects), [subjects])
   const { control, handleSubmit, setError } = useForm<UpdateValues>({
-    resolver: zodResolver(updateSchema),
+    resolver: zodResolver(schema),
     defaultValues: {
       existing: keys.map((key) => ({
         key,
@@ -450,6 +472,12 @@ function UpdateProviderForm({
         )}
         <FieldSet>
           <FieldLegend variant="label">Add credentials</FieldLegend>
+          {subjects.size > 0 && (
+            <FieldDescription>
+              Environment variable names, or a subject credential of the profile:{' '}
+              {[...subjects].sort().join(', ')}.
+            </FieldDescription>
+          )}
           <KeyValueEditor
             control={control}
             name="added"
