@@ -116,8 +116,14 @@ impl Registry {
     }
 }
 
-fn is_gateway_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+/// A gateway name the CLI accepts: `[A-Za-z0-9._-]{1,64}`, not `.` or `..`.
+/// Shared by the registry reader and writer.
+pub fn is_gateway_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s != "."
+        && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 fn load(dir: &Path) -> Result<Gateway, Box<dyn std::error::Error>> {
@@ -186,5 +192,18 @@ mod tests {
         assert!(reg.list().unwrap().is_empty());
         assert_eq!(reg.get("nope").unwrap_err().status, axum::http::StatusCode::NOT_FOUND);
         assert_eq!(reg.get("../x").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn dot_names_are_invalid() {
+        assert!(!is_gateway_name("."));
+        assert!(!is_gateway_name(".."));
+        assert!(is_gateway_name("gw-1.local_2"));
+        assert!(is_gateway_name("..a"));
+        assert!(!is_gateway_name(&"a".repeat(65)));
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path());
+        assert_eq!(reg.get("..").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(reg.get(".").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
     }
 }

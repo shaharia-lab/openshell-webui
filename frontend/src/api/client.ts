@@ -1,6 +1,15 @@
 import { ApiError } from './errors'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
-import type { About, AuditLog, Container, FileListing, Gateway, GatewayLog, Session } from './types'
+import type {
+  About,
+  AuditLog,
+  Container,
+  FileListing,
+  Gateway,
+  GatewayLog,
+  OAuthFlowState,
+  Session,
+} from './types'
 import type { SandboxPolicy } from '@/gen/sandbox'
 import type { ProviderProfile } from '@/gen/openshell'
 
@@ -23,9 +32,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new ApiError(`Unexpected response (${res.status} ${res.statusText})`, res.status)
   }
-  const err = body as { error?: string; code?: string } | null
+  const err = body as { error?: string; code?: string; reason?: string } | null
   if (!res.ok || (err && typeof err === 'object' && 'error' in err && err.error)) {
-    throw new ApiError(err?.error || res.statusText, res.status, err?.code)
+    throw new ApiError(err?.error || res.statusText, res.status, err?.code, err?.reason)
   }
   return body as T
 }
@@ -75,6 +84,47 @@ async function send<T>(
 
 const post = <T>(url: string, body: unknown) => send<T>('POST', url, body ?? {})
 
+// ---------- OAuth flows ----------
+
+const FLOW_STATUSES: readonly string[] = [
+  'pending',
+  'completing',
+  'succeeded',
+  'failed',
+  'expired',
+  'cancelled',
+] satisfies OAuthFlowState['status'][]
+
+/**
+ * One poll of a browser sign-in. Uses fetch directly: a failed flow carries
+ * an `error` field, which `request()` would throw on. An unknown (or
+ * forgotten) flow is a 404 and reads as expired. `signal` aborts the request.
+ */
+async function oauthFlow(id: string, signal?: AbortSignal): Promise<OAuthFlowState> {
+  const res = await fetch(`/api/oauth/flows/${encodeURIComponent(id)}`, { signal })
+  if (res.status === 404) return { status: 'expired' }
+  let body: unknown
+  try {
+    body = await res.json()
+  } catch {
+    throw new ApiError(`Unexpected response (${res.status} ${res.statusText})`, res.status)
+  }
+  const b = (body ?? {}) as { status?: unknown; error?: unknown }
+  if (!res.ok) {
+    throw new ApiError(typeof b.error === 'string' ? b.error : res.statusText, res.status)
+  }
+  if (typeof b.status !== 'string' || !FLOW_STATUSES.includes(b.status)) {
+    throw new ApiError('Unexpected sign-in status', res.status)
+  }
+  if (b.error !== undefined && typeof b.error !== 'string') {
+    throw new ApiError('Unexpected sign-in status', res.status)
+  }
+  return {
+    status: b.status as OAuthFlowState['status'],
+    ...(typeof b.error === 'string' ? { error: b.error } : {}),
+  }
+}
+
 // ---------- endpoints ----------
 
 const gwBase = (gw: string) => `/api/gw/${encodeURIComponent(gw)}`
@@ -83,6 +133,7 @@ const sandboxBase = (gw: string, sandbox: string) =>
 
 export const api = {
   session: () => getSession(),
+  oauthFlow,
   gateways: () => request<Gateway[]>('/api/gateways'),
   about: () => request<About>('/api/about'),
 

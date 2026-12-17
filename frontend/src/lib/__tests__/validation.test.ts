@@ -31,3 +31,25 @@ describe('validation', () => {
     ).toEqual({ A: 'x' })
   })
 })
+
+describe('rowsToMap', () => {
+  it('rowsToMap keeps special keys as own properties', () => {
+    const m = rowsToMap([
+      { key: '__proto__', value: 'a' },
+      { key: 'constructor', value: 'b' },
+    ])
+    expect(Object.keys(m)).toEqual(['__proto__', 'constructor'])
+    expect(Object.getPrototypeOf(m)).toBe(Object.prototype) // not replaced
+    expect(JSON.stringify(m)).toBe('{"__proto__":"a","constructor":"b"}')
+    expect(Object.keys({ ...m })).toEqual(['__proto__', 'constructor'])
+  })
+  it('rowsToMap trims keys, skips blanks, and keeps the last duplicate', () => {
+    expect(
+      rowsToMap([
+        { key: ' A ', value: ' x ' },
+        { key: '', value: 'y' },
+        { key: 'A', value: 'z' },
+      ]),
+    ).toEqual({ A: 'z' })
+  })
+})

@@ -109,6 +109,58 @@ export namespace PolicySource {
   export type POLICY_SOURCE_GLOBAL = typeof PolicySource.POLICY_SOURCE_GLOBAL;
 }
 
+/** Operator authority over the bindings in a supervisor middleware manifest. */
+export const SupervisorMiddlewareBindingPolicy = {
+  /** SUPERVISOR_MIDDLEWARE_BINDING_POLICY_UNSPECIFIED - Older gateways omit this field, which selects dynamic discovery. */
+  SUPERVISOR_MIDDLEWARE_BINDING_POLICY_UNSPECIFIED: "SUPERVISOR_MIDDLEWARE_BINDING_POLICY_UNSPECIFIED",
+  /** SUPERVISOR_MIDDLEWARE_BINDING_POLICY_DYNAMIC - Accept all supported bindings in the manifest. */
+  SUPERVISOR_MIDDLEWARE_BINDING_POLICY_DYNAMIC: "SUPERVISOR_MIDDLEWARE_BINDING_POLICY_DYNAMIC",
+  /** SUPERVISOR_MIDDLEWARE_BINDING_POLICY_ALLOWLIST - Require and enable the listed bindings; ignore other supported bindings. */
+  SUPERVISOR_MIDDLEWARE_BINDING_POLICY_ALLOWLIST: "SUPERVISOR_MIDDLEWARE_BINDING_POLICY_ALLOWLIST",
+  /** SUPERVISOR_MIDDLEWARE_BINDING_POLICY_EXACT - Require the listed bindings and reject additional bindings. */
+  SUPERVISOR_MIDDLEWARE_BINDING_POLICY_EXACT: "SUPERVISOR_MIDDLEWARE_BINDING_POLICY_EXACT",
+} as const;
+
+export type SupervisorMiddlewareBindingPolicy =
+  typeof SupervisorMiddlewareBindingPolicy[keyof typeof SupervisorMiddlewareBindingPolicy];
+
+export namespace SupervisorMiddlewareBindingPolicy {
+  export type SUPERVISOR_MIDDLEWARE_BINDING_POLICY_UNSPECIFIED =
+    typeof SupervisorMiddlewareBindingPolicy.SUPERVISOR_MIDDLEWARE_BINDING_POLICY_UNSPECIFIED;
+  export type SUPERVISOR_MIDDLEWARE_BINDING_POLICY_DYNAMIC =
+    typeof SupervisorMiddlewareBindingPolicy.SUPERVISOR_MIDDLEWARE_BINDING_POLICY_DYNAMIC;
+  export type SUPERVISOR_MIDDLEWARE_BINDING_POLICY_ALLOWLIST =
+    typeof SupervisorMiddlewareBindingPolicy.SUPERVISOR_MIDDLEWARE_BINDING_POLICY_ALLOWLIST;
+  export type SUPERVISOR_MIDDLEWARE_BINDING_POLICY_EXACT =
+    typeof SupervisorMiddlewareBindingPolicy.SUPERVISOR_MIDDLEWARE_BINDING_POLICY_EXACT;
+}
+
+/**
+ * An operation/phase pair that the platform can authorize. These identify
+ * platform capabilities, not service-owned binding names.
+ */
+export const SupervisorMiddlewareBinding = {
+  SUPERVISOR_MIDDLEWARE_BINDING_UNSPECIFIED: "SUPERVISOR_MIDDLEWARE_BINDING_UNSPECIFIED",
+  SUPERVISOR_MIDDLEWARE_BINDING_HTTP_REQUEST_PRE_CREDENTIALS:
+    "SUPERVISOR_MIDDLEWARE_BINDING_HTTP_REQUEST_PRE_CREDENTIALS",
+  SUPERVISOR_MIDDLEWARE_BINDING_HTTP_RESPONSE_PRE_RETURN: "SUPERVISOR_MIDDLEWARE_BINDING_HTTP_RESPONSE_PRE_RETURN",
+  SUPERVISOR_MIDDLEWARE_BINDING_WEBSOCKET_MESSAGE_PRE_CREDENTIALS:
+    "SUPERVISOR_MIDDLEWARE_BINDING_WEBSOCKET_MESSAGE_PRE_CREDENTIALS",
+} as const;
+
+export type SupervisorMiddlewareBinding = typeof SupervisorMiddlewareBinding[keyof typeof SupervisorMiddlewareBinding];
+
+export namespace SupervisorMiddlewareBinding {
+  export type SUPERVISOR_MIDDLEWARE_BINDING_UNSPECIFIED =
+    typeof SupervisorMiddlewareBinding.SUPERVISOR_MIDDLEWARE_BINDING_UNSPECIFIED;
+  export type SUPERVISOR_MIDDLEWARE_BINDING_HTTP_REQUEST_PRE_CREDENTIALS =
+    typeof SupervisorMiddlewareBinding.SUPERVISOR_MIDDLEWARE_BINDING_HTTP_REQUEST_PRE_CREDENTIALS;
+  export type SUPERVISOR_MIDDLEWARE_BINDING_HTTP_RESPONSE_PRE_RETURN =
+    typeof SupervisorMiddlewareBinding.SUPERVISOR_MIDDLEWARE_BINDING_HTTP_RESPONSE_PRE_RETURN;
+  export type SUPERVISOR_MIDDLEWARE_BINDING_WEBSOCKET_MESSAGE_PRE_CREDENTIALS =
+    typeof SupervisorMiddlewareBinding.SUPERVISOR_MIDDLEWARE_BINDING_WEBSOCKET_MESSAGE_PRE_CREDENTIALS;
+}
+
 /** Sandbox security policy configuration. */
 export interface SandboxPolicy {
   /** Policy version. */
@@ -136,7 +188,48 @@ export interface SandboxPolicy {
    * policy-local names. At most 10 configs are accepted, and at most 10 stages
    * can be selected per request.
    */
-  network_middlewares?: { [key: string]: NetworkMiddlewareConfig } | undefined;
+  network_middlewares?:
+    | { [key: string]: NetworkMiddlewareConfig }
+    | undefined;
+  /**
+   * Raw Cedar policy source (.cedar syntax, against the canonical schema
+   * published by the openshell-policy-cedar-schema crate). When present,
+   * this sandbox's network, per-request, and filesystem decisions come
+   * entirely from Cedar: Landlock grants are derived from the Cedar text
+   * (plus the supervisor's baseline paths), and `filesystem` is not used.
+   * `landlock.compatibility`, `process`, and `network_middlewares` are
+   * still honored through the policy API. The CLI accepts Cedar source only.
+   * Rejected at validation if
+   * `network_policies` or `filesystem` paths are also set.
+   * A sandbox cannot switch between Cedar and YAML after creation, and
+   * global policies must be YAML.
+   */
+  cedar_policy?:
+    | CedarPolicy
+    | undefined;
+  /**
+   * Gateway-managed, for Cedar policies only: the network rules of the
+   * sandbox's attached providers, keyed like provider-composed
+   * `network_policies` entries. They supply endpoint settings for credential
+   * injection (credential markers, rewrite options, request signing) on
+   * connections the Cedar policy allows, and never grant access themselves.
+   * Rejected in user-submitted policies.
+   */
+  provider_credential_rules?:
+    | { [key: string]: NetworkPolicyRule }
+    | undefined;
+  /**
+   * For Cedar policies only: endpoint settings that are configuration, not
+   * access control, supplied through the policy API. Each entry selects
+   * endpoints by `host` (exact or glob),
+   * `port`/`ports`, and an optional `path`, and may set only `tls`,
+   * `allow_encoded_slash`, `json_rpc_max_body_bytes`,
+   * `graphql_max_body_bytes`, `mcp` (`versions`, `strict_tool_names`),
+   * `persisted_queries`, and `graphql_persisted_queries`. The Cedar policy
+   * decides access and inspection; these settings apply to the connections
+   * and requests it inspects. Rejected when `cedar_policy` is absent.
+   */
+  endpoint_settings?: NetworkEndpoint[] | undefined;
 }
 
 export interface SandboxPolicy_NetworkPoliciesEntry {
@@ -147,6 +240,16 @@ export interface SandboxPolicy_NetworkPoliciesEntry {
 export interface SandboxPolicy_NetworkMiddlewaresEntry {
   key: string;
   value?: NetworkMiddlewareConfig | undefined;
+}
+
+export interface SandboxPolicy_ProviderCredentialRulesEntry {
+  key: string;
+  value?: NetworkPolicyRule | undefined;
+}
+
+/** Cedar-authored policy. Message presence selects Cedar even for empty source. */
+export interface CedarPolicy {
+  source?: string | undefined;
 }
 
 /** Filesystem access policy. */
@@ -439,7 +542,15 @@ export interface NetworkEndpoint {
    * It binds the provider record and complete profile policy, or the active
    * global policy, to this endpoint. User-authored values are ignored.
    */
-  token_grant_owner?: string | undefined;
+  token_grant_owner?:
+    | string
+    | undefined;
+  /** Send the inspected request's OpenShell receipt to this upstream. */
+  forward_request_id?:
+    | boolean
+    | undefined;
+  /** Send the supervisor request span's W3C trace context to this upstream. */
+  forward_trace_context?: boolean | undefined;
 }
 
 export interface NetworkEndpoint_GraphqlPersistedQueriesEntry {
@@ -650,7 +761,11 @@ export interface NetworkBinary {
 export interface GetSandboxConfigRequest {
   /** Workspace scope. Select one named workspace; authenticated sandbox callers may omit it during bootstrap. */
   workspace_scope?: WorkspaceSelector | undefined;
-  name?: string | undefined;
+  name?:
+    | string
+    | undefined;
+  /** Policy capabilities of sandbox-authenticated callers receiving config. */
+  supported_capabilities?: string[] | undefined;
 }
 
 /** Request to get gateway-global settings. */
@@ -713,12 +828,22 @@ export interface SandboxConfigSnapshot {
   provider_attachment_epoch?: string | undefined;
   configuration_instance_id?: string | undefined;
   configuration_error?: string | undefined;
-  settings_revision?: string | undefined;
+  settings_revision?:
+    | string
+    | undefined;
+  /** Explicit application ingress allowlist. Absent means no app routes. */
+  service_routes?: SandboxServiceRoute[] | undefined;
+  captured_labels?: { [key: string]: string } | undefined;
 }
 
 export interface SandboxConfigSnapshot_SettingsEntry {
   key: string;
   value?: EffectiveSetting | undefined;
+}
+
+export interface SandboxConfigSnapshot_CapturedLabelsEntry {
+  key: string;
+  value: string;
 }
 
 /**
@@ -821,11 +946,49 @@ export interface GetSandboxConfigResponse {
     | undefined;
   /** Monotonic revision of the sandbox-scoped settings row. */
   settings_revision?: string | undefined;
+  service_routes?:
+    | SandboxServiceRoute[]
+    | undefined;
+  /**
+   * Sandbox labels the gateway captures in OCSF records, which the
+   * supervisor records as tags of the sandbox container. Empty when it
+   * captures none.
+   */
+  captured_labels?: { [key: string]: string } | undefined;
 }
 
 export interface GetSandboxConfigResponse_SettingsEntry {
   key: string;
   value?: EffectiveSetting | undefined;
+}
+
+export interface GetSandboxConfigResponse_CapturedLabelsEntry {
+  key: string;
+  value: string;
+}
+
+/**
+ * Experimental: gateway-declared service installed by a supervisor; this does
+ * not grant access to arbitrary workload ports or assert application health.
+ */
+export interface SandboxServiceRoute {
+  endpoint_id?: string | undefined;
+  name?: string | undefined;
+  target_port?: number | undefined;
+  authorization_mode?: number | undefined;
+  resource_version?:
+    | string
+    | undefined;
+  /**
+   * Canonical application SNI/Host selected by the gateway's hostname format.
+   * Includes the application domain, without a scheme or port. An empty value
+   * from an older gateway retains readable workspace--sandbox[--service] routing.
+   */
+  application_hostname?:
+    | string
+    | undefined;
+  /** ServiceBackendHttpVersion from the public service declaration. */
+  backend_http_version?: number | undefined;
 }
 
 /**
@@ -876,5 +1039,20 @@ export interface SupervisorMiddlewareService {
    * no bearer credential; supervisors must not request one. Intended only for
    * trusted-network development deployments.
    */
-  allow_insecure_transport?: boolean | undefined;
+  allow_insecure_transport?:
+    | boolean
+    | undefined;
+  /**
+   * How the gateway and supervisor authorize the bindings returned by Describe.
+   * Absence preserves dynamic discovery. A supervisor predating this field
+   * cannot enforce a binding policy; upgrade supervisors before requiring one.
+   */
+  binding_policy?:
+    | SupervisorMiddlewareBindingPolicy
+    | undefined;
+  /**
+   * Operation/phase pairs required by an allowlist or exact policy. Every
+   * listed binding must be advertised, and only listed bindings may run.
+   */
+  bindings?: SupervisorMiddlewareBinding[] | undefined;
 }

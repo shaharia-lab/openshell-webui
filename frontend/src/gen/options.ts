@@ -38,5 +38,14 @@ export interface AuthorizationRule {
     | string
     | undefined;
   /** Required OIDC scope on the bearer path (e.g. "sandbox:read"). */
-  scope?: string | undefined;
+  scope?:
+    | string
+    | undefined;
+  /**
+   * API Activity the gateway records for each call by a user or operator:
+   * "create", "update", "delete", "other", or "read". A method with a
+   * "*:write" scope must declare one of the first four; "read" marks a read
+   * that returns secret values.
+   */
+  audit?: string | undefined;
 }

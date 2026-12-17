@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react'
 import { Link } from 'react-router'
 
 import { ExposeServiceDialog } from './expose-service-dialog'
-import { ServiceUrl } from './service-url'
+import { ServiceUrls } from './service-url'
 import { useDeleteService } from './use-delete-service'
 import { useSandboxes, useServices } from '@/api/queries'
 import { columnsFor } from '@/components/common/columns'
@@ -69,7 +69,7 @@ export default function ServicesPage() {
       col.accessor((s) => s.url ?? '', {
         id: 'url',
         header: 'URL',
-        cell: ({ getValue }) => <ServiceUrl url={getValue()} />,
+        cell: ({ row }) => <ServiceUrls service={row.original} />,
       }),
       col.accessor(
         (s) => enumLabel(s.endpoint?.authorization_mode, 'SERVICE_AUTHORIZATION_MODE_'),
