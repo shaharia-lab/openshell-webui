@@ -16,6 +16,7 @@ use super::proto_json::ProtoJson;
 use crate::{
     error::{ApiError, ApiResult},
     gateway::Gateway,
+    ssh_config,
     state::AppState,
     validate,
     workspace::Workspace,
@@ -33,11 +34,51 @@ pub fn routes() -> Router<AppState> {
         .route("/api/gw/{gw}/profiles", list("ListProviderProfiles", "profiles", true))
         .route("/api/gw/{gw}/services", list("ListServices", "services", true))
         .route("/api/gw/{gw}/templates", list("ListSandboxTemplates", "templates", true))
+        .route("/api/gw/{gw}/secrets", named_list("ListSecrets", "secrets"))
+        .route("/api/gw/{gw}/secrets/{name}", named_get("GetSecret"))
         .route("/api/gw/{gw}/sandboxes/{name}", sandbox_get("GetSandbox", "name"))
         .route("/api/gw/{gw}/sandboxes/{name}/policy", sandbox_get("GetSandboxPolicyStatus", "sandbox"))
         .route("/api/gw/{gw}/sandboxes/{name}/effective-policy", get(effective_policy))
         .route("/api/gw/{gw}/sandboxes/{name}/policy-history", get(policy_history))
         .route("/api/gw/{gw}/sandboxes/{name}/logs", get(logs))
+        .route("/api/gw/{gw}/sandboxes/{name}/ssh-config", get(ssh_config))
+}
+
+const SSH_CONFIG_NEEDS_WORKSPACE: &str = "ssh-config needs the sandbox's workspace";
+const SSH_CONFIG_UNUSABLE_PATH: &str =
+    "the OpenShell config path cannot be used in an SSH config: it contains '\"', '\\', \"${\" or a newline";
+const SSH_CONFIG_UNUSABLE_EXE: &str =
+    "the path of the openshell CLI cannot be used in an SSH config: it contains \"\\'\" or a newline";
+
+/// The CLI's `sandbox ssh-config` block. Makes no gateway call: the
+/// workspace is the one the browser's route names, as the CLI uses its
+/// `--workspace` as given.
+async fn ssh_config(
+    State(s): State<AppState>,
+    Path((gw, name)): Path<(String, String)>,
+    Query(q): Query<ScopeQuery>,
+) -> ApiResult<Json<Value>> {
+    let name = sandbox_name(&name)?;
+    let workspace = match q.workspace()? {
+        Workspace::Named(ws) => ws,
+        Workspace::All => return Err(ApiError::bad_request(SSH_CONFIG_NEEDS_WORKSPACE)),
+    };
+    let gateway = s.gateways.registry().get(&gw)?;
+    // `which` stats PATH entries: blocking file access.
+    let exe = tokio::task::spawn_blocking(|| crate::local::command::which("openshell")).await.ok().flatten();
+    let cli_found = exe.is_some();
+    let exe = exe.map_or_else(|| "openshell".to_owned(), |p| p.display().to_string());
+    let text = ssh_config::render(&exe, s.gateways.registry().dir(), &gateway.name, name, &workspace).map_err(|e| {
+        ApiError::internal(match e {
+            ssh_config::Error::UnusablePath => SSH_CONFIG_UNUSABLE_PATH,
+            ssh_config::Error::UnusableExe => SSH_CONFIG_UNUSABLE_EXE,
+        })
+    })?;
+    Ok(Json(json!({
+        "text": text,
+        "cli_found": cli_found,
+        "cli_command": ssh_config::cli_command(&gateway.name, &workspace, name),
+    })))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -49,7 +90,19 @@ impl ScopeQuery {
     pub fn workspace(&self) -> Result<Workspace, ApiError> {
         Workspace::parse(self.workspace.as_deref())
     }
+
+    /// The workspace for resources that exist per workspace only (secrets):
+    /// `?workspace=*` is refused.
+    pub fn named_workspace(&self) -> Result<Workspace, ApiError> {
+        match self.workspace()? {
+            Workspace::All => Err(ApiError::bad_request(NAMED_WORKSPACE_ONLY)),
+            named => Ok(named),
+        }
+    }
 }
+
+/// The error for `?workspace=*` on per-workspace resources (secret reads and writes).
+pub const NAMED_WORKSPACE_ONLY: &str = "pick one workspace: secrets are per workspace";
 
 /// Validates the `{name}` path segment of sandbox routes.
 pub fn sandbox_name(name: &str) -> Result<&str, ApiError> {
@@ -73,6 +126,27 @@ fn list(method: &'static str, items: &'static str, scoped: bool) -> MethodRouter
         let request = if scoped { json!({ "workspace_scope": q.workspace()?.selector() }) } else { json!({}) };
         s.gateways.list_all(&gw, method, request, items).await.map(ProtoJson)
     })
+}
+
+/// A paginated list in one named workspace (never `?workspace=*`).
+fn named_list(method: &'static str, items: &'static str) -> MethodRouter<AppState> {
+    get(move |State(s): State<AppState>, Path(gw): Path<String>, Query(q): Query<ScopeQuery>| async move {
+        let request = json!({ "workspace_scope": q.named_workspace()?.selector() });
+        s.gateways.list_all(&gw, method, request, items).await.map(ProtoJson)
+    })
+}
+
+/// A method that takes `name` from the path, in one named workspace.
+fn named_get(method: &'static str) -> MethodRouter<AppState> {
+    get(
+        move |State(s): State<AppState>, Path((gw, name)): Path<(String, String)>, Query(q): Query<ScopeQuery>| async move {
+            if !validate::is_name(&name) {
+                return Err(ApiError::bad_request("invalid name"));
+            }
+            let request = json!({ "name": name, "workspace_scope": q.named_workspace()?.selector() });
+            s.gateways.call_json(&gw, method, request).await.map(ProtoJson)
+        },
+    )
 }
 
 /// A method that takes the sandbox name (in `name_field`) and a workspace.
@@ -200,6 +274,14 @@ async fn logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_workspace_rejects_all_workspaces() {
+        let q = |w: Option<&str>| ScopeQuery { workspace: w.map(Into::into) };
+        assert!(q(Some("*")).named_workspace().is_err());
+        assert_eq!(q(None).named_workspace().unwrap(), Workspace::Named("default".into()));
+        assert_eq!(q(Some("team")).named_workspace().unwrap(), Workspace::Named("team".into()));
+    }
 
     #[test]
     fn log_filter_validation() {

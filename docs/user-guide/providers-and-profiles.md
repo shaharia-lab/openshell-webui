@@ -93,9 +93,45 @@ refresh**, **Last refresh**, and any **Last error**, **Failure** or **Recovery**
 | Trash icon | Stops refreshing: deletes the refresh material; the current value stays until it expires | `openshell provider refresh delete` |
 
 Strategies offered: **OAuth2 refresh token**, **OAuth2 client credentials**, **Google service
-account JWT**, **AWS STS assume role**, **External updater** and **Static (no refresh)**.
+account JWT**, **AWS STS assume role**, **GitHub App installation**, **External updater** and
+**Static (no refresh)**.
 Material names depend on the strategy and profile, for example `refresh_token`, `client_id`
-or `role_arn`. Material values are stored as secrets.
+or `role_arn`. Material values are stored as secrets. They are write-only: the form clears them
+after every attempt, and an error never quotes them.
+
+**Material from workspace secrets** takes material from a [workspace secret](secrets.md)
+instead of a typed value: add a row, enter the material key and pick a secret. The gateway then
+reads the value from the secret at each refresh, so replacing the secret's value updates the
+provider from its next refresh.
+
+- Only secrets of the provider's workspace that have allowed refresh endpoints are listed.
+  Reveal-only secrets are not. If none qualifies, the form links to the **Secrets** page.
+- When the WebUI knows the token endpoint the gateway will check, secrets whose allowed
+  endpoints do not include it are shown disabled: "Not allowed for <url>". It follows the
+  gateway's rule for the chosen strategy:
+  - OAuth2 refresh token and client credentials: a typed `tenant_id` material selects
+    `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`; otherwise the token URL of
+    the provider's own profile for this credential.
+  - Google service account: the profile's token URL, or `https://oauth2.googleapis.com/token`
+    when it declares none.
+  - A `token_url` material key does not change the endpoint.
+
+  In every other case (GitHub App installations, AWS STS, a templated or missing URL, a
+  `tenant_id` taken from a secret, a profile the WebUI cannot read or could not reload) every
+  listed secret can be picked and the gateway decides.
+- If the secret list cannot be loaded (for example after you lose access), no secret is
+  offered, not even ones listed before.
+- **Save** checks the picked secrets again: a secret that was deleted, lost its allowed
+  endpoints, or is not allowed for the endpoint known now is refused on its row before
+  anything is sent. While the secret list cannot be loaded, every picked secret is refused on
+  its row: "The secret list could not be loaded, so <name> cannot be checked." Remove the row
+  or try again later.
+- Each material key comes from one source: "A material key comes from either a value or a
+  secret, not both" and "Each secret-backed material key can appear once" are refused in the
+  form.
+- On a gateway without workspace secrets the section says so; typed material still works.
+
+CLI equivalent: `openshell provider refresh configure … --material-secret KEY=SECRET`.
 
 If no credential refreshes, the panel says so. Static credentials stay as entered until you
 update them.

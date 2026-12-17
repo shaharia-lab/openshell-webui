@@ -72,6 +72,9 @@ user cannot read it. Fix the permissions or run the WebUI as the CLI user.
 A **Health** badge other than **Healthy** (for example **Degraded**) comes from the gateway
 itself. Check the gateway's own log (**Gateway** > **Service log** for a local gateway).
 
+To check every registered gateway at once, open
+[Diagnostics](workspaces-and-gateway.md#diagnostics).
+
 ### OIDC token expired or missing
 
 **Symptom:** calls fail with one of these:
@@ -86,6 +89,9 @@ itself. Check the gateway's own log (**Gateway** > **Service log** for a local g
 **Fix:** run any CLI command against that gateway, such as `openshell status`, or run
 `openshell gateway login <name>`. The WebUI re-reads the token on every call, so you do not
 need to restart it.
+
+[Diagnostics](workspaces-and-gateway.md#diagnostics) shows each OIDC gateway's token state
+(**Missing**, **Expired**, **Token file unreadable**, ...) without calling the gateway with it.
 
 ### mTLS client certificate not found (Docker)
 
@@ -259,6 +265,9 @@ Everything else works without it.
 If the error is from Docker itself, for example `Cannot connect to the Docker daemon`, the
 WebUI uses `DOCKER_HOST`, or the one in `~/.config/openshell/gateway.env`. Check that it points
 to the engine the gateway uses.
+
+[Diagnostics](workspaces-and-gateway.md#diagnostics) shows whether the WebUI can reach Docker,
+the engine version, and the `DOCKER_HOST` it uses.
 
 ### The gateway log is empty or unavailable
 

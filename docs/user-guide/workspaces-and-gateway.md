@@ -133,6 +133,41 @@ credentials or request bodies. The file path shows at the right of the toolbar. 
 > The audit log only records actions taken through this WebUI. Changes made with the CLI or
 > by other clients do not appear here.
 
+## Diagnostics
+
+**Diagnostics** checks what the WebUI needs, for every registered gateway at once. Open it with
+the **Diagnostics** button at the top of the **Gateway** page, or search for "Diagnostics" in
+the command palette (Ctrl+K or ⌘K). It runs when the page opens and when you click
+**Refresh**. It never refreshes by itself.
+
+| Section | Shows |
+|---|---|
+| **Docker** | **Docker**: **ok** and the engine version, or the reason Docker cannot be used. **DOCKER_HOST**: the engine the WebUI's `docker` CLI talks to, or **(not set, using default socket)**. Only the scheme, host and port, or the socket path, are shown; any other form shows as **(set to a value the WebUI does not show)** |
+| **Gateways** | For each gateway: **Name**, **Auth mode**, **Health** (**ok**, or **error** and why), **Latency** and **OIDC token** |
+
+Each check has its own 5 second limit, so a gateway that hangs shows **timed out** without
+holding up the others. **Health** works even when an OIDC token is missing or expired, because
+a gateway answers health checks without sign-in.
+
+**OIDC token** shows **—** for gateways that do not use OIDC. Otherwise it shows one of these:
+
+| Value | Meaning |
+|---|---|
+| **Expires** *in …* or **No expiry** | The token is usable |
+| **Expired** | The token has expired. The CLI refreshes it on its next command |
+| **Missing** | No token file. Sign in with the CLI |
+| **No access token** | The token file has no access token |
+| **Token file unreadable** | The file is not valid JSON, is too large, or is a symbolic link |
+
+When a token is not usable, or the CLI has asked for a new browser sign-in, the cell also shows
+the command to run: `openshell gateway login <name>`. The page never shows the token.
+
+Docker errors are fixed texts, such as `docker CLI not found on the WebUI's PATH` or
+`docker info failed (exit status 1)`. Docker's own error output is not shown, because it can
+contain host names, user names and paths. Run `docker info` in a terminal to see it.
+
+CLI equivalent: `openshell doctor check`, then `openshell status` for each gateway.
+
 ## Related
 
 - [Concepts](concepts.md)

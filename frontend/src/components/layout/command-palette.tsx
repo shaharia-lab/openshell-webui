@@ -9,6 +9,7 @@ import {
   SearchIcon,
   ServerIcon,
   SquareTerminalIcon,
+  StethoscopeIcon,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router'
@@ -157,6 +158,13 @@ export function CommandPalette() {
               <CommandItem value="refresh reload" onSelect={run(() => void qc.invalidateQueries())}>
                 <RefreshCwIcon />
                 Refresh now
+              </CommandItem>
+              <CommandItem
+                value="diagnostics doctor health check docker token"
+                onSelect={run(() => navigate('/diagnostics'))}
+              >
+                <StethoscopeIcon />
+                Diagnostics
               </CommandItem>
             </CommandGroup>
             <CommandGroup heading="Workspace">

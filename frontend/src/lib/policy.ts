@@ -1,7 +1,9 @@
 import { stringify } from 'yaml'
 
-import type { PolicyMergeOperation } from '@/gen/openshell'
+import { isUnimplemented } from '@/api/errors'
+import type { GetSandboxPolicyStatusResponse, PolicyMergeOperation } from '@/gen/openshell'
 import type {
+  GetSandboxConfigResponse,
   NetworkAccessPreset,
   NetworkEndpoint,
   NetworkPolicyRule,
@@ -250,13 +252,69 @@ export function splitPolicyRules(policy?: SandboxPolicy): {
   return { rows, advanced }
 }
 
-/** Drops the rules the gateway adds for attached providers. */
+/**
+ * Drops the rules the gateway adds for attached providers (`_provider_*`
+ * network rules and `provider_credential_rules`). Never touches `cedar_policy`.
+ */
 export function withoutProviderRules(policy: SandboxPolicy = {}): SandboxPolicy {
   const copy = structuredClone(policy)
   for (const k of Object.keys(copy.network_policies ?? {})) {
     if (isProviderRule(k)) delete copy.network_policies![k]
   }
+  delete copy.provider_credential_rules
   return copy
+}
+
+/** Shown wherever the WebUI refuses to edit a Cedar policy. */
+export const CEDAR_POLICY_NOTICE =
+  'This sandbox uses a Cedar policy; view and edit it with the OpenShell CLI'
+
+/** A policy is Cedar when `cedar_policy` is present, even with empty source. */
+export const isCedarPolicy = (policy?: SandboxPolicy): boolean => policy?.cedar_policy !== undefined
+
+export type PolicyKind = 'loading' | 'error' | 'yaml' | 'cedar'
+
+/** The parts of a query result `policyKind` reads (a TanStack query result satisfies it). */
+export interface QueryState<T> {
+  data?: T
+  isPending: boolean
+  isError: boolean
+  error?: unknown
+}
+
+/** A policy body is present: a JSON object (an empty policy is `{}`). */
+const hasPolicyBody = (policy: unknown): boolean =>
+  typeof policy === 'object' && policy !== null && !Array.isArray(policy)
+
+/** The policy sources GetSandboxConfig sets for a policy it serves. */
+const KNOWN_POLICY_SOURCES: readonly string[] = ['POLICY_SOURCE_SANDBOX', 'POLICY_SOURCE_GLOBAL']
+
+/**
+ * What kind of policy a sandbox has, from its policy status and its
+ * effective policy. Fails closed: `yaml` (the only kind that allows rule
+ * edits) only once both answers settled without Cedar and positively show a
+ * policy: the effective policy carries a policy body and a known
+ * `policy_source` (GetSandboxConfig always sets both), or, when the
+ * effective policy is `Unimplemented` (an older gateway), the policy status
+ * carries a policy body. A settled answer without them counts as `error`.
+ */
+export function policyKind(
+  status: QueryState<GetSandboxPolicyStatusResponse>,
+  effective: QueryState<GetSandboxConfigResponse>,
+): PolicyKind {
+  if (isCedarPolicy(status.data?.revision?.policy) || isCedarPolicy(effective.data?.policy)) {
+    return 'cedar'
+  }
+  if (status.isPending || effective.isPending) return 'loading'
+  if (status.isError) return 'error'
+  if (effective.isError) {
+    if (!isUnimplemented(effective.error)) return 'error'
+    return hasPolicyBody(status.data?.revision?.policy) ? 'yaml' : 'error'
+  }
+  const e = effective.data
+  const confirmed =
+    hasPolicyBody(e?.policy) && KNOWN_POLICY_SOURCES.includes(e?.policy_source ?? '')
+  return confirmed ? 'yaml' : 'error'
 }
 
 const cliEnum = (v: string | undefined, prefix: string) =>

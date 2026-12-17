@@ -3,6 +3,7 @@
 //! `active_gateway` file (or `$OPENSHELL_GATEWAY`).
 
 use std::{
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
@@ -66,11 +67,7 @@ impl Registry {
     /// The registry the CLI uses: `$XDG_CONFIG_HOME/openshell`, by default
     /// `~/.config/openshell`.
     pub fn from_env() -> Self {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
-            .unwrap_or_else(|| PathBuf::from(".config"));
-        Self::new(base.join("openshell"))
+        Self::new(config_base(std::env::var_os("XDG_CONFIG_HOME"), std::env::home_dir()))
     }
 
     pub fn dir(&self) -> &Path {
@@ -116,8 +113,24 @@ impl Registry {
     }
 }
 
-fn is_gateway_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+/// `$XDG_CONFIG_HOME/openshell`, else `~/.config/openshell`. An empty
+/// `XDG_CONFIG_HOME` counts as unset, as it does for the CLI.
+fn config_base(xdg: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
+    xdg.filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("openshell")
+}
+
+/// A gateway name the CLI accepts: `[A-Za-z0-9._-]{1,64}`, not `.` or `..`.
+/// Shared by the registry reader and writer.
+pub fn is_gateway_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s != "."
+        && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 fn load(dir: &Path) -> Result<Gateway, Box<dyn std::error::Error>> {
@@ -186,5 +199,26 @@ mod tests {
         assert!(reg.list().unwrap().is_empty());
         assert_eq!(reg.get("nope").unwrap_err().status, axum::http::StatusCode::NOT_FOUND);
         assert_eq!(reg.get("../x").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn config_base_treats_empty_xdg_as_unset() {
+        let home = Some(PathBuf::from("/h"));
+        assert_eq!(config_base(Some("".into()), home.clone()), Path::new("/h/.config/openshell"));
+        assert_eq!(config_base(None, home.clone()), Path::new("/h/.config/openshell"));
+        assert_eq!(config_base(Some("/x".into()), home), Path::new("/x/openshell"));
+    }
+
+    #[test]
+    fn dot_names_are_invalid() {
+        assert!(!is_gateway_name("."));
+        assert!(!is_gateway_name(".."));
+        assert!(is_gateway_name("gw-1.local_2"));
+        assert!(is_gateway_name("..a"));
+        assert!(!is_gateway_name(&"a".repeat(65)));
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path());
+        assert_eq!(reg.get("..").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(reg.get(".").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
     }
 }

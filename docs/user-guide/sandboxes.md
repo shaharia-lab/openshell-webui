@@ -101,6 +101,12 @@ The toolbar applies to the whole policy:
   `openshell sandbox create --policy`) in the YAML editor. It is handled exactly like pasted
   YAML.
 
+The WebUI cannot copy, convert or create Cedar policies. Copying from a sandbox with a Cedar
+policy, reading Cedar YAML into the form and creating a sandbox with Cedar YAML all stop with
+**This sandbox uses a Cedar policy; view and edit it with the OpenShell CLI**, and nothing is
+sent. Use the OpenShell CLI for Cedar sandboxes. Copying, pasting and loading YAML policies work
+as before.
+
 #### Network access
 
 Each row has a **Binary path** (an absolute path such as `/usr/bin/curl`), a **Host and port**
@@ -248,6 +254,27 @@ CLI equivalent: `openshell sandbox provider attach`, `openshell sandbox provider
 
 The **Services** card lists the HTTP ports published for this sandbox, with their URLs.
 **Expose** adds one. See [Services](services.md).
+
+### SSH
+
+The **SSH** card shows an SSH config block for this sandbox. Copy it with **Copy SSH config**,
+append it to `~/.ssh/config`, then connect with `ssh openshell-<sandbox>.<workspace>`, for
+example `ssh openshell-demo.default`. Editors with remote SSH support can use the same host
+name.
+
+The block is the same text the CLI prints. It runs `openshell ssh-proxy` to reach the sandbox
+through the gateway, and trusts only the sandbox's own host key, which it keeps in
+`~/.config/openshell/known_hosts/<gateway>/`. Showing the block does not call the gateway, so
+it also works while the gateway is down.
+
+> [!NOTE]
+> The block names the `openshell` CLI and the config directory of the machine that runs the
+> WebUI. When the WebUI cannot find `openshell` on its `PATH`, for example in the WebUI's
+> Docker image, the card says so and shows the CLI command to run on the machine you run `ssh`
+> on instead, with **Copy command**. The card shows an error when either path contains
+> characters an SSH config cannot hold, such as a newline.
+
+CLI equivalent: `openshell sandbox ssh-config <name>`.
 
 ### Conditions and tool endpoints
 

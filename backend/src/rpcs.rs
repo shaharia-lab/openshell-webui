@@ -64,7 +64,20 @@ const ALLOWED: &[(&str, Access)] = &[
     ("ListWorkspaceMembers", Read),
     ("AddWorkspaceMember", Write),
     ("RemoveWorkspaceMember", Write),
+    // Workspace secrets (RevealSecret and SetSecretRefreshUse are operator-only; never allowlisted).
+    ("CreateSecret", Write),
+    ("UpdateSecret", Write),
+    ("DeleteSecret", Write),
 ];
+
+/// Methods on resources that exist per workspace only: refused with
+/// `?workspace=*` (secrets).
+const NAMED_WORKSPACE_ONLY: &[&str] = &["CreateSecret", "UpdateSecret", "DeleteSecret"];
+
+/// Whether `method` must target one named workspace.
+pub fn named_workspace_only(method: &str) -> bool {
+    NAMED_WORKSPACE_ONLY.contains(&method)
+}
 
 /// Methods that also act on platform profiles, shared by every workspace:
 /// called without a workspace scope (`?scope=platform`). The gateway allows
@@ -96,8 +109,16 @@ mod tests {
     #[test]
     fn every_allowlisted_method_exists_and_is_unary() {
         for (name, _) in ALLOWED {
-            let m = reflect::method(name).unwrap_or_else(|_| panic!("{name} is not a gateway method"));
+            let m = reflect::method(name).unwrap_or_else(|_| panic!("{name} is not a method of a gateway service"));
             assert!(!m.is_client_streaming() && !m.is_server_streaming(), "{name} is streaming");
+        }
+    }
+
+    #[test]
+    fn backend_only_methods_are_not_allowlisted() {
+        for name in ["CreateSshSession", "RevokeSshSession", "ForwardTcp", "Health"] {
+            assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
+            assert_eq!(lookup(name), None, "{name}");
         }
     }
 
@@ -109,8 +130,19 @@ mod tests {
             "ExchangeProviderSubjectToken",
             "GetSandboxProviderEnvironment",
             "GetProviderCredentials",
+            "RevealSecret",
+            "GetSandboxProviderAccessToken",
+            "InlineProviderRefreshSecrets",
+            "SetSecretRefreshUse",
         ] {
             assert_eq!(lookup(name), None, "{name}");
+        }
+        // Gateway methods that reveal or copy secret material; they must exist
+        // so a typo cannot make the check above vacuous.
+        for name in
+            ["RevealSecret", "GetSandboxProviderAccessToken", "InlineProviderRefreshSecrets", "SetSecretRefreshUse"]
+        {
+            assert!(reflect::method(name).is_ok(), "{name} is not a gateway method");
         }
         assert_eq!(lookup("DeleteSandbox"), Some(Write));
         for name in PLATFORM_SCOPED {
@@ -118,5 +150,17 @@ mod tests {
         }
         assert!(!platform_scoped("CreateSandbox"));
         assert_eq!(lookup("GetDraftPolicy"), Some(Read));
+    }
+
+    #[test]
+    fn secret_writes_are_allowlisted_and_named_only() {
+        for name in ["CreateSecret", "UpdateSecret", "DeleteSecret"] {
+            assert_eq!(lookup(name), Some(Write), "{name}");
+            assert!(named_workspace_only(name), "{name}");
+        }
+        // Reads go through the dedicated GET routes only.
+        assert_eq!(lookup("GetSecret"), None);
+        assert_eq!(lookup("ListSecrets"), None);
+        assert!(named_workspace_only("DeleteSecret") && !named_workspace_only("DeleteSandbox"));
     }
 }

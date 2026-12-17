@@ -70,6 +70,10 @@ export interface RpcMap {
   ListWorkspaceMembers: [Req<pb.ListWorkspaceMembersRequest>, pb.ListWorkspaceMembersResponse]
   AddWorkspaceMember: [Req<pb.AddWorkspaceMemberRequest>, pb.AddWorkspaceMemberResponse]
   RemoveWorkspaceMember: [Req<pb.RemoveWorkspaceMemberRequest>, pb.RemoveWorkspaceMemberResponse]
+  // Workspace secrets (reads go through GET /secrets routes)
+  CreateSecret: [Req<pb.CreateSecretRequest>, pb.SecretResponse]
+  UpdateSecret: [Req<pb.UpdateSecretRequest>, pb.SecretResponse]
+  DeleteSecret: [Req<pb.DeleteSecretRequest>, pb.DeleteSecretResponse]
 }
 
 export type RpcMethod = keyof RpcMap
