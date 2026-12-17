@@ -5,6 +5,7 @@ import { api } from './client'
 import { errorMessage } from './errors'
 import { qk } from './queries'
 import type { RpcMethod, RpcRequest, RpcResponse } from './rpc'
+import type { ForwardInfo, StartForwardBody } from './types'
 
 export interface RpcVars<M extends RpcMethod> {
   /** Workspace the call runs in. */
@@ -49,6 +50,42 @@ export function useRpc<M extends RpcMethod>(
     onSettled: () =>
       Promise.all([
         qc.invalidateQueries({ queryKey: qk.gw(gw) }),
+        qc.invalidateQueries({ queryKey: ['audit'] }),
+      ]),
+  })
+}
+
+export interface StartForwardVars {
+  gw: string
+  ws: string
+  sandbox: string
+  body: StartForwardBody
+}
+
+/** Starts a port forward. No error toast: the dialog shows the error inline. */
+export function useStartForward() {
+  const qc = useQueryClient()
+  return useMutation<ForwardInfo, Error, StartForwardVars>({
+    mutationFn: ({ gw, ws, sandbox, body }) => api.forwards.start(gw, ws, sandbox, body),
+    onSettled: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: qk.forwards }),
+        qc.invalidateQueries({ queryKey: ['audit'] }),
+      ]),
+  })
+}
+
+/** Stops a port forward, or removes an ended one, by id. */
+export function useStopForward() {
+  const qc = useQueryClient()
+  return useMutation<object, Error, string>({
+    mutationFn: (id) => api.forwards.stop(id),
+    onError: (err) => {
+      toast.error('Stopping the forward failed', { description: errorMessage(err) })
+    },
+    onSettled: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: qk.forwards }),
         qc.invalidateQueries({ queryKey: ['audit'] }),
       ]),
   })

@@ -3,6 +3,7 @@
 mod assets;
 mod calls;
 mod files;
+mod forwards;
 pub mod guard;
 mod local;
 mod proto_json;
@@ -38,6 +39,7 @@ pub fn router(state: AppState) -> Router {
         .merge(calls::routes())
         .merge(local::routes())
         .merge(files::routes())
+        .merge(forwards::routes())
         .merge(terminal::routes())
         .merge(watch::routes())
         .fallback(assets::fallback)

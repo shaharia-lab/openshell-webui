@@ -13,18 +13,20 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/lib.rs` | `bind` builds `AppState`; `serve` runs axum until Ctrl+C or SIGTERM |
 | `src/config.rs` | Command-line flags, each with an `OPENSHELL_UI_*` variable |
 | `src/state.rs` | `AppState`, the Host allowlist, the random CSRF token |
-| `src/error.rs` | `ApiError`, gRPC to HTTP status mapping |
+| `src/error.rs` | `ApiError`, gRPC to HTTP status mapping, `reason` from `google.rpc.ErrorInfo` (`KNOWN_REASONS`) |
 | `src/proto.rs` | Generated types and the embedded descriptor `POOL` |
 | `src/reflect.rs` | Method lookup, proto JSON in and out, filling `workspace_scope`, clearing `request_id` |
 | `src/redact.rs` | Masks `(openshell.options.v1.secret)` fields; detects echoed masks |
 | `src/rpcs.rs` | `ALLOWED`: the methods the browser may call, each `Read` or `Write` |
 | `src/audit.rs` | Append-only JSON-lines audit log |
+| `src/sensitive.rs` | `SANITIZED`: methods whose gateway error messages are replaced by fixed texts (`TEXTS`) in responses and the audit log |
 | `src/convert.rs` | CLI-style policy and provider-profile YAML or JSON to proto |
 | `src/workspace.rs` | The `?workspace=` value and its `WorkspaceSelector` |
 | `src/validate.rs` | Name regex, `since` durations, clamped integer query values |
 | `src/exec.rs` | Non-interactive exec over `ExecSandboxInteractive` with chunked stdin |
 | `src/sandbox_fs.rs` | Sandbox file operations on top of `exec` |
 | `src/files.rs` | `tail` of a local file |
+| `src/forward/` | Port forwarding: `mod.rs` targets, texts and limits; `conn.rs` one connection (`open_stream`, `relay`); `registry.rs` `Forwards` (listeners, health loop, stop, shutdown) |
 | `src/about.rs` | WebUI and CLI versions, cached latest-release check |
 | `src/gateway/registry.rs` | Reads the CLI gateway registry |
 | `src/gateway/client.rs` | Channel per gateway: mTLS, OIDC, plaintext; unary and server-streaming calls |
@@ -39,6 +41,7 @@ Stack: [axum](https://github.com/tokio-rs/axum) 0.8, [tonic](https://github.com/
 | `src/http/terminal.rs` | WebSocket terminal |
 | `src/http/files.rs` | File browser routes |
 | `src/http/local.rs` | Local containers and gateway log routes |
+| `src/http/forwards.rs` | Port-forward routes |
 | `src/http/proto_json.rs` | `ProtoJson`, the redacting response type |
 | `src/http/assets.rs` | Embedded frontend and SPA fallback |
 
@@ -73,6 +76,9 @@ Verified against the `routes()` functions merged in `backend/src/http/mod.rs`. S
 | `GET /api/audit?n=` | `calls.rs` | Last audit entries |
 | `GET /api/local/containers` | `local.rs` | Docker containers and stats |
 | `GET /api/local/gateway-log?n=` | `local.rs` | Local gateway log lines |
+| `GET /api/forwards` | `forwards.rs` | Every port forward, on all gateways |
+| `POST /api/gw/{gw}/sandboxes/{name}/forwards?workspace=` | `forwards.rs` | Start a forward. Body: the target (`{"kind":"tcp","target_port":8080,"target_host"?}`) plus optional `local_port`; audited as `ForwardStart` |
+| `DELETE /api/forwards/{id}` | `forwards.rs` | Stop a forward, or remove an ended one; audited as `ForwardStop` |
 
 Anything else under `/api/` is a JSON 404 from `assets.rs`.
 
@@ -111,6 +117,20 @@ Write a custom handler only when the response needs shaping, like `effective_pol
 Add one line to `ALLOWED` in `backend/src/rpcs.rs` as `Read` or `Write`. The generic `POST /api/gw/{gw}/call/{method}` endpoint handles parsing, redaction checks, workspace scope, request ID, read-only mode and auditing. Then add it to `RpcMap` in `frontend/src/api/rpc.ts`. See [Recipes](recipes.md#expose-a-new-gateway-method) and the [blocked RPCs](upstream-openshell.md#rpcs-that-stay-blocked).
 
 The unit test `every_allowlisted_method_exists_and_is_unary` fails if you add a name that is not a unary gateway method.
+
+If the request carries values a gateway error could echo (secret material, argv, environment), add the method to `SANITIZED` in `backend/src/sensitive.rs` in the same change that allowlists it. A method-specific text goes into `TEXTS`, an arm of `method_text` and `frontend/src/api/sanitized-errors.json`; `fixed_texts_match_the_shared_fixture` fails until both sides match. The frontend shows such errors with `safeErrorMessage` from `src/api/errors.ts`, never `err.message`.
+
+## Forward targets (extension point)
+
+A port forward is a `127.0.0.1` listener; each accepted connection opens one `ForwardTcp` stream. `ForwardTcp` stays off `rpcs.rs`: the browser never calls it.
+
+- `forward::conn::open_stream` is the only caller of `forward_tcp`. It matches on `forward::Target`; a new target kind adds an arm there.
+- A new arm also adds an arm to `precheck`, which `Forwards::start` runs before binding the listener, and may set `Opened.gate`, an `InboundGate` that inspects every inbound chunk before it reaches the local socket.
+- `open_stream` may be dropped at any `.await` (stop and shutdown race it against the forward's token). Work that must run after the relay, such as revoking a session, is a guard parked in `ConnCtx.guards` right after the resource is acquired. Its `Drop` spawns the async part on `ConnCtx.tasks`, so `Forwards::shutdown` waits for it, at most 3 s.
+- A secret, such as a session token, lives only inside the arm. It is never stored in `Target` or `ForwardInfo`, logged, audited or put in an error. Errors are the fixed texts in `forward::texts`; `from_status` classifies a gateway status without keeping its message.
+- Replica routing (the CLI's `x-openshell-want-owner` / `x-openshell-replica` headers and one unrouted retry) is not implemented. The reflection `GetSandbox` call drops response metadata, so the owner is unknown; an unrouted retry would need a fresh outbound channel, but `open_stream` takes one; and the headers only matter behind a multi-replica edge proxy, which the WebUI's registry entries do not use. The seam is an optional replica field in `ConnCtx`, set by the health loop.
+
+Limits: 32 running forwards, 64 connections per forward, 256 in total, 8 concurrent stream openings per forward. Every await of a connection or health task is raced against the forward's cancellation token, so stop and shutdown never wait on a slow gateway.
 
 ## Tests
 

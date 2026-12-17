@@ -10,6 +10,7 @@ import { Section } from '@/components/common/page'
 import { RelativeTime } from '@/components/common/relative-time'
 import { StatusBadge } from '@/components/common/status-badge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { PortForwardsCard } from '@/features/forwards/port-forwards-card'
 import { ContainersTable } from '@/features/overview/containers-table'
 import type { EndpointStatus, Sandbox, SandboxCondition } from '@/gen/openshell'
 import { useScope } from '@/hooks/use-scope'
@@ -197,6 +198,7 @@ export function OverviewTab({ gw, sandbox }: { gw: string; sandbox: Sandbox }) {
         <div className="space-y-6">
           <ProvidersCard gw={gw} sandbox={sandbox} />
           <ServicesCard gw={gw} sandboxRef={refOf(sandbox)} />
+          <PortForwardsCard gw={gw} sandbox={m.name ?? ''} workspace={refOf(sandbox).workspace} />
         </div>
       </div>
 
