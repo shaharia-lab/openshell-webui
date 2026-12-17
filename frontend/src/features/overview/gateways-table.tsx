@@ -7,6 +7,7 @@ import { ALL_WORKSPACES } from '@/api/types'
 import { columnsFor } from '@/components/common/columns'
 import { DataTable } from '@/components/common/data-table'
 import { StatusBadge } from '@/components/common/status-badge'
+import { GatewayAuthActions } from '@/features/gateway/gateway-login-button'
 import { useScope } from '@/hooks/use-scope'
 import { enumLabel } from '@/lib/format'
 import { usePreferences } from '@/lib/preferences'
@@ -54,6 +55,22 @@ function SandboxCount({ gw }: { gw: string }) {
 function Roles({ gw }: { gw: string }) {
   const w = useWhoami(gw)
   return <span className="text-muted-foreground">{w.data?.roles?.join(', ') || '—'}</span>
+}
+
+/** Log in / Log out, with a warning for an expired or unreadable token. */
+function SignIn({ gateway }: { gateway: Gateway }) {
+  const warning =
+    gateway.oidc_token === 'expired'
+      ? 'Expired'
+      : gateway.oidc_token === 'unreadable'
+        ? 'Unreadable'
+        : undefined
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {warning && <StatusBadge tone="warning">{warning}</StatusBadge>}
+      <GatewayAuthActions gateway={gateway} />
+    </div>
+  )
 }
 
 const col = columnsFor<Gateway>()
@@ -104,6 +121,11 @@ export function GatewaysTable() {
         header: 'Your roles',
         cell: ({ row }) => <Roles gw={row.original.name} />,
         meta: { className: 'hidden @3xl/table:table-cell' },
+      }),
+      col.display({
+        id: 'signin',
+        header: 'Sign-in',
+        cell: ({ row }) => <SignIn gateway={row.original} />,
       }),
     ],
     [gw],

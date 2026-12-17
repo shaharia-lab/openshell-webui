@@ -28,8 +28,10 @@ import {
   type ProcessForm,
 } from './policy-builder'
 import {
+  CEDAR_POLICY_NOTICE,
   emptyRuleRow,
   isBlankRow,
+  isCedarPolicy,
   policyToYaml,
   splitPolicyRules,
   withoutProviderRules,
@@ -91,6 +93,11 @@ export function PolicySection({
           workspace: ws,
         },
       )
+      if (isCedarPolicy(res.revision?.policy)) {
+        // The form cannot carry a Cedar policy; keep the current base and rows.
+        toast.error(CEDAR_POLICY_NOTICE)
+        return
+      }
       const base = withoutProviderRules(res.revision?.policy)
       const split = splitPolicyRules(base)
       onChange({ ...initialPolicyBuilder, base, baseName: name, advanced: split.advanced })

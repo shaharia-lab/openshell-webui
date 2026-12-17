@@ -45,7 +45,10 @@ Use `reflect::from_json(&reflect::method("Name").unwrap().input(), json!({...}))
 - `FakeGateway` implements the generated `OpenShell` trait. `build.rs` generates the server with default stubs, so you implement only the methods your test needs; the rest return `Unimplemented`.
 - The fake records what it receives (`deletes`, `files`, `stdin_chunks`) so tests can assert on the request the gateway got.
 - `harness(read_only)` starts the fake on `127.0.0.1:0`, writes `gateways/fake/metadata.json` into a temporary registry, and builds `AppState` with the CSRF token `test-csrf-token` and host `127.0.0.1:8787`.
+- `harness_with_oauth(read_only, updates, oauth_redirect)` also sets the OAuth redirect URI (`None` turns browser sign-in off). `Harness.state` is the `AppState`, so tests can start OAuth flows directly.
 - `get(path)` and `post(path, body)` build requests with the right `Host`, `Origin` and `X-CSRF-Token`. `send` returns the status and JSON body.
+
+`backend/tests/oauth.rs` covers OIDC discovery, the code exchange, the flow lifecycle and `/callback` against `FakeIssuer` in `backend/tests/common/fake_issuer.rs` (shared by every OAuth test; `TokenMode` picks the token endpoint's answer, including failures that echo the code). Use `Flows::with_timeouts` with short values instead of sleeping for real deadlines.
 
 To test a new gateway method:
 
@@ -99,7 +102,18 @@ server.use(
 )
 ```
 
-Use `setSession({ read_only: true })` before rendering to test read-only mode.
+Use `setSession({ read_only: true })` before rendering to test read-only mode. The default session has `registry_writable: true` and `oauth_redirect_uri: 'http://127.0.0.1:8787/callback'`; override them with `setSession` to test a read-only CLI configuration or unavailable browser sign-in.
+
+### Fake timers
+
+For polling and deadlines (for example `useOAuthFlow` in `src/api/__tests__/oauth.test.tsx`), fake only the timers and the clock, so MSW and promises keep working:
+
+```ts
+vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+await act(() => vi.advanceTimersByTimeAsync(1000))
+```
+
+Restore with `vi.useRealTimers()` in `afterEach`. Stub `window.open` with `vi.spyOn(window, 'open')` and a fake tab object.
 
 ### `renderApp`
 

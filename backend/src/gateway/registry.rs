@@ -9,6 +9,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use super::oidc_token::TokenSummary;
 use crate::error::ApiError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,18 @@ pub struct Gateway {
     pub remote_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_issuer: Option<String>,
+    /// OIDC client id, audience and scopes from `metadata.json`; used by
+    /// gateway login, never sent to the browser.
+    #[serde(skip)]
+    pub oidc_client_id: Option<String>,
+    #[serde(skip)]
+    pub oidc_audience: Option<String>,
+    #[serde(skip)]
+    pub oidc_scopes: Option<String>,
+    /// The token summary for OIDC gateways; `None` from the registry, filled
+    /// by `gateway::login::annotate_token_states`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc_token: Option<TokenSummary>,
     pub active: bool,
     /// True when the endpoint is on this machine, so local-only data (service
     /// logs, Docker stats) belongs to this gateway.
@@ -50,6 +63,9 @@ struct Metadata {
     remote_host: Option<String>,
     auth_mode: Option<AuthMode>,
     oidc_issuer: Option<String>,
+    oidc_client_id: Option<String>,
+    oidc_audience: Option<String>,
+    oidc_scopes: Option<String>,
 }
 
 /// The CLI config directory and the gateways registered in it.
@@ -116,8 +132,14 @@ impl Registry {
     }
 }
 
-fn is_gateway_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+/// A gateway name the CLI accepts: `[A-Za-z0-9._-]{1,64}`, not `.` or `..`.
+/// Shared by the registry reader and writer.
+pub fn is_gateway_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s != "."
+        && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 fn load(dir: &Path) -> Result<Gateway, Box<dyn std::error::Error>> {
@@ -140,6 +162,10 @@ fn load(dir: &Path) -> Result<Gateway, Box<dyn std::error::Error>> {
         is_remote: meta.is_remote,
         remote_host: meta.remote_host,
         oidc_issuer: meta.oidc_issuer,
+        oidc_client_id: meta.oidc_client_id,
+        oidc_audience: meta.oidc_audience,
+        oidc_scopes: meta.oidc_scopes,
+        oidc_token: None,
         active: false,
         local: is_loopback && !meta.is_remote,
         dir: dir.to_path_buf(),
@@ -186,5 +212,41 @@ mod tests {
         assert!(reg.list().unwrap().is_empty());
         assert_eq!(reg.get("nope").unwrap_err().status, axum::http::StatusCode::NOT_FOUND);
         assert_eq!(reg.get("../x").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn oidc_settings_are_read_and_not_serialized() {
+        let tmp = tempfile::tempdir().unwrap();
+        add(
+            tmp.path(),
+            "corp",
+            r#"{"gateway_endpoint":"https://gw.example.com","auth_mode":"oidc","oidc_issuer":"https://idp.test",
+               "oidc_client_id":"webui-test","oidc_audience":"api://gw","oidc_scopes":"profile sandbox:write"}"#,
+        );
+        let gw = Registry::new(tmp.path()).get("corp").unwrap();
+        assert_eq!(gw.oidc_client_id.as_deref(), Some("webui-test"));
+        assert_eq!(gw.oidc_audience.as_deref(), Some("api://gw"));
+        assert_eq!(gw.oidc_scopes.as_deref(), Some("profile sandbox:write"));
+        assert_eq!(gw.oidc_token, None);
+        let v = serde_json::to_value(&gw).unwrap();
+        for k in ["oidc_client_id", "oidc_audience", "oidc_scopes", "oidc_token"] {
+            assert!(v.get(k).is_none(), "{k} in {v}");
+        }
+        let mut gw = gw;
+        gw.oidc_token = Some(crate::gateway::oidc_token::TokenSummary::Valid);
+        assert_eq!(serde_json::to_value(&gw).unwrap()["oidc_token"], "valid");
+    }
+
+    #[test]
+    fn dot_names_are_invalid() {
+        assert!(!is_gateway_name("."));
+        assert!(!is_gateway_name(".."));
+        assert!(is_gateway_name("gw-1.local_2"));
+        assert!(is_gateway_name("..a"));
+        assert!(!is_gateway_name(&"a".repeat(65)));
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Registry::new(tmp.path());
+        assert_eq!(reg.get("..").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(reg.get(".").unwrap_err().status, axum::http::StatusCode::BAD_REQUEST);
     }
 }

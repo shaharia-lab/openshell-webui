@@ -15,11 +15,13 @@ pub mod files;
 pub mod gateway;
 pub mod http;
 pub mod local;
+pub mod oauth;
 pub mod proto;
 pub mod redact;
 pub mod reflect;
 pub mod rpcs;
 pub mod sandbox_fs;
+pub mod sensitive;
 pub mod state;
 pub mod validate;
 pub mod workspace;
@@ -32,7 +34,7 @@ use crate::{
     about::Updates,
     audit::AuditLog,
     config::Config,
-    gateway::{Gateways, Registry},
+    gateway::{Gateways, Registry, registry_write::RegistryWriter},
     local::{docker::Docker, gateway_log::LogSource},
     state::{AppState, Inner},
 };
@@ -49,6 +51,11 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
     if docker.is_none() {
         tracing::warn!("docker CLI not found; local container stats are disabled");
     }
+    let redirect_uri = oauth::redirect_uri_for(addr);
+    if redirect_uri.is_none() {
+        tracing::info!("browser sign-in is off: the WebUI listens on {addr}, not 127.0.0.1");
+    }
+    let registry_writer = RegistryWriter::new(registry.dir().to_path_buf());
     let state = AppState::new(Inner {
         gateway_logs: LogSource::detect(config.gateway_log_dir.clone()).await,
         audit: AuditLog::new(config.audit_log.clone().unwrap_or_else(AuditLog::default_path)),
@@ -59,7 +66,11 @@ pub async fn bind(config: &Config) -> anyhow::Result<(TcpListener, AppState)> {
         allowed_hosts: state::allowed_hosts(addr, &config.allowed_host),
         write_timeout: WRITE_TIMEOUT.max(config.timeout()),
         updates: Updates::new((!config.no_update_check).then(|| about::LATEST_RELEASE_URL.to_owned())),
+        oauth: oauth::Flows::new(redirect_uri),
+        registry_writer,
+        login_epochs: Default::default(),
     });
+    state.oauth.spawn_expiry_sweep();
     Ok((listener, state))
 }
 

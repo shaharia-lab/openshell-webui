@@ -1,4 +1,4 @@
-import { CheckIcon } from 'lucide-react'
+import { CheckIcon, InfoIcon } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 
@@ -7,11 +7,17 @@ import { errorMessage } from '@/api/errors'
 import { useRpc } from '@/api/mutations'
 import { CodeEditor } from '@/components/common/code-editor'
 import { DialogForm, FormDialog } from '@/components/common/form-dialog'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { FieldDescription } from '@/components/ui/field'
 import { Spinner } from '@/components/ui/spinner'
 import type { SandboxPolicy } from '@/gen/sandbox'
-import { policyToYaml, withoutProviderRules } from '@/lib/policy'
+import {
+  CEDAR_POLICY_NOTICE,
+  isCedarPolicy,
+  policyToYaml,
+  withoutProviderRules,
+} from '@/lib/policy'
 import type { SandboxRef } from '@/lib/sandbox'
 
 interface EditPolicyDialogProps {
@@ -21,6 +27,8 @@ interface EditPolicyDialogProps {
   onOpenChange: (open: boolean) => void
   policy?: SandboxPolicy
   version?: number
+  /** Runs right before the write; throwing refuses it (the error is shown). */
+  beforeSubmit: () => Promise<void>
 }
 
 export function EditPolicyDialog({
@@ -38,7 +46,15 @@ export function EditPolicyDialog({
       title={`Edit policy of ${sandboxRef.name}${version ? ` (v${version})` : ''}`}
       description="Replaces the sandbox policy. Only network rules may change after creation; the gateway validates the rest."
     >
-      <EditPolicyForm sandboxRef={sandboxRef} onDone={() => onOpenChange(false)} {...rest} />
+      {isCedarPolicy(rest.policy) ? (
+        // Defense in depth: the policy tab never opens this dialog for Cedar.
+        <Alert>
+          <InfoIcon />
+          <AlertDescription>{CEDAR_POLICY_NOTICE}</AlertDescription>
+        </Alert>
+      ) : (
+        <EditPolicyForm sandboxRef={sandboxRef} onDone={() => onOpenChange(false)} {...rest} />
+      )}
     </FormDialog>
   )
 }
@@ -54,6 +70,7 @@ function EditPolicyForm({
   gw,
   sandboxRef,
   policy,
+  beforeSubmit,
   onDone,
 }: Omit<EditPolicyDialogProps, 'open' | 'onOpenChange' | 'version'> & { onDone: () => void }) {
   const [text, setText] = useState(() => policyToYaml(withoutProviderRules(policy)))
@@ -91,6 +108,7 @@ function EditPolicyForm({
         setError(null)
         try {
           const p = await api.convertPolicy(text)
+          await beforeSubmit()
           const r = await update.mutateAsync({
             ws: sandboxRef.workspace,
             body: { sandbox: sandboxRef.name, policy: p },

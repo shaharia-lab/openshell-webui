@@ -10,18 +10,34 @@ use prost_reflect::{
 
 use crate::{
     error::ApiError,
-    proto::{POOL, SERVICE},
+    proto::{POOL, SERVICES},
 };
 
-static SERVICE_DESC: LazyLock<ServiceDescriptor> =
-    LazyLock::new(|| POOL.get_service_by_name(SERVICE).expect("gateway service is in the descriptor pool"));
+static SERVICE_DESCS: LazyLock<Vec<ServiceDescriptor>> = LazyLock::new(|| {
+    SERVICES
+        .iter()
+        .map(|s| POOL.get_service_by_name(s).unwrap_or_else(|| panic!("{s} is in the descriptor pool")))
+        .collect()
+});
 
-/// A method of the gateway service by its short name, e.g. `ListSandboxes`.
+/// A gateway method by its short name, e.g. `ListSandboxes`, looked up across
+/// exactly `proto::SERVICES` (never the whole pool). The descriptor's
+/// `parent_service()` is the service that owns it. A name in more than one
+/// service is an internal error, never a guess.
 pub fn method(name: &str) -> Result<MethodDescriptor, ApiError> {
-    SERVICE_DESC
-        .methods()
-        .find(|m| m.name() == name)
-        .ok_or_else(|| ApiError::not_found(format!("unknown gateway method {name}")))
+    find_method(SERVICE_DESCS.iter(), name)
+}
+
+fn find_method<'a>(
+    services: impl IntoIterator<Item = &'a ServiceDescriptor>,
+    name: &str,
+) -> Result<MethodDescriptor, ApiError> {
+    let mut found = services.into_iter().flat_map(|s| s.methods()).filter(|m| m.name() == name);
+    let first = found.next().ok_or_else(|| ApiError::not_found(format!("unknown gateway method {name}")))?;
+    if found.next().is_some() {
+        return Err(ApiError::internal(format!("gateway method {name} is in more than one service")));
+    }
+    Ok(first)
 }
 
 /// A message type by its full name, e.g. `openshell.sandbox.v1.SandboxPolicy`.
@@ -93,9 +109,51 @@ pub fn clear_request_id(msg: &mut DynamicMessage) {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
     use serde_json::json;
 
     use super::*;
+    use crate::proto::{EXCLUDED_SERVICES, SERVICES};
+
+    #[test]
+    fn methods_resolve_in_their_own_service() {
+        let svc = |n: &str| method(n).unwrap().parent_service().full_name().to_owned();
+        assert_eq!(svc("ListSandboxes"), "openshell.v1.OpenShell");
+        assert_eq!(svc("UpdateSandbox"), "openshell.v1.SandboxUpdates");
+        assert_eq!(svc("GetServiceRouteSnapshot"), "openshell.v1.ServiceDiscovery");
+        assert!(method("WatchServiceRoutes").unwrap().is_server_streaming());
+    }
+
+    #[test]
+    fn a_name_in_two_services_is_an_error() {
+        let os = POOL.get_service_by_name("openshell.v1.OpenShell").unwrap();
+        let err = find_method([&os, &os], "ListSandboxes").unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(find_method([&os], "UpdateSandbox").is_err()); // not searched outside the given list
+    }
+
+    #[test]
+    fn every_pool_service_is_supported_or_excluded() {
+        // A new upstream service needs a deliberate support-or-exclude decision.
+        for s in POOL.services() {
+            let n = s.full_name();
+            let (sup, exc) = (SERVICES.contains(&n), EXCLUDED_SERVICES.contains(&n));
+            assert!(sup ^ exc, "{n} must be in exactly one of SERVICES and EXCLUDED_SERVICES");
+        }
+        for n in SERVICES.iter().chain(EXCLUDED_SERVICES.iter()) {
+            assert!(POOL.get_service_by_name(n).is_some(), "{n} is not in the descriptor pool");
+        }
+    }
+
+    #[test]
+    fn method_names_are_unique_across_services() {
+        // Every method of every listed service resolves (none is ambiguous today).
+        for s in SERVICES {
+            for m in POOL.get_service_by_name(s).unwrap().methods() {
+                assert_eq!(method(m.name()).unwrap().full_name(), m.full_name());
+            }
+        }
+    }
 
     #[test]
     fn json_round_trip_uses_proto_names_and_rejects_unknown_fields() {

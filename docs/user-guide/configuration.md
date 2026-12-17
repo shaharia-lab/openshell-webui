@@ -147,6 +147,23 @@ journalctl --user -u openshell-webui -f   # server log
 
 The service runs as you, so it reads the same CLI registry and credentials.
 
+## Browser sign-in and CLI registry writes
+
+Some features sign you in through your browser (OAuth) or change the OpenShell CLI
+configuration in `~/.config/openshell`. Both depend on how the WebUI runs:
+
+- **Browser sign-in** needs the WebUI to listen on `127.0.0.1` (the default
+  `127.0.0.1:8787`). The identity provider sends you back to
+  `http://127.0.0.1:<port>/callback`, so with any other `--addr`, including `0.0.0.0` or
+  `[::1]`, sign-in is off.
+- **CLI configuration writes** need `~/.config/openshell` to be writable by the WebUI. A
+  read-only Docker mount (`:ro`) or a config directory that is (or contains) a symbolic link
+  turns writes off. The WebUI checks this each time it loads the session.
+- Closing a sign-in dialog does not cancel the sign-in. If you finish it in the other tab, it
+  still completes. A sign-in you do not finish expires after two minutes.
+
+`GET /api/session` reports both as `registry_writable` and `oauth_redirect_uri`.
+
 ## Docker image
 
 The image `ghcr.io/shaharia-lab/openshell-webui` runs the same binary. Add WebUI flags after
@@ -165,7 +182,7 @@ docker run --rm --name openshell-webui \
 |---|---|
 | `--network host` | A local gateway listens on `127.0.0.1` only. The WebUI still listens on loopback. |
 | `--user "$(id -u):$(id -g)"` | Lets the WebUI read your mTLS key, which is `0600` |
-| `-v ~/.config/openshell:...:ro` | The CLI registry and credentials, read-only |
+| `-v ~/.config/openshell:...:ro` | The CLI registry and credentials, read-only (CLI configuration writes are off) |
 | `-v openshell-webui-state:...` | Keeps the audit log across restarts |
 
 The image has no `docker`, `openshell`, `brew` or `journalctl`. So the **Overview** has no

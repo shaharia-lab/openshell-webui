@@ -6,7 +6,7 @@ import {
   RefreshCwIcon,
   Trash2Icon,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 
 import { CredentialRefreshSheet } from './credential-refresh-sheet'
 import { providerRefreshHealth } from './refresh-health'
@@ -54,7 +54,17 @@ export default function ProvidersPage() {
   const [filter, setFilter] = useState('')
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<Provider | null>(null)
-  const [refreshing, setRefreshing] = useState<Provider | null>(null)
+  const scope = `${gw}/${ws}`
+  // The provider whose refresh sheet is open, with the scope it was opened in:
+  // a gateway or workspace switch closes the sheet.
+  const [refreshingIn, setRefreshingIn] = useState<{ scope: string; provider: Provider } | null>(
+    null,
+  )
+  const refreshing = refreshingIn?.scope === scope ? refreshingIn.provider : null
+  const setRefreshing = useCallback(
+    (p: Provider | null) => setRefreshingIn(p ? { scope, provider: p } : null),
+    [scope],
+  )
   const { mutateAsync: deleteProvider } = useRpc(gw, 'DeleteProvider', {
     toastErrors: false,
     success: (_, v) => `Provider ${v.body.name} deleted.`,
@@ -174,7 +184,7 @@ export default function ProvidersPage() {
         },
       }),
     ],
-    [allWorkspaces, canWrite, confirm, deleteProvider, gw, ws],
+    [allWorkspaces, canWrite, confirm, deleteProvider, gw, setRefreshing, ws],
   )
 
   return (
@@ -233,6 +243,7 @@ export default function ProvidersPage() {
         onOpenChange={(o) => !o && setEditing(null)}
       />
       <CredentialRefreshSheet
+        key={scope}
         gw={gw}
         provider={refreshing}
         onOpenChange={(o) => !o && setRefreshing(null)}

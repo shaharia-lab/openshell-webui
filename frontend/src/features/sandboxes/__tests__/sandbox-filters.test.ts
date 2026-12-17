@@ -42,3 +42,16 @@ describe('text filter', () => {
     expect(matchesText(sb, 'slack')).toBe(false)
   })
 })
+
+describe('suspended sandboxes', () => {
+  const suspended: Sandbox = {
+    metadata: { name: 'b' },
+    status: { phase: 'SANDBOX_PHASE_SUSPENDED' },
+  }
+  it('are matched by the phase filter and the text filter', () => {
+    const phase = { ...none, phase: 'SANDBOX_PHASE_SUSPENDED' }
+    expect(matchesFilters(suspended, phase, [])).toBe(true)
+    expect(matchesFilters(sb, phase, [])).toBe(false)
+    expect(matchesText(suspended, 'suspend')).toBe(true)
+  })
+})

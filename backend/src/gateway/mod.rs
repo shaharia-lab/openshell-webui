@@ -2,7 +2,10 @@
 
 mod client;
 mod codec;
+pub mod login;
+pub mod oidc_token;
 pub mod registry;
+pub mod registry_write;
 
 use std::{
     collections::HashMap,

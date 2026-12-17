@@ -61,9 +61,13 @@ A sandbox moves through phases. The WebUI shows the phase as a badge:
 | **Ready** | Running. Terminal and file browser work only in this phase |
 | **Stopping**, **Deleting** | A stop or delete is in progress |
 | **Stopped** | The main process is stopped. The sandbox is kept, and you can start it again |
+| **Suspending** | The gateway asked to freeze the workload and is waiting for it |
+| **Suspended** | Frozen with its memory retained. Resume it with the OpenShell CLI |
 | **Completed** | The main process exited with code 0 |
 | **Error** | The main process failed, or the sandbox could not start |
 | **Unknown** | The gateway reported no phase |
+
+A phase the WebUI does not know (from a gateway newer than the WebUI) shows its raw value, for example `13`.
 
 See [Sandboxes](sandboxes.md).
 

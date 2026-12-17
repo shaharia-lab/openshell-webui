@@ -1,12 +1,13 @@
 import { useHealth } from '@/api/queries'
 import { StatusBadge } from '@/components/common/status-badge'
+import { isOidcSignedOut } from '@/features/gateway/gateway-auth'
 import { useCanWrite, useScope } from '@/hooks/use-scope'
 import { enumLabel } from '@/lib/format'
 import { useSession } from '@/api/queries'
 
 /** Health of the selected gateway and the WebUI's write mode. */
 export function GatewayStatus() {
-  const { gw } = useScope()
+  const { gw, gateway } = useScope()
   const health = useHealth(gw)
   const session = useSession()
   const canWrite = useCanWrite()
@@ -17,6 +18,12 @@ export function GatewayStatus() {
     badge = (
       <StatusBadge tone="neutral" pulse>
         Checking
+      </StatusBadge>
+    )
+  else if (health.isError && isOidcSignedOut(health.error, gateway))
+    badge = (
+      <StatusBadge tone="warning" title={health.error.message}>
+        Signed out
       </StatusBadge>
     )
   else if (health.isError)

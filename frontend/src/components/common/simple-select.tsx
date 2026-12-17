@@ -11,6 +11,8 @@ import {
 export interface SelectOption<V extends string = string> {
   value: V
   label: React.ReactNode
+  /** Shown but not selectable. */
+  disabled?: boolean
 }
 
 interface SimpleSelectProps<V extends string> {
@@ -49,7 +51,7 @@ export function SimpleSelect<V extends string>({
       </SelectTrigger>
       <SelectContent>
         {options.map((o) => (
-          <SelectItem key={o.value} value={o.value}>
+          <SelectItem key={o.value} value={o.value} disabled={o.disabled}>
             {o.label}
           </SelectItem>
         ))}

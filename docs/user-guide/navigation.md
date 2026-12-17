@@ -19,7 +19,7 @@ The sidebar groups pages into three sections:
 | Section | Pages |
 |---|---|
 | **Workloads** | **Overview**, **Sandboxes**, **Logs**, **Services** |
-| **Configuration** | **Providers**, **Provider profiles**, **Templates** |
+| **Configuration** | **Providers**, **Provider profiles**, **Templates**, **Secrets** |
 | **Administration** | **Workspaces**, **Gateway** |
 
 - The **Sandboxes** link shows the number of sandboxes in the current scope.

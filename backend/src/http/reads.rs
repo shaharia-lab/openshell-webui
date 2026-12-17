@@ -33,6 +33,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/gw/{gw}/profiles", list("ListProviderProfiles", "profiles", true))
         .route("/api/gw/{gw}/services", list("ListServices", "services", true))
         .route("/api/gw/{gw}/templates", list("ListSandboxTemplates", "templates", true))
+        .route("/api/gw/{gw}/secrets", named_list("ListSecrets", "secrets"))
+        .route("/api/gw/{gw}/secrets/{name}", named_get("GetSecret"))
         .route("/api/gw/{gw}/sandboxes/{name}", sandbox_get("GetSandbox", "name"))
         .route("/api/gw/{gw}/sandboxes/{name}/policy", sandbox_get("GetSandboxPolicyStatus", "sandbox"))
         .route("/api/gw/{gw}/sandboxes/{name}/effective-policy", get(effective_policy))
@@ -49,7 +51,19 @@ impl ScopeQuery {
     pub fn workspace(&self) -> Result<Workspace, ApiError> {
         Workspace::parse(self.workspace.as_deref())
     }
+
+    /// The workspace for resources that exist per workspace only (secrets):
+    /// `?workspace=*` is refused.
+    pub fn named_workspace(&self) -> Result<Workspace, ApiError> {
+        match self.workspace()? {
+            Workspace::All => Err(ApiError::bad_request(NAMED_WORKSPACE_ONLY)),
+            named => Ok(named),
+        }
+    }
 }
+
+/// The error for `?workspace=*` on per-workspace resources (secret reads and writes).
+pub const NAMED_WORKSPACE_ONLY: &str = "pick one workspace: secrets are per workspace";
 
 /// Validates the `{name}` path segment of sandbox routes.
 pub fn sandbox_name(name: &str) -> Result<&str, ApiError> {
@@ -57,7 +71,9 @@ pub fn sandbox_name(name: &str) -> Result<&str, ApiError> {
 }
 
 async fn gateways(State(s): State<AppState>) -> ApiResult<Json<Vec<Gateway>>> {
-    Ok(Json(s.gateways.registry().list()?))
+    let mut list = s.gateways.registry().list()?;
+    crate::gateway::login::annotate_token_states(&mut list).await;
+    Ok(Json(list))
 }
 
 /// A method without arguments.
@@ -73,6 +89,27 @@ fn list(method: &'static str, items: &'static str, scoped: bool) -> MethodRouter
         let request = if scoped { json!({ "workspace_scope": q.workspace()?.selector() }) } else { json!({}) };
         s.gateways.list_all(&gw, method, request, items).await.map(ProtoJson)
     })
+}
+
+/// A paginated list in one named workspace (never `?workspace=*`).
+fn named_list(method: &'static str, items: &'static str) -> MethodRouter<AppState> {
+    get(move |State(s): State<AppState>, Path(gw): Path<String>, Query(q): Query<ScopeQuery>| async move {
+        let request = json!({ "workspace_scope": q.named_workspace()?.selector() });
+        s.gateways.list_all(&gw, method, request, items).await.map(ProtoJson)
+    })
+}
+
+/// A method that takes `name` from the path, in one named workspace.
+fn named_get(method: &'static str) -> MethodRouter<AppState> {
+    get(
+        move |State(s): State<AppState>, Path((gw, name)): Path<(String, String)>, Query(q): Query<ScopeQuery>| async move {
+            if !validate::is_name(&name) {
+                return Err(ApiError::bad_request("invalid name"));
+            }
+            let request = json!({ "name": name, "workspace_scope": q.named_workspace()?.selector() });
+            s.gateways.call_json(&gw, method, request).await.map(ProtoJson)
+        },
+    )
 }
 
 /// A method that takes the sandbox name (in `name_field`) and a workspace.
@@ -200,6 +237,14 @@ async fn logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_workspace_rejects_all_workspaces() {
+        let q = |w: Option<&str>| ScopeQuery { workspace: w.map(Into::into) };
+        assert!(q(Some("*")).named_workspace().is_err());
+        assert_eq!(q(None).named_workspace().unwrap(), Workspace::Named("default".into()));
+        assert_eq!(q(Some("team")).named_workspace().unwrap(), Workspace::Named("team".into()));
+    }
 
     #[test]
     fn log_filter_validation() {

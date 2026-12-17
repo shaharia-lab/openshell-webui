@@ -4,6 +4,19 @@
 export interface Session {
   csrf_token: string
   read_only: boolean
+  /** The WebUI can write the OpenShell CLI configuration (not a read-only mount). */
+  registry_writable: boolean
+  /** The OAuth redirect URI; null when browser sign-in is unavailable. */
+  oauth_redirect_uri: string | null
+}
+
+/** `useSession()` data: the session plus camelCase views of the newer fields. */
+export type SessionView = Session & { registryWritable: boolean; oauthRedirectUri: string | null }
+
+/** `GET /api/oauth/flows/{id}`. */
+export interface OAuthFlowState {
+  status: 'pending' | 'completing' | 'succeeded' | 'failed' | 'expired' | 'cancelled'
+  error?: string
 }
 
 /** The WebUI's own version, the local OpenShell CLI's, and the latest release. */
@@ -28,6 +41,8 @@ export interface Gateway {
   oidc_issuer?: string
   active: boolean
   local: boolean
+  /** OIDC gateways only: the state of the CLI token file (never the token). */
+  oidc_token?: 'valid' | 'expired' | 'missing' | 'unreadable'
 }
 
 /** An OpenShell-managed container on the local Docker engine. */

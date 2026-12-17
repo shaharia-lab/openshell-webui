@@ -4,7 +4,9 @@ import {
   ChevronRightIcon,
   EraserIcon,
   PencilIcon,
+  RotateCwIcon,
   ShieldAlertIcon,
+  TriangleAlertIcon,
   SparklesIcon,
   Undo2Icon,
   XIcon,
@@ -21,15 +23,18 @@ import { QueryView } from '@/components/common/query-view'
 import { RelativeTime } from '@/components/common/relative-time'
 import { StatusBadge, type Tone } from '@/components/common/status-badge'
 import { WriteButton } from '@/components/common/write-button'
+import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { useDraft } from './use-draft'
+import { usePolicyKind } from './use-policy-kind'
 import { EditChunkDialog } from '@/features/policy/edit-chunk-dialog'
 import type { PolicyChunk } from '@/gen/openshell'
-import { policyToYaml } from '@/lib/policy'
+import { CEDAR_POLICY_NOTICE, policyToYaml, type PolicyKind } from '@/lib/policy'
 import type { SandboxRef } from '@/lib/sandbox'
 
 const STATUS_TONE: Record<string, Tone> = {
@@ -39,11 +44,26 @@ const STATUS_TONE: Record<string, Tone> = {
 }
 type Filter = 'all' | 'pending' | 'approved' | 'rejected'
 
+const APPROVAL_RETRY = 'Could not load the sandbox policy. Retry to approve proposals.'
+
+/**
+ * Why approving (or undoing an approval) is unavailable, or undefined when
+ * allowed: only a confirmed YAML policy can take approved rules.
+ */
+const APPROVAL_BLOCKED: Record<PolicyKind, string | undefined> = {
+  yaml: undefined,
+  loading: 'Checking the sandbox policy…',
+  error: APPROVAL_RETRY,
+  cedar: CEDAR_POLICY_NOTICE,
+}
+
 export function ProposalsTab({ gw, sandboxRef }: { gw: string; sandboxRef: SandboxRef }) {
   const draft = useDraft(gw, sandboxRef)
   const [filter, setFilter] = useState<Filter>('pending')
   const confirm = useConfirm()
   const { workspace: ws, name } = sandboxRef
+  const { kind, retry } = usePolicyKind(gw, ws, name)
+  const approvalBlocked = APPROVAL_BLOCKED[kind]
   const approveAll = useRpc(gw, 'ApproveAllDraftChunks', {
     toastErrors: false,
     success: (r) =>
@@ -66,6 +86,17 @@ export function ProposalsTab({ gw, sandboxRef }: { gw: string; sandboxRef: Sandb
 
         return (
           <div className="space-y-4">
+            {kind === 'error' && (
+              <Alert>
+                <TriangleAlertIcon />
+                <AlertDescription>{APPROVAL_RETRY}</AlertDescription>
+                <AlertAction>
+                  <Button size="xs" variant="outline" onClick={retry}>
+                    <RotateCwIcon /> Retry
+                  </Button>
+                </AlertAction>
+              </Alert>
+            )}
             {data.rolling_summary && (
               <Card size="sm">
                 <CardContent className="flex gap-3 text-sm">
@@ -99,7 +130,9 @@ export function ProposalsTab({ gw, sandboxRef }: { gw: string; sandboxRef: Sandb
                 <WriteButton
                   size="sm"
                   variant="outline"
-                  disabledReason={pending.length ? undefined : 'No pending proposals.'}
+                  disabledReason={
+                    approvalBlocked ?? (pending.length ? undefined : 'No pending proposals.')
+                  }
                   onClick={() =>
                     confirm({
                       title: `Approve ${pending.length - flagged.length} pending proposal${pending.length - flagged.length === 1 ? '' : 's'}?`,
@@ -146,7 +179,13 @@ export function ProposalsTab({ gw, sandboxRef }: { gw: string; sandboxRef: Sandb
             {shown.length ? (
               <div className="space-y-3">
                 {shown.map((c) => (
-                  <ChunkCard key={c.id} gw={gw} sandboxRef={sandboxRef} chunk={c} />
+                  <ChunkCard
+                    key={c.id}
+                    gw={gw}
+                    sandboxRef={sandboxRef}
+                    chunk={c}
+                    approvalBlocked={approvalBlocked}
+                  />
                 ))}
               </div>
             ) : (
@@ -173,10 +212,13 @@ function ChunkCard({
   gw,
   sandboxRef,
   chunk: c,
+  approvalBlocked,
 }: {
   gw: string
   sandboxRef: SandboxRef
   chunk: PolicyChunk
+  /** Why Approve and Undo are unavailable (see APPROVAL_BLOCKED). */
+  approvalBlocked?: string
 }) {
   const { workspace: ws, name } = sandboxRef
   const [rejecting, setRejecting] = useState(false)
@@ -236,6 +278,7 @@ function ChunkCard({
                 </WriteButton>
                 <WriteButton
                   size="sm"
+                  disabledReason={approvalBlocked}
                   disabled={approve.isPending}
                   onClick={() =>
                     approve.mutate({
@@ -252,6 +295,7 @@ function ChunkCard({
               <WriteButton
                 size="sm"
                 variant="outline"
+                disabledReason={approvalBlocked}
                 disabled={undo.isPending}
                 onClick={() => undo.mutate({ ws, body: { sandbox: name, chunk_id: c.id } })}
               >

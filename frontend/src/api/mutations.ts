@@ -53,3 +53,21 @@ export function useRpc<M extends RpcMethod>(
       ]),
   })
 }
+
+/**
+ * Signs out of an OIDC gateway, then refreshes the gateway list, everything
+ * cached for that gateway and the audit log.
+ */
+export function useGatewayLogout() {
+  const qc = useQueryClient()
+  return useMutation<Record<string, never>, Error, string>({
+    mutationKey: ['gateway-logout'],
+    mutationFn: (name) => api.gatewayLogout(name),
+    onSettled: (_res, _err, name) =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: qk.gateways }),
+        qc.invalidateQueries({ queryKey: qk.gw(name) }),
+        qc.invalidateQueries({ queryKey: ['audit'] }),
+      ]),
+  })
+}

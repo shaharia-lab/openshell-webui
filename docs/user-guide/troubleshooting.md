@@ -83,9 +83,27 @@ itself. Check the gateway's own log (**Gateway** > **Service log** for a local g
 **Cause:** the WebUI sends the CLI's token from
 `~/.config/openshell/gateways/<name>/oidc_token.json`. It does not refresh the token itself.
 
-**Fix:** run any CLI command against that gateway, such as `openshell status`, or run
+**Fix:** select **Log in** in the gateway switcher or on the Overview gateways table (see
+[Log in and out of an OIDC gateway](workspaces-and-gateway.md#log-in-and-out-of-an-oidc-gateway)).
+Alternatively, run any CLI command against that gateway, such as `openshell status`, or run
 `openshell gateway login <name>`. The WebUI re-reads the token on every call, so you do not
 need to restart it.
+
+### Log in fails
+
+**Symptom:** **Log in** shows an error, or the sign-in ends with one. Each message has one cause:
+
+| Message | Cause and fix |
+|---|---|
+| `the OpenShell CLI configuration is not writable by the WebUI` | The WebUI cannot write `~/.config/openshell` (for example in the Docker image). Run `openshell gateway login <name>` on the host instead. |
+| `browser sign-in needs the WebUI to listen on 127.0.0.1` | The identity provider can only redirect back to a WebUI on `127.0.0.1`. Restart it with the default address, or use the CLI. |
+| `the identity provider reported a different issuer` | The gateway's `oidc_issuer` does not match what the identity provider publishes. Register the gateway again with the right issuer. |
+| `the identity provider could not be reached` | The issuer URL is down or unreachable from this machine. Check the network or the issuer URL. |
+| `a sign-in for this is already completing; wait for it to finish` | An earlier login for the same gateway is finishing. Wait a few seconds and try again. |
+| `the gateway was removed during sign-in` | The gateway was removed from the CLI registry while you signed in. Nothing was written. Add it again, then log in. |
+| `the gateway's registration changed during sign-in; try again` | The gateway's settings (endpoint, issuer, client) changed while you signed in. Nothing was written. Log in again. |
+| `you logged out of this gateway during sign-in; log in again` | A logout happened while the login was starting or finishing, so the login was not saved. Log in again. |
+| `the sign-in was cancelled` | A newer login for the same gateway replaced this one. Finish the newer one, or log in again. |
 
 ### mTLS client certificate not found (Docker)
 
